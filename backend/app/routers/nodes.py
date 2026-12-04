@@ -85,6 +85,7 @@ from app.services.openvpn_remote_hosts import (
     RemoteHostsError,
     append_host_to_allow_ips,
     hosts_to_json,
+    host_only,
     normalize_hosts,
     parse_hosts_json,
     sync_openvpn_host_from_remotes,
@@ -1178,7 +1179,7 @@ def allow_first_remote_host(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Сначала задайте адреса подключения",
         )
-    first = hosts[0]
+    first = host_only(hosts[0])
     adapter = get_adapter_for_node(node)
     content = adapter.read_config_file("allow-ips.txt")
     new_content, added = append_host_to_allow_ips(content, first)
