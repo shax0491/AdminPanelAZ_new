@@ -1,5 +1,6 @@
-from datetime import date, timedelta
 """API tests for traffic overview/chart period query params."""
+
+from datetime import date, timedelta
 
 from unittest.mock import MagicMock, patch
 
