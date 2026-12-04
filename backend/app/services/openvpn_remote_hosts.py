@@ -18,8 +18,26 @@ class RemoteHostsError(ValueError):
     """Validation error with a Russian message in args[0]."""
 
 
+def split_host_port(value: str) -> tuple[str, str | None]:
+    """«host:port» -> (host, port); без порта (или IPv6-литерал) порт None."""
+    v = (value or "").strip()
+    if v.count(":") == 1:
+        h, _, p = v.partition(":")
+        if p.isdigit():
+            return h, p
+    return v, None
+
+
+def host_only(value: str) -> str:
+    return split_host_port(value)[0]
+
+
 def validate_host(host: str) -> str:
-    value = (host or "").strip()
+    value, port = split_host_port(host)
+    if port is not None:
+        if not 1 <= int(port) <= 65535:
+            raise RemoteHostsError(f"Некорректный порт: {port}")
+        return f"{validate_host(value)}:{port}"
     if not value:
         raise RemoteHostsError("Адрес не может быть пустым")
     if any(ch.isspace() for ch in value):
@@ -113,9 +131,9 @@ def sync_openvpn_host_from_remotes(
     """
     if not hosts:
         return []
-    updates: dict[str, str] = {"openvpn_host": hosts[0]}
+    updates: dict[str, str] = {"openvpn_host": host_only(hosts[0])}
     if apply_to_wireguard:
-        updates["wireguard_host"] = hosts[0]
+        updates["wireguard_host"] = host_only(hosts[0])
     try:
         adapter = adapter_factory()
         adapter.update_antizapret_settings(updates)
@@ -164,7 +182,9 @@ def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
         return content
     new_remotes: list[str] = []
     for host in hosts:
-        for port, proto in pairs:
+        host, own_port = split_host_port(host)
+        # «host:port» (например ru2:6301): свой порт на каждый протокол из исходных remote, а не порты узла
+        for port, proto in ([(own_port, p) for p in dict.fromkeys(pr for _, pr in pairs)] if own_port else pairs):
             if proto:
                 new_remotes.append(f"remote {host} {port} {proto}\n")
             else:
