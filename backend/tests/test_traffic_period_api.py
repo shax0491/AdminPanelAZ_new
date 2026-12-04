@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 """API tests for traffic overview/chart period query params."""
 
 from unittest.mock import MagicMock, patch
@@ -143,8 +144,11 @@ def test_chart_custom_range_ignores_preset_range(client, db):
             "retention_days": 90,
         },
     ) as fetch_mock:
+        # даты от «сегодня»: фиксированные уходили за окно хранения (90 дней) и давали 400
+        d_to = date.today() - timedelta(days=1)
+        d_from = d_to - timedelta(days=4)
         resp = client.get(
-            "/traffic/chart?client=alice&range=7d&from=2026-09-01&to=2026-09-05"
+            f"/traffic/chart?client=alice&range=7d&from={d_from}&to={d_to}"
         )
     assert resp.status_code == 200
     assert resp.json()["range"] == "custom"
