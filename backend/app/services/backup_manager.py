@@ -74,6 +74,7 @@ def backup_meta_path(archive_path: Path) -> Path:
 class BackupManager:
     CONFIG_FILES = (
         "include-hosts.txt",
+        "include-direct-hosts.txt",
         "exclude-hosts.txt",
         "include-ips.txt",
         "exclude-ips.txt",

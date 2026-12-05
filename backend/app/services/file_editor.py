@@ -11,6 +11,7 @@ settings = get_settings()
 EDITABLE_FILES: dict[str, str] = {
     "include_hosts": "include-hosts.txt",
     "exclude_hosts": "exclude-hosts.txt",
+    "include_direct_hosts": "include-direct-hosts.txt",
     "include_ips": "include-ips.txt",
     "exclude_ips": "exclude-ips.txt",
     "allow_ips": "allow-ips.txt",
@@ -38,6 +39,7 @@ EDITABLE_FILES: dict[str, str] = {
 FILE_TITLES: dict[str, str] = {
     "include_hosts": "Включить домены",
     "exclude_hosts": "Исключить домены",
+    "include_direct_hosts": "Прямой выход — домены (нативный IP узла)",
     "include_ips": "Включить IP/CIDR",
     "exclude_ips": "Исключить IP/CIDR",
     "allow_ips": "Разрешённые IP",
