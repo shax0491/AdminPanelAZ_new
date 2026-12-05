@@ -9,10 +9,15 @@ def test_relay_port_is_computed_from_native_port():
     assert apply(CONF.format(51821), "ru2.example:6501") == "[Peer]\nEndpoint = ru2.example:6506\n"
 
 
-def test_unmapped_port_kept_for_awg3():
-    assert apply(CONF.format(51912), "ru2.example:6201") == "[Peer]\nEndpoint = ru2.example:51912\n"
+def test_unmapped_port_is_kept():
+    assert apply(CONF.format(51700), "ru2.example:6201") == "[Peer]\nEndpoint = ru2.example:51700\n"
 
 
 def test_direct_host_keeps_native_port():
     assert apply(CONF.format(51443), "203.0.113.18") == "[Peer]\nEndpoint = 203.0.113.18:51443\n"
     assert apply(CONF.format(51443), "de2.example") == "[Peer]\nEndpoint = de2.example:51443\n"
+
+
+def test_awg3_client_port_goes_to_relay_listen_port():
+    assert apply(CONF.format(51987), "ru2.example:6201") == "[Peer]\nEndpoint = ru2.example:6206\n"
+    assert apply(CONF.format(51987), "203.0.113.18") == "[Peer]\nEndpoint = 203.0.113.18:51987\n"
