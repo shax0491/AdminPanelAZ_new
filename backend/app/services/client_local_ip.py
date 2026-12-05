@@ -242,3 +242,45 @@ def build_client_local_ip_map(
             _merge_ip(collected, key, ip)
 
     return _format_map(collected)
+
+
+def local_ip_kind(vpn_type) -> str:
+    """Какой источник адресов у карточки: wg (conf сервера), awg3 (реестр), ovpn (статус OpenVPN)."""
+    v = getattr(vpn_type, "value", vpn_type)
+    if v == "wireguard":
+        return "wg"
+    if v == "amneziawg3":
+        return "awg3"
+    return "ovpn"
+
+
+def build_client_local_ip_map_by_kind(
+    adapter: NodeAdapter,
+    db: Session | None = None,
+    *,
+    node_id: int | None = None,
+    configs: list,
+) -> dict[tuple[str, str], str]:
+    """(имя клиента в нижнем регистре, kind) -> адреса ИМЕННО этого протокола.
+
+    build_client_local_ip_map сливает всё по имени, и на карточке WireGuard оказывались адреса OpenVPN и AWG3 того же клиента.
+    """
+    kinds: dict[str, set[str]] = {"wg": set(), "awg3": set(), "ovpn": set()}
+    for config in configs:
+        key = (getattr(config, "client_name", "") or "").strip().lower()
+        if key:
+            kinds[local_ip_kind(getattr(config, "vpn_type", None))].add(key)
+    result: dict[tuple[str, str], str] = {}
+    if kinds["wg"]:
+        for key, ip in load_wireguard_local_ip_map(adapter).items():
+            if key in kinds["wg"]:
+                result[(key, "wg")] = ip
+    if kinds["awg3"]:
+        for key, ip in load_awg3_local_ip_map(adapter).items():
+            if key in kinds["awg3"]:
+                result[(key, "awg3")] = ip
+    if kinds["ovpn"]:
+        for key, ip in load_openvpn_local_ip_map(adapter, db, node_id=node_id, client_names=kinds["ovpn"]).items():
+            result[(key, "ovpn")] = ip
+    return result
+

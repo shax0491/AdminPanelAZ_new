@@ -45,7 +45,7 @@ from app.services.config_csv_ops import (
 from app.services.config_tags import get_tags_for_configs, resolve_config_ids_by_tags
 from app.services.feature_guards import get_feature_service, require_vpn_type
 from app.services.node_adapter import NodeAdapter
-from app.services.client_local_ip import build_client_local_ip_map
+from app.services.client_local_ip import build_client_local_ip_map_by_kind, local_ip_kind
 from app.services.config_import import format_config_disk_sync_message, import_clients_from_disk
 from app.services.node_manager import get_active_adapter, get_active_node
 from app.services.node_sync.client_sync import (
@@ -95,13 +95,13 @@ def _local_ip_for_config(db: Session, config: VpnConfig, adapter: NodeAdapter | 
     try:
         node_adapter = adapter or get_active_adapter(db)
         active = get_active_node(db)
-        mapping = build_client_local_ip_map(
+        mapping = build_client_local_ip_map_by_kind(
             node_adapter,
             db,
             node_id=active.id,
             configs=[config],
         )
-        return mapping.get(config.client_name.strip().lower())
+        return mapping.get((config.client_name.strip().lower(), local_ip_kind(config.vpn_type)))
     except Exception:
         return None
 
@@ -425,12 +425,12 @@ def list_configs(
             visibility_policy=visibility_policy,
         )
     tags_map = get_tags_for_configs(db, [c.id for c in configs]) if configs else {}
-    local_ip_map: dict[str, str] = {}
+    local_ip_map: dict[tuple[str, str], str] = {}
     if configs:
         try:
             ip_adapter = adapter or get_active_adapter(db)
             active = get_active_node(db)
-            local_ip_map = build_client_local_ip_map(
+            local_ip_map = build_client_local_ip_map_by_kind(
                 ip_adapter,
                 db,
                 node_id=active.id,
@@ -451,7 +451,7 @@ def list_configs(
                 ConfigTagResponse(id=t.id, name=t.name, color=t.color)
                 for t in tags_map.get(c.id, [])
             ],
-            local_ip=local_ip_map.get(c.client_name.strip().lower()),
+            local_ip=local_ip_map.get((c.client_name.strip().lower(), local_ip_kind(c.vpn_type))),
             viewer=current_user,
         )
         for c in configs
