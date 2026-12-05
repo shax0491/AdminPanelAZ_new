@@ -8,13 +8,10 @@ _ENDPOINT_RE = re.compile(
 )
 
 
-def apply_wireguard_endpoint_host(content: str, host: str, port: str | None = None) -> str:
-    """port: явный порт (первая строка адресов подключения «host:port», РУ-реле) перекрывает порт профиля."""
+def apply_wireguard_endpoint_host(content: str, host: str) -> str:
     host = (host or "").strip()
     if not host:
         return content
-    if port:
-        return _ENDPOINT_RE.sub(lambda m: f"{m.group('prefix')}{host}:{port}{m.group('suffix')}", content, count=1)
 
     def _sub(m: re.Match[str]) -> str:
         value = m.group("value")
