@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from sqlalchemy.orm import Session
 
 from app.models import Node, VpnType
-from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts, parse_hosts_json
+from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts, parse_hosts_json, split_host_port
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_wireguard_endpoint_host
 
@@ -120,5 +120,8 @@ def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
         # GubernievS / AZ-AWG2: Endpoint host is WIREGUARD_HOST, never the OpenVPN remote list.
         # Proxy is opt-in (remotes save with apply_to_wireguard writes WIREGUARD_HOST).
         # Port stays from the profile (stock AWG ports or az-awg2 random UDP from services.env).
-        return apply_wireguard_endpoint_host(raw, wireguard_host_from_adapter(adapter))
+        wg_host = wireguard_host_from_adapter(adapter)
+        # Первая строка адресов подключения «host:port» (РУ-реле), применённая к WireGuard (use_first): порт тоже оттуда
+        first_host, first_port = split_host_port(hosts[0]) if hosts else ("", None)
+        return apply_wireguard_endpoint_host(raw, wg_host, first_port if first_port and first_host == wg_host else None)
     return raw
