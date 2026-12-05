@@ -73,6 +73,7 @@ const FINGERPRINT_LABELS: Record<string, string> = {
 const CONFIG_FILE_TITLES: Record<string, string> = {
   'include-hosts.txt': 'Включить домены',
   'exclude-hosts.txt': 'Исключить домены',
+  'include-direct-hosts.txt': 'Прямой выход — домены (нативный IP узла)',
   'include-ips.txt': 'Включить IP/CIDR',
   'exclude-ips.txt': 'Исключить IP/CIDR',
   'allow-ips.txt': 'Разрешённые IP',

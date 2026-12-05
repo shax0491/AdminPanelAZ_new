@@ -103,6 +103,13 @@ const FILE_META: Record<string, FileMeta> = {
     icon: Globe,
     group: 'hosts',
   },
+  include_direct_hosts: {
+    description: 'Сайты, которые выходят в интернет с нативного IP узла, мимо Proton и WARP',
+    hint: 'Для сервисов, блокирующих адреса Proton/WARP · сайт автоматически идёт через AntiZapret · только IPv4',
+    placeholder: 'example.com\n\nОдин сайт — одна строка',
+    icon: Globe,
+    group: 'hosts',
+  },
   remove_hosts: {
     description: 'Убрать сайт из автоматически собранных списков',
     hint: 'Если сайт попал в список по ошибке',
