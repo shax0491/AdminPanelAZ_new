@@ -40,6 +40,8 @@ def relay_endpoint(first_remote: str, native_port: str | None) -> tuple[str, str
     from app.services.openvpn_remote_hosts import split_host_port
 
     host, relay_port = split_host_port(first_remote)
+    if relay_port and native_port and native_port.isdigit() and 51900 <= int(native_port) <= 51999:
+        native_port = "51821"  # AWG 3: клиентские порты 51900-51999 на узле DNAT'ятся в 51821, реле держит один порт
     if relay_port and native_port and native_port.isdigit() and int(native_port) in RELAY_NATIVE_PORTS:
         return host, str(int(relay_port) // 100 * 100 + RELAY_NATIVE_PORTS.index(int(native_port)))
     return host, native_port
