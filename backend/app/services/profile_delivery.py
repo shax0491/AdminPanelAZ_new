@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.models import Node, VpnType
 from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts, parse_hosts_json
 from app.services.vpn_profile_visibility import protocol_key_from_file
-from app.services.wireguard_endpoint import apply_wireguard_endpoint_host
+from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,8 @@ def profile_files_for_delivery(adapter, client_name: str, vpn_type) -> list[dict
 
 def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
     if path.startswith(AWG3_VIRTUAL_PREFIX):
-        return adapter.awg3_client_config(path[len(AWG3_VIRTUAL_PREFIX):])
+        cfg = adapter.awg3_client_config(path[len(AWG3_VIRTUAL_PREFIX):])
+        return apply_first_remote_endpoint(cfg, hosts[0]) if hosts else cfg
     raw = adapter.read_profile_file(path)
     name = PurePosixPath(path.replace("\\", "/")).name
     if name.lower().endswith(".ovpn"):
@@ -120,5 +121,8 @@ def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
         # GubernievS / AZ-AWG2: Endpoint host is WIREGUARD_HOST, never the OpenVPN remote list.
         # Proxy is opt-in (remotes save with apply_to_wireguard writes WIREGUARD_HOST).
         # Port stays from the profile (stock AWG ports or az-awg2 random UDP from services.env).
+        # Первая строка адресов подключения узла (РУ-реле host:порт или прямой адрес) — Endpoint всех WG/AWG; порт реле считается по порту узла
+        if hosts:
+            return apply_first_remote_endpoint(raw, hosts[0])
         return apply_wireguard_endpoint_host(raw, wireguard_host_from_adapter(adapter))
     return raw
