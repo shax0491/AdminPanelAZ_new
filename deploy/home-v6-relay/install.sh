@@ -7,14 +7,15 @@
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "нужен root"; exit 1; }
 [ $# -ge 1 ] || { sed -n 2,7p "$0"; exit 1; }
-command -v socat >/dev/null || { apt-get update -qq && apt-get install -y -qq socat >/dev/null; }
+command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3 >/dev/null; }
 mkdir -p /etc/awg-v6
+install -m755 "$(dirname "$(readlink -f "$0")")/awg-v6-proxy.py" /usr/local/bin/awg-v6-proxy.py
 cat > /usr/local/bin/awg-v6-run <<'S'
 #!/bin/bash
 # awg-v6-run <узел>-<порт>: UDP4:<порт> -> IPv6 узла (TARGET в /etc/awg-v6/<узел>.env), порт узла 51821 (AWG 3)
 n=$1; node=${n%-*}; port=${n##*-}
 . /etc/awg-v6/$node.env
-exec /usr/bin/socat -T 300 UDP4-LISTEN:$port,fork,reuseaddr "UDP6:[$TARGET]:51821"
+exec /usr/bin/python3 /usr/local/bin/awg-v6-proxy.py "$port" "$TARGET" 51821
 S
 chmod +x /usr/local/bin/awg-v6-run
 cat > /etc/systemd/system/awg-v6@.service <<'U'
@@ -24,8 +25,6 @@ After=network-online.target
 [Service]
 ExecStart=/usr/local/bin/awg-v6-run %i
 Restart=always
-# залипший UDP-поток socat перестаёт получать ответы узла; перезапуск каждые 15 мин, WireGuard переподключается сам
-RuntimeMaxSec=900
 RestartSec=2
 [Install]
 WantedBy=multi-user.target
