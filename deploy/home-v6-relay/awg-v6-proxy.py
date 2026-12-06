@@ -11,6 +11,8 @@ import socket
 import sys
 import time
 
+REOPENS = 0
+
 SILENCE, IDLE = 2.0, 300.0
 port, target = int(sys.argv[1]), sys.argv[2]
 dport = int(sys.argv[3]) if len(sys.argv) > 3 else 51821
@@ -55,4 +57,6 @@ while True:
         if now - f[2] > IDLE:
             f[0].close(); del flows[cli]
         elif f[1] and now - f[1] > SILENCE:
-            f[0].close(); f[0] = open_v6(); f[1] = now  # новый порт; пакеты клиента всё равно придут повторно (WireGuard повторяет рукопожатие)
+            f[0].close(); f[0] = open_v6(); f[1] = now
+            REOPENS += 1
+            print(f"reopen #{REOPENS} клиент {cli[0]}:{cli[1]} -> порт {f[0].getsockname()[1]}", flush=True)  # новый порт; пакеты клиента всё равно придут повторно (WireGuard повторяет рукопожатие)
