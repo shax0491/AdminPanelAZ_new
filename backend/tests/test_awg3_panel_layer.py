@@ -49,6 +49,8 @@ class FakeAdapter:
 def client_app(monkeypatch):
     adapter = FakeAdapter()
     monkeypatch.setattr(awg3_router, "get_active_adapter", lambda db: adapter)
+    monkeypatch.setattr(awg3_router, "get_active_node", lambda db: None)
+    monkeypatch.setattr(awg3_router, "load_node_remote_hosts", lambda db, node_id: [])
     app = FastAPI()
     app.include_router(awg3_router.router)
     app.dependency_overrides[get_db] = lambda: None
