@@ -65,6 +65,8 @@ from app.services.openvpn_group import (
     set_user_openvpn_group,
 )
 from app.services.profile_delivery import load_node_remote_hosts, read_profile_file_for_delivery
+from app.services.openvpn_remote_hosts import hosts_for_client
+from app.services.wireguard_endpoint import apply_first_remote_endpoint
 from app.services.file_download import attachment_response
 from app.services.profile_download_name import build_profile_download_filename, enrich_profile_files
 from app.services.profile_files import profile_files_batch_key
@@ -814,6 +816,9 @@ def download_profile(
         if base_name(record) != config.client_name:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Файл не найден")
         text = adapter.awg3_client_config(record)
+        hosts = hosts_for_client(load_node_remote_hosts(db, config.node_id), config.client_name)
+        if hosts:  # Endpoint = первая строка адресов подключения узла, как у остальных способов выдачи
+            text = apply_first_remote_endpoint(text, hosts[0])
         variant = "antizapret" if record.endswith("_az") else "vpn"
         filename = build_profile_download_filename(config.client_name, protocol="amneziawg3", variant=variant, path=path)
         return attachment_response(text, filename)

@@ -15,6 +15,9 @@ from app.database import get_db
 from app.models import User
 from app.services import awg3_clients
 from app.services.awg3_noc import awg3_monitoring_view
+from app.services.openvpn_remote_hosts import hosts_for_client
+from app.services.profile_delivery import load_node_remote_hosts
+from app.services.wireguard_endpoint import apply_first_remote_endpoint
 from app.services.node_manager import get_active_adapter, get_active_node, get_adapter_for_node, list_vpn_nodes
 
 router = APIRouter(prefix="/awg3", tags=["awg3"])
@@ -77,6 +80,10 @@ def awg3_client_config(name: str, db: Session = Depends(get_db), _: User = Depen
         text = get_active_adapter(db).awg3_client_config(name)
     except awg3_clients.Awg3ClientError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    node = get_active_node(db)
+    hosts = hosts_for_client(load_node_remote_hosts(db, node.id if node else None), awg3_clients.base_name(name))
+    if hosts:  # Endpoint = первая строка адресов подключения узла
+        text = apply_first_remote_endpoint(text, hosts[0])
     return {"name": name, "filename": f"awg3-{name}.conf", "config": text}
 
 
