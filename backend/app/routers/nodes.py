@@ -1110,7 +1110,7 @@ def get_remote_hosts(node_id: int, _: User = Depends(require_admin), db: Session
     if not node:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Узел не найден")
     return NodeRemoteHostsResponse(
-        hosts=parse_hosts_json(node.openvpn_remote_hosts),
+        hosts=parse_hosts_json(node.openvpn_remote_hosts, include_alt=True),
         apply_to_wireguard=node.wireguard_use_first_remote,
     )
 

@@ -21,3 +21,15 @@ def test_direct_host_keeps_native_port():
 def test_awg3_client_port_goes_to_relay_listen_port():
     assert apply(CONF.format(51987), "ru2.example:6201") == "[Peer]\nEndpoint = ru2.example:6206\n"
     assert apply(CONF.format(51987), "5.231.45.69") == "[Peer]\nEndpoint = 5.231.45.69:51987\n"
+
+
+def test_alt_address_only_for_matching_client_suffix():
+    from app.services.openvpn_remote_hosts import hosts_for_client, normalize_hosts, plain_hosts
+
+    hosts = normalize_hosts(["ru2.example:6100", "_2=77.1.2.3:6500"])
+    assert hosts_for_client(hosts, "AT_Keenetic_HM_2") == ["77.1.2.3:6500"]
+    assert hosts_for_client(hosts, "AT_Keenetic_HM") == ["ru2.example:6100"]
+    assert hosts_for_client(hosts, "AT_Keenetic_HM_22") == ["ru2.example:6100"]
+    assert hosts_for_client(hosts, "antizapret-AT_Keenetic_HM_2-(1.2.3.4)-udp") == ["77.1.2.3:6500"]
+    assert plain_hosts(hosts) == ["ru2.example:6100"]
+    assert apply(CONF.format(51987), hosts_for_client(hosts, "AT_Keenetic_HM_2")[0]) == "[Peer]\nEndpoint = 77.1.2.3:6506\n"
