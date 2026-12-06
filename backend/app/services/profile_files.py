@@ -40,7 +40,8 @@ def profile_filename_matches_client(filename: str, client_name: str, *, suffix: 
         return False
     extracted = extract_client_from_profile_filename(filename)
     if extracted is not None:
-        return extracted == client_name
+        # стандартный клиент AZ: сертификат antizapret-client, а файлы называются <тип>-client-(хост)
+        return extracted == client_name or (client_name == "antizapret-client" and extracted == "client")
     return client_name in filename
 
 
