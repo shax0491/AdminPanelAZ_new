@@ -208,10 +208,13 @@ def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
     if not remote_idxs or not pairs:
         return content
     new_remotes: list[str] = []
+    # порты реле (host:порт) не должны попадать в «родные» пары: после дискового патча файл уже содержит remote реле
+    relay_ports = {split_host_port(h)[1] for h in hosts if split_host_port(h)[1]}
+    native_pairs = [pr for pr in pairs if pr[0] not in relay_ports] or pairs
     for host in hosts:
         host, own_port = split_host_port(host)
         # «host:port» (например ru2:6301): свой порт на каждый протокол из исходных remote, а не порты узла
-        for port, proto in ([(own_port, p) for p in dict.fromkeys(pr for _, pr in pairs)] if own_port else pairs):
+        for port, proto in ([(own_port, p) for p in dict.fromkeys(pr for _, pr in pairs)] if own_port else native_pairs):
             if proto:
                 new_remotes.append(f"remote {host} {port} {proto}\n")
             else:

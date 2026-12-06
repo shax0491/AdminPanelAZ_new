@@ -33,3 +33,12 @@ def test_alt_address_only_for_matching_client_suffix():
     assert hosts_for_client(hosts, "antizapret-AT_Keenetic_HM_2-(1.2.3.4)-udp") == ["77.1.2.3:6500"]
     assert plain_hosts(hosts) == ["ru2.example:6100"]
     assert apply(CONF.format(51987), hosts_for_client(hosts, "AT_Keenetic_HM_2")[0]) == "[Peer]\nEndpoint = 77.1.2.3:6506\n"
+
+
+def test_openvpn_native_hosts_do_not_inherit_relay_port():
+    from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts
+
+    src = "remote ru2.x.ru 6201 udp4\nremote de2.x.ru 50443 udp4\nremote de2.x.ru 504 udp4\n"
+    out = apply_openvpn_remote_hosts(src, ["ru2.x.ru:6201", "de2.x.ru"])
+    assert "remote de2.x.ru 6201" not in out
+    assert "remote ru2.x.ru 6201 udp4" in out and "remote de2.x.ru 50443 udp4" in out
