@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from sqlalchemy.orm import Session
 
 from app.models import Node, VpnType
-from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts, parse_hosts_json
+from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts, hosts_for_client, parse_hosts_json, plain_hosts
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host
 
@@ -19,7 +19,7 @@ def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
     node = db.query(Node).filter(Node.id == node_id).first()
     if not node:
         return []
-    return parse_hosts_json(node.openvpn_remote_hosts)
+    return parse_hosts_json(node.openvpn_remote_hosts, include_alt=True)
 
 
 def patch_openvpn_profiles_on_node(
@@ -34,6 +34,7 @@ def patch_openvpn_profiles_on_node(
     clients are patched. Failures on individual files are collected in
     ``warnings``; they never undo a completed create/recreate.
     """
+    hosts = plain_hosts(hosts)  # адреса «_2=…» подставляются только при выдаче
     if not hosts:
         return {"patched": 0, "warnings": []}
     patched = 0
@@ -109,6 +110,8 @@ def profile_files_for_delivery(adapter, client_name: str, vpn_type) -> list[dict
 
 
 def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
+    client = path[len(AWG3_VIRTUAL_PREFIX):] if path.startswith(AWG3_VIRTUAL_PREFIX) else PurePosixPath(path.replace("\\", "/")).stem
+    hosts = hosts_for_client(hosts, client)
     if path.startswith(AWG3_VIRTUAL_PREFIX):
         cfg = adapter.awg3_client_config(path[len(AWG3_VIRTUAL_PREFIX):])
         return apply_first_remote_endpoint(cfg, hosts[0]) if hosts else cfg

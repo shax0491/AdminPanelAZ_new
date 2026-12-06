@@ -14,6 +14,10 @@ _HOSTNAME_RE = re.compile(
 )
 
 
+# «_2=77.1.2.3:6100» - адрес только для клиентов, имя которых оканчивается на «_2» (отдельный маршрут, например через домашний прокси)
+_ALT_RE = re.compile(r"^(?P<sfx>[A-Za-z0-9_-]{1,20})=(?P<addr>\S+)$")
+
+
 class RemoteHostsError(ValueError):
     """Validation error with a Russian message in args[0]."""
 
@@ -59,6 +63,25 @@ def validate_host(host: str) -> str:
     return value
 
 
+def split_alt(value: str) -> tuple[str | None, str]:
+    """«_2=host:port» -> («_2», «host:port»); обычный адрес -> (None, адрес)."""
+    m = _ALT_RE.match((value or "").strip())
+    return (m.group("sfx"), m.group("addr")) if m else (None, (value or "").strip())
+
+
+def plain_hosts(hosts: list[str] | None) -> list[str]:
+    return [h for h in (hosts or []) if split_alt(h)[0] is None]
+
+
+def hosts_for_client(hosts: list[str] | None, client_name: str) -> list[str]:
+    """Адреса для конкретного клиента: строки «суффикс=адрес» с подходящим суффиксом, иначе обычные."""
+    matched = [
+        a for sfx, a in (split_alt(h) for h in hosts or [])
+        if sfx and re.search(re.escape(sfx) + r"(?=$|[-.(])", client_name or "")
+    ]
+    return matched or plain_hosts(hosts)
+
+
 def normalize_hosts(hosts: list[str] | None) -> list[str]:
     if not hosts:
         return []
@@ -67,7 +90,10 @@ def normalize_hosts(hosts: list[str] | None) -> list[str]:
     for raw in hosts:
         if raw is None or str(raw).strip() == "":
             continue
-        h = validate_host(str(raw))
+        sfx, addr = split_alt(str(raw))
+        h = validate_host(addr)
+        if sfx:
+            h = f"{sfx}={h}"
         key = h.lower()
         if key in seen:
             raise RemoteHostsError(f"Дубликат адреса: {h}")
@@ -78,7 +104,7 @@ def normalize_hosts(hosts: list[str] | None) -> list[str]:
     return out
 
 
-def parse_hosts_json(raw: str | None) -> list[str]:
+def parse_hosts_json(raw: str | None, *, include_alt: bool = False) -> list[str]:
     if raw is None or not isinstance(raw, (str, bytes, bytearray)):
         return []
     text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
@@ -91,7 +117,8 @@ def parse_hosts_json(raw: str | None) -> list[str]:
     if not isinstance(data, list):
         return []
     try:
-        return normalize_hosts([str(x) for x in data])
+        hosts = normalize_hosts([str(x) for x in data])
+        return hosts if include_alt else plain_hosts(hosts)
     except RemoteHostsError:
         return []
 
