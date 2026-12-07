@@ -632,7 +632,10 @@ class AdminNotifyService:
             )
             if author_action and actor_username:
                 # Своё действие не дублируем автору в личку; остальным админам — по-прежнему.
-                notify_users = [u for u in notify_users if u.username != actor_username]
+                # Если автор — единственный получатель (один админ с Telegram), ему отправляем: иначе уведомления не придут никому.
+                others = [u for u in notify_users if u.username != actor_username]
+                if others:
+                    notify_users = others
             if not notify_users:
                 return
 
