@@ -65,7 +65,7 @@ from app.services.openvpn_group import (
     set_user_openvpn_group,
 )
 from app.services.profile_delivery import load_node_remote_hosts, read_profile_file_for_delivery
-from app.services.openvpn_remote_hosts import hosts_for_client
+from app.services.openvpn_remote_hosts import RemoteHostsError, hosts_for_client, validate_host
 from app.services.wireguard_endpoint import apply_first_remote_endpoint
 from app.services.file_download import attachment_response
 from app.services.profile_download_name import build_profile_download_filename, enrich_profile_files
@@ -242,6 +242,7 @@ def _to_response(
         expires_at=config.expires_at,
         cert_days_left=days_remaining_until(config.cert_expires_at),
         description=config.description,
+        entry_host=getattr(config, "entry_host", None),
         created_at=config.created_at,
         updated_at=config.updated_at,
         profile_files=files,
@@ -627,6 +628,7 @@ def create_config(
 
     node = get_active_node(db)
     adapter = get_active_adapter(db)
+    entry_host = _validated_entry_host(payload.entry_host)
     try:
         config, ha_replicate_warning, ha_sync_task_id = provision_config(
             db,
@@ -643,6 +645,10 @@ def create_config(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    if entry_host:
+        config.entry_host = entry_host
+        db.commit()
+
     return _to_response(
         config,
         db,
@@ -655,6 +661,16 @@ def create_config(
         local_ip=_local_ip_for_config(db, config, adapter),
         viewer=current_user,
     )
+
+
+def _validated_entry_host(value: str | None) -> str | None:
+    """Свой адрес входа клиента: пусто -> None (стандартно), иначе host[:port] или IPv4."""
+    if value is None or not value.strip():
+        return None
+    try:
+        return validate_host(value.strip())
+    except RemoteHostsError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.get("/{config_id}", response_model=VpnConfigResponse)
@@ -705,6 +721,9 @@ def update_config(
 
     if payload.description is not None:
         config.description = payload.description
+        metadata_changed = True
+    if payload.entry_host is not None:
+        config.entry_host = _validated_entry_host(payload.entry_host)
         metadata_changed = True
     if payload.owner_id is not None:
         if current_user.role != UserRole.admin:

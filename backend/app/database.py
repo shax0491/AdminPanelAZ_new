@@ -815,6 +815,17 @@ def _migrate_connection_count_samples_awg2_column() -> None:
     logger.info("DB migration: added connection_count_samples.amneziawg2_count")
 
 
+def _migrate_vpn_configs_entry_host() -> None:
+    inspector = inspect(engine)
+    if "vpn_configs" not in inspector.get_table_names():
+        return
+    if "entry_host" in {c["name"] for c in inspector.get_columns("vpn_configs")}:
+        return
+    with _migration_transaction() as conn:
+        conn.execute(text("ALTER TABLE vpn_configs ADD COLUMN entry_host VARCHAR(255)"))
+    logger.info("DB migration: added vpn_configs.entry_host")
+
+
 def _migrate_connection_count_samples_awg3_column() -> None:
     inspector = inspect(engine)
     if "connection_count_samples" not in inspector.get_table_names():
@@ -1782,6 +1793,7 @@ def _run_db_migrations() -> None:
     _migrate_connection_count_samples_table()
     _migrate_connection_count_samples_awg2_column()
     _migrate_connection_count_samples_awg3_column()
+    _migrate_vpn_configs_entry_host()
     _migrate_panel_resource_sample_table()
     _migrate_active_web_session_table()
     _migrate_stage2_admin_productivity()

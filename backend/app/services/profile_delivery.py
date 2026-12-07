@@ -20,10 +20,18 @@ def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
     if not node:
         return []
     hosts = parse_hosts_json(node.openvpn_remote_hosts, include_alt=True)
-    if not any(split_alt(h)[0] for h in hosts):
+    from app.models import ConfigTag, VpnConfig, VpnConfigTagLink
+
+    # свой адрес входа у отдельных клиентов (VpnConfig.entry_host)
+    override = {
+        name.lower(): host
+        for name, host in db.query(VpnConfig.client_name, VpnConfig.entry_host)
+        .filter(VpnConfig.node_id == node_id, VpnConfig.entry_host.isnot(None), VpnConfig.entry_host != "")
+        .all()
+    }
+    if not override and not any(split_alt(h)[0] for h in hosts):
         return hosts
     # теги клиентов: тег с именем входа выбирает адрес (см. hosts_for_client)
-    from app.models import ConfigTag, VpnConfig, VpnConfigTagLink
 
     rows = (
         db.query(VpnConfig.client_name, ConfigTag.name)
@@ -35,7 +43,7 @@ def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
     assign: dict[str, list[str]] = {}
     for client, tag in rows:
         assign.setdefault(client.lower(), []).append(tag.lower())
-    return HostsList(hosts, assign)
+    return HostsList(hosts, assign, override)
 
 
 def patch_openvpn_profiles_on_node(

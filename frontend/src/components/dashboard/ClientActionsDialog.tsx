@@ -261,6 +261,7 @@ export default function ClientActionsDialog({
   const [accessUntilValue, setAccessUntilValue] = useState('')
   const [accessUntilConflict, setAccessUntilConflict] = useState<AccessUntilConflictState | null>(null)
   const [descriptionValue, setDescriptionValue] = useState('')
+  const [entryHostValue, setEntryHostValue] = useState('')
   const [unlockCodeDialogOpen, setUnlockCodeDialogOpen] = useState(false)
 
   const isAdmin = userRole === 'admin'
@@ -273,6 +274,7 @@ export default function ClientActionsDialog({
     setAccessUntilValue(isoToDateInput(value))
     setAccessUntilConflict(null)
     setDescriptionValue(config.description ?? '')
+    setEntryHostValue(config.entry_host ?? '')
     setUnlockCodeDialogOpen(false)
   }, [open, config?.id, config?.description, policy?.access_until])
 
@@ -628,6 +630,15 @@ export default function ClientActionsDialog({
     await runAction('save-description', async () => {
       await updateConfig(config.id, { description: next })
       onNotifySuccess(next ? 'Описание сохранено' : 'Описание очищено')
+    })
+  }
+
+  const handleEntryHostSave = async () => {
+    const next = entryHostValue.trim()
+    if (next === (config.entry_host ?? '').trim()) return
+    await runAction('save-entry-host', async () => {
+      await updateConfig(config.id, { entry_host: next })
+      onNotifySuccess(next ? 'Адрес входа сохранён' : 'Адрес входа сброшен на стандартный')
     })
   }
 
@@ -1148,6 +1159,40 @@ export default function ClientActionsDialog({
                         onClick={() => void handleDescriptionSave()}
                       >
                         {busyAction === 'save-description' ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : null}
+                        Сохранить
+                      </Button>
+                    </div>
+                  )}
+                  {isAdmin && (
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <Label htmlFor={`entry-host-${config.id}`}>Адрес входа</Label>
+                        <Input
+                          id={`entry-host-${config.id}`}
+                          value={entryHostValue}
+                          onChange={(e) => setEntryHostValue(e.target.value)}
+                          placeholder="Как у узла (по умолчанию)"
+                          maxLength={255}
+                          disabled={busyAction !== null || haReplicaReadonly}
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          Домен или IP (можно host:порт), через который этот клиент подключается к узлу. Пусто — стандартные адреса.
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        className="shrink-0"
+                        disabled={
+                          busyAction !== null ||
+                          haReplicaReadonly ||
+                          entryHostValue.trim() === (config.entry_host ?? '').trim()
+                        }
+                        onClick={() => void handleEntryHostSave()}
+                      >
+                        {busyAction === 'save-entry-host' ? (
                           <Loader2 size={14} className="animate-spin" />
                         ) : null}
                         Сохранить

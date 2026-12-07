@@ -114,6 +114,7 @@ export default function CreateClientDialog({
 
   const [clientName, setClientName] = useState('')
   const [description, setDescription] = useState('')
+  const [entryHost, setEntryHost] = useState('')
   const [selectedProtocols, setSelectedProtocols] = useState<VpnType[]>([])
   const [certDays, setCertDays] = useState(3650)
   const [accessUntilDate, setAccessUntilDate] = useState('')
@@ -134,6 +135,7 @@ export default function CreateClientDialog({
   const resetForm = () => {
     setClientName('')
     setDescription('')
+    setEntryHost('')
     setSelectedProtocols(availableProtocols)
     setCertDays(3650)
     setAccessUntilDate('')
@@ -266,6 +268,7 @@ export default function CreateClientDialog({
               awg3_mode: vpnType === 'amneziawg3' ? 'split' : undefined,
               cert_expire_days: vpnType === 'openvpn' ? certDays : undefined,
               description: description || undefined,
+              entry_host: isAdmin && entryHost.trim() ? entryHost.trim() : undefined,
               owner_id: isAdmin && ownerId ? ownerId : undefined,
             })
             created.push(vpnType)
@@ -547,6 +550,24 @@ export default function CreateClientDialog({
                   disabled={submitting}
                 />
               </div>
+              {isAdmin && (
+                <div className="space-y-2">
+                  <Label htmlFor="createEntryHost" className="lg:text-base">
+                    Адрес входа
+                  </Label>
+                  <Input
+                    id="createEntryHost"
+                    className={fieldClass}
+                    value={entryHost}
+                    onChange={(e) => setEntryHost(e.target.value)}
+                    placeholder="Как у узла (по умолчанию)"
+                    disabled={submitting}
+                  />
+                  <p className={hintClass}>
+                    Необязательно. Домен или IP (можно с портом: host:порт), через который клиент подключается к узлу. Пусто — стандартные адреса узла.
+                  </p>
+                </div>
+              )}
             </div>
 
             {isAdmin && (
