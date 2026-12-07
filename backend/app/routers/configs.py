@@ -65,7 +65,7 @@ from app.services.openvpn_group import (
     set_user_openvpn_group,
 )
 from app.services.profile_delivery import load_node_remote_hosts, read_profile_file_for_delivery
-from app.services.openvpn_remote_hosts import RemoteHostsError, hosts_for_client, validate_host
+from app.services.openvpn_remote_hosts import hosts_for_client, parse_hosts_json
 from app.services.wireguard_endpoint import apply_first_remote_endpoint
 from app.services.file_download import attachment_response
 from app.services.profile_download_name import build_profile_download_filename, enrich_profile_files
@@ -628,7 +628,7 @@ def create_config(
 
     node = get_active_node(db)
     adapter = get_active_adapter(db)
-    entry_host = _validated_entry_host(payload.entry_host)
+    entry_host = _validated_entry_host(payload.entry_host, db, node.id)
     try:
         config, ha_replicate_warning, ha_sync_task_id = provision_config(
             db,
@@ -663,14 +663,20 @@ def create_config(
     )
 
 
-def _validated_entry_host(value: str | None) -> str | None:
-    """Свой адрес входа клиента: пусто -> None (стандартно), иначе host[:port] или IPv4."""
+def _validated_entry_host(value: str | None, db: Session, node_id: int | None) -> str | None:
+    """Адрес входа клиента: пусто -> None (стандартно), иначе строка из списка remote узла."""
     if value is None or not value.strip():
         return None
-    try:
-        return validate_host(value.strip())
-    except RemoteHostsError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    node = db.query(Node).filter(Node.id == node_id).first() if node_id else None
+    if value.strip() not in (parse_hosts_json(node.openvpn_remote_hosts, include_alt=True) if node else []):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Адрес должен быть из списка remote узла")
+    return value.strip()
+
+
+@router.get("/entry-hosts", response_model=list[str])
+def list_entry_hosts(_: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Строки списка remote активного узла — варианты «Адреса входа»."""
+    return parse_hosts_json(get_active_node(db).openvpn_remote_hosts, include_alt=True)
 
 
 @router.get("/{config_id}", response_model=VpnConfigResponse)
@@ -723,7 +729,7 @@ def update_config(
         config.description = payload.description
         metadata_changed = True
     if payload.entry_host is not None:
-        config.entry_host = _validated_entry_host(payload.entry_host)
+        config.entry_host = _validated_entry_host(payload.entry_host, db, config.node_id)
         metadata_changed = True
     if payload.owner_id is not None:
         if current_user.role != UserRole.admin:

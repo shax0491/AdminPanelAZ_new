@@ -206,3 +206,8 @@ export async function fetchQrBlob(configId: number, path: string): Promise<QrBlo
   const downloadUrl = response.headers.get('X-Qr-Download-Url') ?? undefined
   return { blob: await response.blob(), contentMode, downloadUrl }
 }
+
+/** Строки списка remote активного узла: варианты «Адреса входа» клиента. */
+export async function getEntryHosts() {
+  return apiFetch<string[]>('/configs/entry-hosts')
+}

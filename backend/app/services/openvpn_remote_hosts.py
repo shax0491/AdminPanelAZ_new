@@ -69,6 +69,19 @@ def split_alt(value: str) -> tuple[str | None, str]:
     return (m.group("sfx"), m.group("addr")) if m else (None, (value or "").strip())
 
 
+def remap_entry_hosts(old: list[str], new: list[str], current: dict[int, str]) -> dict[int, str | None]:
+    """Синхронизация «Адреса входа» клиентов со списком remote: id -> новое значение (None = сбросить).
+    Адрес остался в списке — без изменений; строка заменена на месте — клиент получает новую;
+    строка удалена — сброс на стандартный."""
+    out: dict[int, str | None] = {}
+    for cid, val in current.items():
+        if val in new:
+            continue
+        i = old.index(val) if val in old else -1
+        out[cid] = new[i] if 0 <= i < len(new) and new[i] not in old else None
+    return out
+
+
 def plain_hosts(hosts: list[str] | None) -> list[str]:
     return [h for h in (hosts or []) if split_alt(h)[0] is None]
 
@@ -95,8 +108,8 @@ def hosts_for_client(hosts: list[str] | None, client_name: str) -> list[str]:
     keys = {name} | {name[: -len(x)] for x in ("_az", "_vpn") if name.endswith(x) and len(name) > len(x)}
     override = getattr(hosts, "override", None) or {}
     own = next((override[k] for k in keys if k in override), None)
-    if own:  # свой адрес клиента важнее тегов и стандартных адресов
-        return [own]
+    if own:  # выбранный адрес первым (AWG/WG берут первый), остальные — запасные remote для OpenVPN
+        return [own] + [h for h in plain_hosts(hosts) if h != own]
     tags = {t for k in keys for t in assign.get(k, [])}
     matched = [a for sfx, a in alts if sfx.lower() in tags]
     if not matched:
