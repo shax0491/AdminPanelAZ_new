@@ -1131,8 +1131,15 @@ def put_remote_hosts(
         hosts = normalize_hosts(payload.hosts)
     except RemoteHostsError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    old_hosts = parse_hosts_json(node.openvpn_remote_hosts, include_alt=True)
     node.openvpn_remote_hosts = hosts_to_json(hosts) if hosts else None
     node.wireguard_use_first_remote = payload.apply_to_wireguard
+    from app.models import VpnConfig
+    from app.services.openvpn_remote_hosts import remap_entry_hosts
+
+    rows = db.query(VpnConfig).filter(VpnConfig.node_id == node_id, VpnConfig.entry_host.isnot(None), VpnConfig.entry_host != "").all()
+    for cid, val in remap_entry_hosts(old_hosts, hosts, {r.id: r.entry_host for r in rows}).items():
+        next(r for r in rows if r.id == cid).entry_host = val
     node.updated_at = datetime.utcnow()
     db.add(node)
     db.commit()

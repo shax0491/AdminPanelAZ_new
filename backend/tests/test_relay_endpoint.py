@@ -58,7 +58,17 @@ def test_own_entry_host_beats_tags_and_defaults():
     from app.services.openvpn_remote_hosts import HostsList, hosts_for_client, validate_host
 
     hosts = HostsList(["de.example:50443"], {"phone": ["ru2"]}, {"phone": "77.1.2.3:6500", "tv": "ru.example"})
-    assert hosts_for_client(hosts, "Phone") == ["77.1.2.3:6500"]
-    assert hosts_for_client(hosts, "tv_az") == ["ru.example"]
+    assert hosts_for_client(hosts, "Phone") == ["77.1.2.3:6500", "de.example:50443"]  # выбранный первым, остальные запасные
+    assert hosts_for_client(hosts, "tv_az") == ["ru.example", "de.example:50443"]
     assert hosts_for_client(hosts, "other") == ["de.example:50443"]
     assert validate_host("77.1.2.3:6500") == "77.1.2.3:6500"
+
+
+def test_remap_entry_hosts_follows_the_list():
+    from app.services.openvpn_remote_hosts import remap_entry_hosts
+
+    old = ["lv1.example", "94.1.1.1", "ru2=ru2.example:6301"]
+    cur = {1: "94.1.1.1", 2: "lv1.example", 3: "ru2=ru2.example:6301"}
+    # 94.1.1.1 заменён на месте, lv1.example на месте, ru2 удалён
+    new = ["lv1.example", "95.2.2.2"]
+    assert remap_entry_hosts(old, new, cur) == {1: "95.2.2.2", 3: None}

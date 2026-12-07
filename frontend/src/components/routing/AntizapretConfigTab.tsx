@@ -9,6 +9,7 @@ import { applyWarpChanges } from '@/api/warpGeo'
 import { getIpv6Status } from '@/api/ipv6'
 import HaReplicaBanner from '@/components/dashboard/HaReplicaBanner'
 import { firstNonEmptyRemoteHost } from '@/components/proxy/RemoteHostsCard'
+import AdditionalFeaturesTab from '@/components/routing/AdditionalFeaturesTab'
 import OpenVpnPanelTab from '@/components/routing/OpenVpnPanelTab'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import ConfirmDialog, { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
@@ -53,7 +54,7 @@ import {
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
-type AntizapretPageTab = "setup" | "openvpn-panel";
+type AntizapretPageTab = "setup" | "openvpn-panel" | "extras";
 
 type FieldLayout = "list" | "grid";
 
@@ -748,7 +749,11 @@ export default function AntizapretConfigTab() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const pageTab: AntizapretPageTab =
-    searchParams.get("tab") === "openvpn-panel" ? "openvpn-panel" : "setup";
+    searchParams.get("tab") === "openvpn-panel"
+      ? "openvpn-panel"
+      : searchParams.get("tab") === "extras"
+        ? "extras"
+        : "setup";
 
   const setPageTab = useCallback(
     (next: AntizapretPageTab) => {
@@ -1114,6 +1119,14 @@ export default function AntizapretConfigTab() {
               </Badge>
             )}
           </TabsTrigger>
+          <TabsTrigger
+            value="extras"
+            className="shrink-0 snap-start gap-1.5 data-[state=active]:shadow-sm"
+          >
+            <Shield className="h-4 w-4" />
+            <span className="sm:hidden">Допы</span>
+            <span className="hidden sm:inline">Дополнительные возможности</span>
+          </TabsTrigger>
         </TabsList>
 
         <TabsContent
@@ -1382,6 +1395,10 @@ export default function AntizapretConfigTab() {
           className="mt-0 focus-visible:outline-none data-[state=inactive]:hidden"
         >
           {panelTab}
+        </TabsContent>
+
+        <TabsContent value="extras" className="mt-0 focus-visible:outline-none">
+          <AdditionalFeaturesTab />
         </TabsContent>
       </Tabs>
 

@@ -23,11 +23,13 @@ def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
     from app.models import ConfigTag, VpnConfig, VpnConfigTagLink
 
     # свой адрес входа у отдельных клиентов (VpnConfig.entry_host)
+    # строка должна быть в текущем списке remote (удалили — у клиента стандартный адрес); «ru2=ip:порт» -> «ip:порт»
     override = {
-        name.lower(): host
+        name.lower(): split_alt(host)[1]
         for name, host in db.query(VpnConfig.client_name, VpnConfig.entry_host)
         .filter(VpnConfig.node_id == node_id, VpnConfig.entry_host.isnot(None), VpnConfig.entry_host != "")
         .all()
+        if host in hosts
     }
     if not override and not any(split_alt(h)[0] for h in hosts):
         return hosts

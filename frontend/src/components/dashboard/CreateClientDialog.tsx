@@ -10,6 +10,7 @@ import {
 } from '@/api/client'
 import { setClientIpv6Profile, type ClientIpv6Profile } from '@/api/ipv6'
 import ClientIpv6Select from '@/components/dashboard/ClientIpv6Select'
+import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
 import ConfigOwnerSelect from '@/components/dashboard/ConfigOwnerSelect'
 import { Button } from '@/components/ui/button'
 import {
@@ -555,16 +556,15 @@ export default function CreateClientDialog({
                   <Label htmlFor="createEntryHost" className="lg:text-base">
                     Адрес входа
                   </Label>
-                  <Input
+                  <EntryHostSelect
                     id="createEntryHost"
-                    className={fieldClass}
+                    className={cn('w-full rounded-md border border-input bg-background px-3', fieldClass)}
                     value={entryHost}
-                    onChange={(e) => setEntryHost(e.target.value)}
-                    placeholder="Как у узла (по умолчанию)"
+                    onChange={setEntryHost}
                     disabled={submitting}
                   />
                   <p className={hintClass}>
-                    Необязательно. Домен или IP (можно с портом: host:порт), через который клиент подключается к узлу. Пусто — стандартные адреса узла.
+                    Необязательно. Адрес из списка remote узла; по умолчанию стандартный (AWG — первый адрес, OpenVPN — весь список).
                   </p>
                 </div>
               )}

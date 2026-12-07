@@ -48,6 +48,7 @@ import {
   setProfileTrafficLimits,
 } from '@/lib/profileTrafficLimit'
 import ClientIpv6Control from '@/components/dashboard/ClientIpv6Control'
+import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
 import ConfigOwnerSelect from '@/components/dashboard/ConfigOwnerSelect'
 import UnlockCodeCreateDialog from '@/components/dashboard/UnlockCodeCreateDialog'
 import ConfirmDialog, { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
@@ -1169,16 +1170,14 @@ export default function ClientActionsDialog({
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
                       <div className="min-w-0 flex-1 space-y-2">
                         <Label htmlFor={`entry-host-${config.id}`}>Адрес входа</Label>
-                        <Input
+                        <EntryHostSelect
                           id={`entry-host-${config.id}`}
                           value={entryHostValue}
-                          onChange={(e) => setEntryHostValue(e.target.value)}
-                          placeholder="Как у узла (по умолчанию)"
-                          maxLength={255}
+                          onChange={setEntryHostValue}
                           disabled={busyAction !== null || haReplicaReadonly}
                         />
                         <p className="text-xs text-muted-foreground">
-                          Домен или IP (можно host:порт), через который этот клиент подключается к узлу. Пусто — стандартные адреса.
+                          Адрес из списка remote узла (Настройки AntiZapret → OpenVPN). AWG/WG берут выбранный как Endpoint, OpenVPN ставит его первым. Удалили или изменили адрес в списке — у клиента обновится сам.
                         </p>
                       </div>
                       <Button
