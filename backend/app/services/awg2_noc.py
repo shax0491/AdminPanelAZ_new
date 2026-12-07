@@ -55,5 +55,5 @@ def fetch_awg2_peers_for_adapter(adapter: Any) -> list[WireGuardPeer]:
     try:
         return peers_from_awg2_monitoring(adapter.get_awg2_monitoring())
     except Exception as exc:
-        logger.warning("awg2 monitoring failed for %s: %s", adapter, exc)
+        logger.warning("awg2 monitoring failed for %s: %r", adapter, exc)
         return []

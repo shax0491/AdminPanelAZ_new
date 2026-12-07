@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from sqlalchemy.orm import Session
 
 from app.models import Node, VpnType
+from app.services.profile_files import extract_client_from_profile_filename
 from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, parse_hosts_json, plain_hosts, split_alt
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host
@@ -136,7 +137,12 @@ def profile_files_for_delivery(adapter, client_name: str, vpn_type) -> list[dict
 
 
 def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
-    client = path[len(AWG3_VIRTUAL_PREFIX):] if path.startswith(AWG3_VIRTUAL_PREFIX) else PurePosixPath(path.replace("\\", "/")).stem
+    if path.startswith(AWG3_VIRTUAL_PREFIX):
+        client = path[len(AWG3_VIRTUAL_PREFIX):]
+    else:
+        fname = PurePosixPath(path.replace("\\", "/")).name
+        # имя клиента, а не имя файла: по нему ищутся «Адрес входа» и теги (antizapret-alice-(host)-wg.conf -> alice)
+        client = extract_client_from_profile_filename(fname) or PurePosixPath(fname).stem
     hosts = hosts_for_client(hosts, client)
     if path.startswith(AWG3_VIRTUAL_PREFIX):
         cfg = adapter.awg3_client_config(path[len(AWG3_VIRTUAL_PREFIX):])
