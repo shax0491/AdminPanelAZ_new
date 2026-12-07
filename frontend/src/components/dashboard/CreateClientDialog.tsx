@@ -11,6 +11,7 @@ import {
 import { setClientIpv6Profile, type ClientIpv6Profile } from '@/api/ipv6'
 import ClientIpv6Select from '@/components/dashboard/ClientIpv6Select'
 import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
+import { ENTRY_HOST_CHOICE_MIN, useEntryHosts } from '@/components/dashboard/useEntryHosts'
 import ConfigOwnerSelect from '@/components/dashboard/ConfigOwnerSelect'
 import { Button } from '@/components/ui/button'
 import {
@@ -116,6 +117,7 @@ export default function CreateClientDialog({
   const [clientName, setClientName] = useState('')
   const [description, setDescription] = useState('')
   const [entryHost, setEntryHost] = useState('')
+  const entryHosts = useEntryHosts()
   const [selectedProtocols, setSelectedProtocols] = useState<VpnType[]>([])
   const [certDays, setCertDays] = useState(3650)
   const [accessUntilDate, setAccessUntilDate] = useState('')
@@ -551,13 +553,14 @@ export default function CreateClientDialog({
                   disabled={submitting}
                 />
               </div>
-              {isAdmin && (
+              {isAdmin && entryHosts.length >= ENTRY_HOST_CHOICE_MIN && (
                 <div className="space-y-2">
                   <Label htmlFor="createEntryHost" className="lg:text-base">
                     Адрес входа
                   </Label>
                   <EntryHostSelect
                     id="createEntryHost"
+                    hosts={entryHosts}
                     className={cn('w-full rounded-md border border-input bg-background px-3', fieldClass)}
                     value={entryHost}
                     onChange={setEntryHost}
