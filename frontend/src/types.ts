@@ -427,6 +427,8 @@ export interface VpnConfig {
   expires_at?: string | null
   cert_days_left?: number | null
   description?: string | null
+  /** Свой адрес входа клиента; пусто = стандартные адреса узла. */
+  entry_host?: string | null
   created_at: string
   updated_at: string
   tags?: ConfigTag[]

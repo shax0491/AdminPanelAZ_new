@@ -101,6 +101,7 @@ export async function createConfig(data: {
   cert_expire_days?: number
   ttl?: string
   description?: string
+  entry_host?: string
   owner_id?: number
   awg3_mode?: 'split' | 'full'
 }) {
@@ -116,7 +117,7 @@ export async function deleteConfig(id: number) {
 
 export async function updateConfig(
   id: number,
-  data: { description?: string; cert_expire_days?: number; owner_id?: number },
+  data: { description?: string; entry_host?: string; cert_expire_days?: number; owner_id?: number },
 ) {
   return apiFetch<VpnConfig>(`/configs/${id}`, {
     method: 'PATCH',

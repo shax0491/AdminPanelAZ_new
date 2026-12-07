@@ -661,12 +661,14 @@ class VpnConfigCreate(BaseModel):
     description: str | None = None
     owner_id: int | None = None
     awg3_mode: str | None = Field(default=None, pattern=r"^(split|full)$")
+    entry_host: str | None = Field(default=None, max_length=255)  # свой адрес входа; пусто = стандартно
 
 
 class VpnConfigUpdate(BaseModel):
     description: str | None = None
     cert_expire_days: int | None = Field(default=None, ge=1, le=3650)
     owner_id: int | None = None
+    entry_host: str | None = Field(default=None, max_length=255)  # "" = сбросить на стандартный
 
 
 class VpnConfigHaInfo(BaseModel):
@@ -689,6 +691,7 @@ class VpnConfigResponse(BaseModel):
     expires_at: datetime | None = None
     cert_days_left: int | None = None
     description: str | None
+    entry_host: str | None = None
     created_at: datetime
     updated_at: datetime
     profile_files: list[dict[str, str]] = []

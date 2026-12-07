@@ -52,3 +52,13 @@ def test_tag_selects_named_entry():
     assert hosts_for_client(hosts, "tv_az") == ["77.1.2.3:6500"]
     assert hosts_for_client(hosts, "other") == ["ru1.example:6100"]
     assert hosts_for_client(hosts, "phone_az") == ["ru2.example:6200"]
+
+
+def test_own_entry_host_beats_tags_and_defaults():
+    from app.services.openvpn_remote_hosts import HostsList, hosts_for_client, validate_host
+
+    hosts = HostsList(["de.example:50443"], {"phone": ["ru2"]}, {"phone": "77.1.2.3:6500", "tv": "ru.example"})
+    assert hosts_for_client(hosts, "Phone") == ["77.1.2.3:6500"]
+    assert hosts_for_client(hosts, "tv_az") == ["ru.example"]
+    assert hosts_for_client(hosts, "other") == ["de.example:50443"]
+    assert validate_host("77.1.2.3:6500") == "77.1.2.3:6500"

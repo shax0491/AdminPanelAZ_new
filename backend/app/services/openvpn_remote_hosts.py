@@ -77,10 +77,12 @@ class HostsList(list):
     """Адреса узла + таблица «клиент -> теги» (assign): тег клиента с именем входа выбирает строку «вход=адрес»."""
 
     assign: dict[str, list[str]]
+    override: dict[str, str]  # клиент -> свой адрес входа (VpnConfig.entry_host)
 
-    def __init__(self, items=(), assign: dict[str, list[str]] | None = None):
+    def __init__(self, items=(), assign: dict[str, list[str]] | None = None, override: dict[str, str] | None = None):
         super().__init__(items)
         self.assign = assign or {}
+        self.override = override or {}
 
 
 def hosts_for_client(hosts: list[str] | None, client_name: str) -> list[str]:
@@ -91,6 +93,10 @@ def hosts_for_client(hosts: list[str] | None, client_name: str) -> list[str]:
     name = (client_name or "").lower()
     # запись реестра AmneziaWG 3 «имя_az» / «имя_vpn» -> имя клиента
     keys = {name} | {name[: -len(x)] for x in ("_az", "_vpn") if name.endswith(x) and len(name) > len(x)}
+    override = getattr(hosts, "override", None) or {}
+    own = next((override[k] for k in keys if k in override), None)
+    if own:  # свой адрес клиента важнее тегов и стандартных адресов
+        return [own]
     tags = {t for k in keys for t in assign.get(k, [])}
     matched = [a for sfx, a in alts if sfx.lower() in tags]
     if not matched:
