@@ -187,13 +187,13 @@ def test_reverse_wireguard_client_is_persistent_and_dual_stack():
         address4="10.250.0.2/30",
         address6="fdaf:250::2/64",
         peer_public_key="relay-public",
-        peer_endpoint="77.37.174.115:52999",
+        peer_endpoint="203.0.113.7:52999",
         allowed_ips="10.250.0.1/32, fdaf:250::1/128",
     )
 
     assert "PrivateKey = exit-private" in result
     assert "Address = 10.250.0.2/30, fdaf:250::2/64" in result
-    assert "Endpoint = 77.37.174.115:52999" in result
+    assert "Endpoint = 203.0.113.7:52999" in result
     assert "PersistentKeepalive = 15" in result
 
 

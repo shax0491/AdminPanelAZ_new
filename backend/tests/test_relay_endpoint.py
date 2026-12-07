@@ -14,25 +14,25 @@ def test_unmapped_port_is_kept():
 
 
 def test_direct_host_keeps_native_port():
-    assert apply(CONF.format(51443), "5.231.45.69") == "[Peer]\nEndpoint = 5.231.45.69:51443\n"
+    assert apply(CONF.format(51443), "198.51.100.5") == "[Peer]\nEndpoint = 198.51.100.5:51443\n"
     assert apply(CONF.format(51443), "de2.example") == "[Peer]\nEndpoint = de2.example:51443\n"
 
 
 def test_awg3_client_port_goes_to_relay_listen_port():
     assert apply(CONF.format(51987), "ru2.example:6201") == "[Peer]\nEndpoint = ru2.example:6206\n"
-    assert apply(CONF.format(51987), "5.231.45.69") == "[Peer]\nEndpoint = 5.231.45.69:51987\n"
+    assert apply(CONF.format(51987), "198.51.100.5") == "[Peer]\nEndpoint = 198.51.100.5:51987\n"
 
 
 def test_alt_address_only_for_matching_client_suffix():
     from app.services.openvpn_remote_hosts import hosts_for_client, normalize_hosts, plain_hosts
 
     hosts = normalize_hosts(["ru2.example:6100", "_2=77.1.2.3:6500"])
-    assert hosts_for_client(hosts, "AT_Keenetic_HM_2") == ["77.1.2.3:6500"]
-    assert hosts_for_client(hosts, "AT_Keenetic_HM") == ["ru2.example:6100"]
-    assert hosts_for_client(hosts, "AT_Keenetic_HM_22") == ["ru2.example:6100"]
-    assert hosts_for_client(hosts, "antizapret-AT_Keenetic_HM_2-(1.2.3.4)-udp") == ["77.1.2.3:6500"]
+    assert hosts_for_client(hosts, "phone_2") == ["77.1.2.3:6500"]
+    assert hosts_for_client(hosts, "phone") == ["ru2.example:6100"]
+    assert hosts_for_client(hosts, "phone_22") == ["ru2.example:6100"]
+    assert hosts_for_client(hosts, "antizapret-phone_2-(1.2.3.4)-udp") == ["77.1.2.3:6500"]
     assert plain_hosts(hosts) == ["ru2.example:6100"]
-    assert apply(CONF.format(51987), hosts_for_client(hosts, "AT_Keenetic_HM_2")[0]) == "[Peer]\nEndpoint = 77.1.2.3:6506\n"
+    assert apply(CONF.format(51987), hosts_for_client(hosts, "phone_2")[0]) == "[Peer]\nEndpoint = 77.1.2.3:6506\n"
 
 
 def test_openvpn_native_hosts_do_not_inherit_relay_port():
@@ -42,3 +42,13 @@ def test_openvpn_native_hosts_do_not_inherit_relay_port():
     out = apply_openvpn_remote_hosts(src, ["ru2.x.ru:6201", "de2.x.ru"])
     assert "remote de2.x.ru 6201" not in out
     assert "remote ru2.x.ru 6201 udp4" in out and "remote de2.x.ru 50443 udp4" in out
+
+
+def test_tag_selects_named_entry():
+    from app.services.openvpn_remote_hosts import HostsList, hosts_for_client, normalize_hosts
+
+    hosts = HostsList(normalize_hosts(["ru1.example:6100", "ru2=ru2.example:6200", "vm=77.1.2.3:6500"]), {"phone": ["ru2"], "tv": ["vm"], "tv_az": ["vm"]})
+    assert hosts_for_client(hosts, "Phone") == ["ru2.example:6200"]
+    assert hosts_for_client(hosts, "tv_az") == ["77.1.2.3:6500"]
+    assert hosts_for_client(hosts, "other") == ["ru1.example:6100"]
+    assert hosts_for_client(hosts, "phone_az") == ["ru2.example:6200"]

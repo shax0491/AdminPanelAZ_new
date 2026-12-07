@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from sqlalchemy.orm import Session
 
 from app.models import Node, VpnType
-from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts, hosts_for_client, parse_hosts_json, plain_hosts
+from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, parse_hosts_json, plain_hosts, split_alt
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host
 
@@ -19,7 +19,23 @@ def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
     node = db.query(Node).filter(Node.id == node_id).first()
     if not node:
         return []
-    return parse_hosts_json(node.openvpn_remote_hosts, include_alt=True)
+    hosts = parse_hosts_json(node.openvpn_remote_hosts, include_alt=True)
+    if not any(split_alt(h)[0] for h in hosts):
+        return hosts
+    # теги клиентов: тег с именем входа выбирает адрес (см. hosts_for_client)
+    from app.models import ConfigTag, VpnConfig, VpnConfigTagLink
+
+    rows = (
+        db.query(VpnConfig.client_name, ConfigTag.name)
+        .join(VpnConfigTagLink, VpnConfigTagLink.vpn_config_id == VpnConfig.id)
+        .join(ConfigTag, ConfigTag.id == VpnConfigTagLink.tag_id)
+        .filter(VpnConfig.node_id == node_id)
+        .all()
+    )
+    assign: dict[str, list[str]] = {}
+    for client, tag in rows:
+        assign.setdefault(client.lower(), []).append(tag.lower())
+    return HostsList(hosts, assign)
 
 
 def patch_openvpn_profiles_on_node(

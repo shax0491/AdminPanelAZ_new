@@ -121,7 +121,7 @@ export default function ProxyHubView() {
         const linkedVpn = nodes.find((n) => n.id === node.linked_vpn_node_id)
         // Auto-installed co-located proxies are registered with their VPN
         // sibling's DOMAIN NAME as their own host (e.g. proxy host
-        // "de1.hoststatus2346.ru" for VPN node named "de1.hoststatus2346.ru")
+        // "vpn1.example.com" for VPN node named "vpn1.example.com")
         // - the VPN node's own `host` field is its raw IP, so comparing
         // node.host to linkedVpn.host (IP vs domain) never matches and let
         // every dormant shadow straight through. Compare against the VPN
