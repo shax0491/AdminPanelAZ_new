@@ -251,3 +251,32 @@ def test_background_result_is_read_for_author_only_when_clean(env):
 
     assert first_unread == 4
     assert second_unread == 5
+
+
+def _telegram_send(monkeypatch, db, users, event, actor):
+    """Прогоняет AdminNotifyService.send с включённым Telegram и возвращает, кому ушло сообщение."""
+    from app.services import admin_notify
+
+    sent: list[str] = []
+    settings = {"telegram_notify_enabled": "true", "telegram_bot_token": "t"}
+    monkeypatch.setattr(admin_notify, "_get_setting", lambda _db, key, default="": settings.get(key, default))
+    monkeypatch.setattr(admin_notify, "get_feature_service", lambda: type("F", (), {"is_enabled": lambda self, k: True})())
+    monkeypatch.setattr(admin_notify, "filter_notify_recipients", lambda _db, rows, _get: rows)
+    monkeypatch.setattr(User, "has_tg_notify_event", lambda self, key: True)
+    monkeypatch.setattr(admin_notify, "dispatch_admin_notify", lambda _db, **kw: sent.extend(u.username for u in kw["recipients"]))
+    for index, user in enumerate(users, start=1):
+        user.telegram_id = str(index)
+    db.commit()
+    AdminNotifyService().send(db, event, actor_username=actor, target_name="ivan")
+    return sent
+
+
+def test_sole_admin_gets_own_action_in_telegram(env, monkeypatch):
+    """Единственный получатель — автор: свои создания и удаления ему всё равно приходят."""
+    db, first, second = env
+    assert _telegram_send(monkeypatch, db, [first], "config_delete", first.username) == ["first"]
+
+
+def test_author_skipped_when_other_admins_get_it(env, monkeypatch):
+    db, first, second = env
+    assert _telegram_send(monkeypatch, db, [first, second], "config_delete", first.username) == ["second"]
