@@ -77,12 +77,12 @@ describe('WarpDnsCard', () => {
         top_clients: {
           available: true,
           reason: null,
-          clients: [{ ip: '10.29.0.3', name: 'AT_Keenetic_WRK', protocol: 'OpenVPN', flows: 7, foreign: 2 }],
+          clients: [{ ip: '10.29.0.3', name: 'AT_Router_WRK', protocol: 'OpenVPN', flows: 7, foreign: 2 }],
         },
       }),
     )
     render(<WarpDnsCard nodeId={1} />)
-    expect(await screen.findByText('AT_Keenetic_WRK')).toBeTruthy()
+    expect(await screen.findByText('AT_Router_WRK')).toBeTruthy()
     expect(screen.getByText('OpenVPN')).toBeTruthy()
   })
 })

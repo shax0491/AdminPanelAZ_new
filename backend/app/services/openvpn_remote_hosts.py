@@ -14,7 +14,7 @@ _HOSTNAME_RE = re.compile(
 )
 
 
-# «_2=77.1.2.3:6100» - адрес только для клиентов, имя которых оканчивается на «_2» (отдельный маршрут, например через домашний прокси)
+# «ru2=77.1.2.3:6100» - именованный вход: получают клиенты с тегом «ru2» (или, по-старому, с именем на «ru2»); обычные адреса - для остальных
 _ALT_RE = re.compile(r"^(?P<sfx>[A-Za-z0-9_-]{1,20})=(?P<addr>\S+)$")
 
 
@@ -73,12 +73,28 @@ def plain_hosts(hosts: list[str] | None) -> list[str]:
     return [h for h in (hosts or []) if split_alt(h)[0] is None]
 
 
+class HostsList(list):
+    """Адреса узла + таблица «клиент -> теги» (assign): тег клиента с именем входа выбирает строку «вход=адрес»."""
+
+    assign: dict[str, list[str]]
+
+    def __init__(self, items=(), assign: dict[str, list[str]] | None = None):
+        super().__init__(items)
+        self.assign = assign or {}
+
+
 def hosts_for_client(hosts: list[str] | None, client_name: str) -> list[str]:
-    """Адреса для конкретного клиента: строки «суффикс=адрес» с подходящим суффиксом, иначе обычные."""
-    matched = [
-        a for sfx, a in (split_alt(h) for h in hosts or [])
-        if sfx and re.search(re.escape(sfx) + r"(?=$|[-.(])", client_name or "")
-    ]
+    """Адреса для клиента. 1) тег клиента = имя входа («ru2=1.2.3.4:6100», тег «ru2»);
+    2) устаревшее правило: суффикс имени клиента равен имени входа («_2=…» и клиент «…_2»); 3) обычные адреса."""
+    alts = [(sfx, a) for sfx, a in (split_alt(h) for h in hosts or []) if sfx]
+    assign = getattr(hosts, "assign", None) or {}
+    name = (client_name or "").lower()
+    # запись реестра AmneziaWG 3 «имя_az» / «имя_vpn» -> имя клиента
+    keys = {name} | {name[: -len(x)] for x in ("_az", "_vpn") if name.endswith(x) and len(name) > len(x)}
+    tags = {t for k in keys for t in assign.get(k, [])}
+    matched = [a for sfx, a in alts if sfx.lower() in tags]
+    if not matched:
+        matched = [a for sfx, a in alts if re.search(re.escape(sfx) + r"(?=$|[-.(])", client_name or "")]
     return matched or plain_hosts(hosts)
 
 
