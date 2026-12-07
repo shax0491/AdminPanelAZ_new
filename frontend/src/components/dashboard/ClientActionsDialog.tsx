@@ -49,6 +49,7 @@ import {
 } from '@/lib/profileTrafficLimit'
 import ClientIpv6Control from '@/components/dashboard/ClientIpv6Control'
 import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
+import { ENTRY_HOST_CHOICE_MIN, useEntryHosts } from '@/components/dashboard/useEntryHosts'
 import ConfigOwnerSelect from '@/components/dashboard/ConfigOwnerSelect'
 import UnlockCodeCreateDialog from '@/components/dashboard/UnlockCodeCreateDialog'
 import ConfirmDialog, { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
@@ -263,6 +264,7 @@ export default function ClientActionsDialog({
   const [accessUntilConflict, setAccessUntilConflict] = useState<AccessUntilConflictState | null>(null)
   const [descriptionValue, setDescriptionValue] = useState('')
   const [entryHostValue, setEntryHostValue] = useState('')
+  const entryHosts = useEntryHosts()
   const [unlockCodeDialogOpen, setUnlockCodeDialogOpen] = useState(false)
 
   const isAdmin = userRole === 'admin'
@@ -1166,12 +1168,13 @@ export default function ClientActionsDialog({
                       </Button>
                     </div>
                   )}
-                  {isAdmin && (
+                  {isAdmin && entryHosts.length >= ENTRY_HOST_CHOICE_MIN && (
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
                       <div className="min-w-0 flex-1 space-y-2">
                         <Label htmlFor={`entry-host-${config.id}`}>Адрес входа</Label>
                         <EntryHostSelect
                           id={`entry-host-${config.id}`}
+                          hosts={entryHosts}
                           value={entryHostValue}
                           onChange={setEntryHostValue}
                           disabled={busyAction !== null || haReplicaReadonly}

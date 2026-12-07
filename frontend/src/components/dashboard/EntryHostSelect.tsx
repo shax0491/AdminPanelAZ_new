@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react'
-import { getEntryHosts } from '@/api/configs'
 
 interface Props {
   id: string
+  hosts: string[]
   value: string
   onChange: (v: string) => void
   disabled?: boolean
@@ -10,11 +9,7 @@ interface Props {
 }
 
 // Выбор адреса входа из списка remote узла (Настройки AntiZapret → OpenVPN). Пусто = стандартно: AWG — первый адрес, OpenVPN — весь список.
-export default function EntryHostSelect({ id, value, onChange, disabled, className }: Props) {
-  const [hosts, setHosts] = useState<string[]>([])
-  useEffect(() => {
-    getEntryHosts().then(setHosts).catch(() => setHosts([]))
-  }, [])
+export default function EntryHostSelect({ id, hosts, value, onChange, disabled, className }: Props) {
   // сохранённый адрес, которого уже нет в списке, не показываем как выбранный: клиент получает стандартный
   const current = hosts.includes(value) ? value : ''
   return (
