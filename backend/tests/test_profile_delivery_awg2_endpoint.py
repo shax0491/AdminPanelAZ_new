@@ -51,3 +51,17 @@ def test_stock_amneziawg_still_patched():
     )
 
     assert "Endpoint = proxy.example:52080" in out
+
+
+def test_entry_host_override_found_by_client_name_not_file_stem():
+    from app.services.openvpn_remote_hosts import HostsList
+
+    adapter = MagicMock()
+    adapter.read_profile_file.return_value = "[Peer]\nEndpoint = 203.0.113.10:41234\n"
+    hosts = HostsList(["relay.example:6100", "node.example"], override={"alice": "node.example"})
+
+    out = read_profile_file_for_delivery(
+        adapter, "/root/antizapret/client/wireguard/antizapret/antizapret-alice-(node.example)-wg.conf", hosts
+    )
+
+    assert "Endpoint = node.example:41234" in out
