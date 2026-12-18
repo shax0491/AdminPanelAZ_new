@@ -28,6 +28,10 @@ def apply_sqlite_connection_pragmas(cursor) -> None:
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA busy_timeout=30000")
     cursor.execute("PRAGMA foreign_keys=ON")
+    # В WAL NORMAL безопасен (не портит базу), но не ждёт fsync на каждую запись; кэш 32 МБ вместо 8, сортировки в памяти
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA cache_size=-32000")
+    cursor.execute("PRAGMA temp_store=MEMORY")
 
 
 @event.listens_for(engine, "connect")
