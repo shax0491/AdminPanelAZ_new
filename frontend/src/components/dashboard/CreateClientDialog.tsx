@@ -11,6 +11,7 @@ import {
 import { setClientIpv6Profile, type ClientIpv6Profile } from '@/api/ipv6'
 import ClientIpv6Select from '@/components/dashboard/ClientIpv6Select'
 import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
+import EntryPortsHint from '@/components/dashboard/EntryPortsHint'
 import { ENTRY_HOST_CHOICE_MIN, useEntryHosts } from '@/components/dashboard/useEntryHosts'
 import ConfigOwnerSelect from '@/components/dashboard/ConfigOwnerSelect'
 import { Button } from '@/components/ui/button'
@@ -569,6 +570,7 @@ export default function CreateClientDialog({
                   <p className={hintClass}>
                     Необязательно. Адрес из списка remote узла; по умолчанию стандартный (AWG — первый адрес, OpenVPN — весь список).
                   </p>
+                  <EntryPortsHint hosts={entryHosts} selected={entryHost} />
                 </div>
               )}
             </div>

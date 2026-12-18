@@ -49,6 +49,7 @@ import {
 } from '@/lib/profileTrafficLimit'
 import ClientIpv6Control from '@/components/dashboard/ClientIpv6Control'
 import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
+import EntryPortsHint from '@/components/dashboard/EntryPortsHint'
 import { ENTRY_HOST_CHOICE_MIN, useEntryHosts } from '@/components/dashboard/useEntryHosts'
 import ConfigOwnerSelect from '@/components/dashboard/ConfigOwnerSelect'
 import UnlockCodeCreateDialog from '@/components/dashboard/UnlockCodeCreateDialog'
@@ -1182,6 +1183,7 @@ export default function ClientActionsDialog({
                         <p className="text-xs text-muted-foreground">
                           Адрес из списка remote узла (Настройки AntiZapret → OpenVPN). AWG/WG берут выбранный как Endpoint, OpenVPN ставит его первым. Удалили или изменили адрес в списке — у клиента обновится сам.
                         </p>
+                        <EntryPortsHint hosts={entryHosts} selected={entryHostValue} />
                       </div>
                       <Button
                         type="button"
