@@ -36,6 +36,7 @@ from proxy_agent.iptables_dest import (
     IptablesApplyError,
     apply_iptables_plan,
     detect_proxy_destination,
+    filter_rules_for_destination,
     failover_status_from_rules,
     is_proxy_installed,
     plan_destination_rewrite,
@@ -248,7 +249,7 @@ class DestinationBody(BaseModel):
     destination_ip: str = Field(..., min_length=7, max_length=64)
 
 
-def _run_iptables_save_nat() -> str:
+def _run_iptables_save_nat(*, raw: bool = False) -> str:
     try:
         proc = subprocess.run(
             ["iptables-save", "-t", "nat"],
@@ -268,7 +269,10 @@ def _run_iptables_save_nat() -> str:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"iptables-save ошибка: {err}",
         )
-    return proc.stdout or ""
+    out = proc.stdout or ""
+    # Несколько агентов на одном хосте: каждый видит только правила своего узла (PROXY_AGENT_ONLY_DEST)
+    only = os.environ.get("PROXY_AGENT_ONLY_DEST", "").strip()
+    return out if raw or not only else filter_rules_for_destination(out, only)
 
 
 def _apply_iptables_plan(plan: list[list[str]]) -> None:
@@ -441,7 +445,7 @@ def proxy_destination(payload: DestinationBody, _: None = Depends(verify_api_key
         return _status_from_rules(rules)
 
     try:
-        plan = plan_destination_rewrite(rules, old_ip, new_ip)
+        plan = plan_destination_rewrite(_run_iptables_save_nat(raw=True), old_ip, new_ip)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if not plan:

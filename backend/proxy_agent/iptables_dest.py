@@ -67,6 +67,16 @@ def _iter_rule_lines(rules_text: str) -> Iterable[str]:
             yield line
 
 
+def filter_rules_for_destination(rules_text: str, ip: str) -> str:
+    """Оставить в выводе iptables-save только правила, где встречается ``ip`` (и служебные строки).
+
+    Нужно, когда на одном хосте работает несколько агентов, и каждый отвечает за свой узел.
+    """
+    pat = re.compile(rf"(?<![\d.]){re.escape(_parse_ipv4(ip))}(?!\d)")
+    kept = [ln for ln in rules_text.splitlines() if ln[:1] in "*:#" or ln.startswith("COMMIT") or pat.search(ln)]
+    return "\n".join(kept) + "\n"
+
+
 def detect_proxy_destination(rules_text: str) -> str | None:
     """Return DESTINATION IPv4 from AZ DNAT rules, else from SNAT -d, else None."""
     dnat_ips: list[str] = []

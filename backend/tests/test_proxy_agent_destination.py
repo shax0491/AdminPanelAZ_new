@@ -195,3 +195,19 @@ def test_apply_iptables_plan_rollbacks_on_mid_failure():
     assert calls[3] == invert_iptables_argv(plan[1])  # -A new1 → -D new1
     assert calls[4] == invert_iptables_argv(plan[0])  # -D old1 → -A old1
     assert len(calls) == 5
+
+
+def test_filter_rules_for_destination_keeps_only_own_rules():
+    from proxy_agent.iptables_dest import filter_rules_for_destination
+
+    text = (
+        "*nat\n:PREROUTING ACCEPT [0:0]\n"
+        "-A PREROUTING -d 198.51.100.1/32 -p udp --dport 51900 -j DNAT --to-destination 203.0.113.10\n"
+        "-A PREROUTING -d 198.51.100.1/32 -p udp --dport 51901 -j DNAT --to-destination 203.0.113.100\n"
+        "-A POSTROUTING -d 203.0.113.10/32 -j SNAT --to-source 198.51.100.1\n"
+        "COMMIT\n"
+    )
+    out = filter_rules_for_destination(text, "203.0.113.10")
+    assert "203.0.113.10" in out and "203.0.113.100" not in out
+    assert out.startswith("*nat") and "COMMIT" in out
+    assert detect_proxy_destination(out) == "203.0.113.10"
