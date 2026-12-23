@@ -58,8 +58,9 @@ jobs:
         run: PYTHONPATH=. pytest tests/ -q --tb=short
 
       # PYSEC-2026-4146 (PyJWT): no fixed release; only hits decode with verify_signature=False, unused here.
+      # CVE-2026-137940 (Pillow <= 13.0.0): no fixed release; ImageMath only, unused here. Drop when Pillow > 13.0.0 ships.
       - name: pip-audit (dependency vulnerabilities)
-        run: pip-audit -r backend/requirements.txt --ignore-vuln PYSEC-2026-4146
+        run: pip-audit -r backend/requirements.txt --ignore-vuln PYSEC-2026-4146 --ignore-vuln CVE-2026-137940
 
       - name: Bandit (security scan)
         run: bandit -c backend/bandit.yaml -r backend/app backend/node_agent -ll
