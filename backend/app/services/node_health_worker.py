@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from app.config import get_settings
 from app.database import SessionLocal
@@ -12,6 +13,11 @@ from app.services.dual_stack_panel import audit_node_network, probe_relay_link
 from app.services.background_gate import run_background_step
 
 logger = logging.getLogger(__name__)
+
+# Аудит и пробы каналов занимают 4-13 с на узел: по очереди проход растягивался на ~4 минуты,
+# и один потерянный опрос выглядел как 8 минут офлайна.
+POLL_WORKERS = 8
+_LINK_FAILURES = ("node_timeout", "node_unreachable")
 
 
 def _is_node_health_sync_enabled() -> bool:
@@ -37,27 +43,44 @@ async def run_node_health_loop():
 
 
 def _poll_all_nodes():
+    db = SessionLocal()
+    try:
+        node_ids = [node.id for node in db.query(Node).all()]
+    finally:
+        db.close()
+    with ThreadPoolExecutor(max_workers=POLL_WORKERS) as pool:
+        list(pool.map(_poll_node, node_ids))
+
+
+def _poll_node(node_id: int):
     from app.services.node_http_gate import NodeHttpBusy, node_http_gate_nonblocking
 
     db = SessionLocal()
+    name = node_id
     try:
-        nodes = db.query(Node).all()
-        for node in nodes:
-            try:
-                with node_http_gate_nonblocking():
-                    health = check_node_health(node)
-                if node.api_key_pending_encrypted and (
-                    health.get("status") == "online" or health.get("error_code") == "node_auth"
-                ):
-                    health = _finish_key_rotation(db, node, health)
-                update_node_from_health(node, health, db)
-                if health.get("status") == "online":
-                    audit_node_network(db, node)
-                    probe_relay_link(db, node)
-            except NodeHttpBusy:
-                logger.debug("Node health skipped for %s: agent slot busy", node.name)
-            except Exception as exc:
-                logger.debug("Node health poll failed for %s: %s", node.name, exc)
+        node = db.get(Node, node_id)
+        if node is None:
+            return
+        name = node.name
+        with node_http_gate_nonblocking():
+            health = check_node_health(node)
+            if health.get("error_code") in _LINK_FAILURES:
+                # Новое соединение с другого порта: одиночная потеря в сети не должна ронять узел.
+                logger.warning("Node %s: %s, retrying once", name, health.get("error_code"))
+                health = check_node_health(node)
+                logger.warning("Node %s: retry -> %s", name, health.get("status"))
+        if node.api_key_pending_encrypted and (
+            health.get("status") == "online" or health.get("error_code") == "node_auth"
+        ):
+            health = _finish_key_rotation(db, node, health)
+        update_node_from_health(node, health, db)
+        if health.get("status") == "online":
+            audit_node_network(db, node)
+            probe_relay_link(db, node)
+    except NodeHttpBusy:
+        logger.debug("Node health skipped for %s: agent slot busy", name)
+    except Exception as exc:
+        logger.debug("Node health poll failed for %s: %s", name, exc)
     finally:
         db.close()
 

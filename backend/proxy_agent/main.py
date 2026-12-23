@@ -375,6 +375,12 @@ def _status_from_rules(rules_text: str) -> dict:
     }
 
 
+def _relay_port_base() -> int | None:
+    """Начало сотни портов реле этого узла (6100, 6200, …): панель сама дописывает порт к адресу реле в профилях."""
+    value = os.environ.get("PROXY_AGENT_RELAY_PORT_BASE", "").strip()
+    return int(value) if value.isdigit() and 6000 <= int(value) < 7000 and int(value) % 100 == 0 else None
+
+
 @app.get("/health")
 def health(_: None = Depends(verify_api_key)):
     started = getattr(app.state, "started_at", None)
@@ -390,6 +396,7 @@ def health(_: None = Depends(verify_api_key)):
         "uptime_sec": max(0, int((now - started).total_seconds())),
         "listen_tls": bool(_uvicorn_ssl_kwargs()),
         "mtproxyl": _mtproxyl_present(),
+        "relay_port_base": _relay_port_base(),
     }
 
 

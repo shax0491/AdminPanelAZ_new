@@ -4,6 +4,8 @@ import ipaddress
 import json
 import re
 
+from app.services.wireguard_endpoint import RELAY_NATIVE_PORTS, relay_endpoint
+
 MAX_OPENVPN_REMOTE_HOSTS = 8
 
 _REMOTE_RE = re.compile(
@@ -55,8 +57,6 @@ def validate_host(host: str) -> str:
     except ValueError:
         parsed = None
     if parsed is not None:
-        if isinstance(parsed, ipaddress.IPv6Address):
-            raise RemoteHostsError("Поддерживаются IPv4 и доменные имена")
         return str(parsed)
     if not _HOSTNAME_RE.match(value):
         raise RemoteHostsError(f"Некорректный адрес: {value}")
@@ -193,9 +193,13 @@ def sync_openvpn_host_from_remotes(
     """
     if not hosts:
         return []
-    updates: dict[str, str] = {"openvpn_host": host_only(hosts[0])}
+    # адрес реле в setup не пишется: без пересчёта порта он неработоспособен; берётся первый прямой адрес узла
+    direct = next((h for h in plain_hosts(hosts) if split_host_port(h)[1] is None and ":" not in h), None)
+    if direct is None:
+        return []
+    updates: dict[str, str] = {"openvpn_host": direct}
     if apply_to_wireguard:
-        updates["wireguard_host"] = host_only(hosts[0])
+        updates["wireguard_host"] = direct
     try:
         adapter = adapter_factory()
         adapter.update_antizapret_settings(updates)
@@ -221,6 +225,23 @@ def append_host_to_allow_ips(content: str, host: str) -> tuple[str, bool]:
     return new, True
 
 
+# порты узла, которые он сам перенаправляет на OpenVPN: 80/508 -> VPN (50080), 443/504 -> AntiZapret (50443)
+_OVPN_PORT_ALIASES = {"80": "50080", "508": "50080", "443": "50443", "504": "50443"}
+
+
+def _is_relay_port(port: str) -> bool:
+    # РУ-реле выделяет узлу сотню 6x00..6x06, см. wireguard_endpoint.RELAY_NATIVE_PORTS
+    return 6000 <= int(port) < 7000
+
+
+def _relay_port_for(own_port: str, native_port: str) -> str:
+    """Порт реле под порт профиля: «relay:6201» даёт 6201 профилю AntiZapret и 6200 обычному VPN."""
+    if not _is_relay_port(own_port):
+        return own_port
+    native = _OVPN_PORT_ALIASES.get(native_port, native_port)
+    return relay_endpoint(f"relay:{own_port}", native)[1] if int(native) in RELAY_NATIVE_PORTS else own_port
+
+
 def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
     if not hosts:
         return content
@@ -242,14 +263,23 @@ def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
             pairs.append(pair)
     if not remote_idxs or not pairs:
         return content
+    # пары udp6/tcp6 рядом с udp4/tcp4 добавлены нами же (повторная обработка файла): в «родные» не берём
+    pairs = [(p, pr) for p, pr in pairs if not (pr and pr.endswith("6") and (p, pr[:-1] + "4") in pairs)]
     new_remotes: list[str] = []
     # порты реле (host:порт) не должны попадать в «родные» пары: после дискового патча файл уже содержит remote реле
     relay_ports = {split_host_port(h)[1] for h in hosts if split_host_port(h)[1]}
-    native_pairs = [pr for pr in pairs if pr[0] not in relay_ports] or pairs
+    hundreds = {int(p) // 100 for p in relay_ports if _is_relay_port(p)}
+    native_pairs = [pr for pr in pairs if pr[0] not in relay_ports and int(pr[0]) // 100 not in hundreds] or pairs
     for host in hosts:
         host, own_port = split_host_port(host)
-        # «host:port» (например ru2:6301): свой порт на каждый протокол из исходных remote, а не порты узла
-        for port, proto in ([(own_port, p) for p in dict.fromkeys(pr for _, pr in pairs)] if own_port else native_pairs):
+        # «host:port» (например relay:6301): порт реле под каждый порт и протокол исходных remote
+        relay_pairs = dict.fromkeys((_relay_port_for(own_port, p), pr) for p, pr in native_pairs) if own_port else native_pairs
+        # домен РУ-реле имеет A и AAAA, а шаблон узла пишет udp4: следом добавляется та же пара по IPv6
+        if own_port and _is_relay_port(own_port) and re.search(r"[A-Za-z]", host):
+            relay_pairs = list(relay_pairs) + [(p, pr[:-1] + "6") for p, pr in relay_pairs if pr and pr.endswith("4")]
+        if ":" in host:  # IPv6-адрес VPS: только по IPv6
+            relay_pairs = [(p, pr[:-1] + "6") for p, pr in relay_pairs if pr and pr.endswith("4")]
+        for port, proto in relay_pairs:
             if proto:
                 new_remotes.append(f"remote {host} {port} {proto}\n")
             else:
@@ -267,4 +297,14 @@ def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
             continue
         else:
             after.append(ln)
-    return "".join(before + new_remotes + after)
+    # 6 с на адрес: мёртвый вход (например IPv6 релея) не держит переход к следующему remote
+    return re.sub(r"(?m)^(\s*server-poll-timeout)[ \t]+\d+", r"\1 6", "".join(before + new_remotes + after))
+
+
+def ovpn_ipv4_only(content: str) -> str:
+    """Профиль клиента «ipv4»: без remote по IPv6 и без IPv6 внутри туннеля."""
+    content = re.sub(r"(?m)^remote[ \t]+\S+[ \t]+\d+[ \t]+(?:udp|tcp)6[ \t]*\r?\n", "", content)
+    if "pull-filter ignore \"route-ipv6\"" in content:
+        return content
+    add = "pull-filter ignore \"route-ipv6\"\npull-filter ignore \"ifconfig-ipv6\"\n"
+    return re.sub(r"(?m)^client[ \t]*\r?\n", lambda m: m.group(0) + add, content, count=1)

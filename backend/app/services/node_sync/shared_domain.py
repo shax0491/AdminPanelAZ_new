@@ -24,6 +24,7 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from app.models import Node, NodeSyncGroup, SyncStatus
+from app.services.profile_delivery import expand_relay_hosts
 from app.services.node_manager import get_adapter_for_node
 from app.services.node_sync.group_status import fail_group_on_error
 from app.services.node_sync.groups import (
@@ -168,7 +169,7 @@ def apply_shared_domain_to_members(
                 adapter = get_adapter_for_node(node)
                 doall_output = adapter.apply_config_changes()
                 recreate_output = adapter.recreate_profiles()
-                hosts = parse_hosts_json(node.openvpn_remote_hosts)
+                hosts = expand_relay_hosts(db, node.id, parse_hosts_json(node.openvpn_remote_hosts))
                 if is_primary:
                     primary_adapter = adapter
                     # Patch primary remotes before replicas copy profiles.

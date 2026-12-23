@@ -197,13 +197,16 @@ def test_health_worker_refreshes_dual_stack_after_online_health(monkeypatch):
 
     class FakeDb:
         def __init__(self):
-            self.query_node = type("Node", (), {"api_key_pending_encrypted": "", "name": "DE1"})()
+            self.query_node = type("Node", (), {"api_key_pending_encrypted": "", "name": "DE1", "id": 1})()
 
         def query(self, _model):
             return self
 
         def all(self):
             return [self.query_node]
+
+        def get(self, _model, _ident):
+            return self.query_node
 
         def close(self):
             pass

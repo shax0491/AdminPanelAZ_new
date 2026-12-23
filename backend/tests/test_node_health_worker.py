@@ -14,7 +14,9 @@ TIMEOUT = {"status": "offline", "error": "timeout"}
 
 def _poll(monkeypatch, node, healths, complete):
     db = MagicMock()
+    node.id = 1
     db.query.return_value.all.return_value = [node]
+    db.get.return_value = node
     monkeypatch.setattr(worker, "SessionLocal", lambda: db)
     answers = iter(healths)
     monkeypatch.setattr(worker, "check_node_health", lambda _node: next(answers))
@@ -73,3 +75,15 @@ def test_failed_completion_rolls_back_and_keeps_polling(monkeypatch):
 
     db.rollback.assert_called_once()
     assert updates == [AUTH_FAILED]
+
+
+def test_lost_poll_is_retried_before_marking_offline(monkeypatch):
+    node = SimpleNamespace(name="relay", api_key_pending_encrypted="")
+    lost = {"status": "offline", "error_code": "node_timeout"}
+    monkeypatch.setattr(worker, "audit_node_network", lambda *_: None)
+    monkeypatch.setattr(worker, "probe_relay_link", lambda *_: None)
+
+    _db, updates = _poll(monkeypatch, node, [lost, ONLINE], MagicMock())
+
+    assert updates == [ONLINE]
+

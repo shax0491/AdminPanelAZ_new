@@ -791,6 +791,9 @@ wizard_ask_proxy_agent() {
   print_info "Порт ${WIZ_PROXY_AGENT_PORT} лучше закрыть firewall: пускать только IP панели."
   wiz_prompt "IP панели для доступа к агенту (через запятую, пусто — без ограничения)" ""
   WIZ_PROXY_AGENT_ALLOWED_IPS="$REPLY"
+  wiz_prompt "Начало портов реле этого узла (6100, 6200, …); пусто — реле слушает порты самого узла" \
+    "$(agent_env_value "$PROXY_ENV_FILE" PROXY_AGENT_RELAY_PORT_BASE)"
+  WIZ_PROXY_AGENT_RELAY_PORT_BASE="$REPLY"
   echo
 }
 

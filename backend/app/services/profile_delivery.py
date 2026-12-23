@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import PurePosixPath
 
@@ -7,11 +8,32 @@ from sqlalchemy.orm import Session
 
 from app.models import Node, VpnType
 from app.services.profile_files import extract_client_from_profile_filename
-from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, parse_hosts_json, plain_hosts, split_alt
+from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, ovpn_ipv4_only, parse_hosts_json, plain_hosts, split_alt
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host
 
 logger = logging.getLogger(__name__)
+
+
+def expand_relay_hosts(db: Session, node_id: int, hosts: list[str]) -> list[str]:
+    """Адрес привязанного прокси-узла без порта получает порт из базы реле, которую сообщает его агент."""
+    bases: dict[str, int] = {}
+    for proxy in db.query(Node).filter(Node.node_kind == "proxy", Node.linked_vpn_node_id == node_id).all():
+        try:
+            base = json.loads(proxy.node_metadata or "{}").get("relay_port_base")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(base, int):
+            for address in (proxy.host, proxy.ipv4_address):
+                if address:
+                    bases[address.lower()] = base
+    out = []
+    for item in hosts:
+        tag, address = split_alt(item)  # «вход=адрес»: порт дописывается к адресу, тег остаётся
+        if address.lower() in bases:
+            address = f"{address}:{bases[address.lower()] + 1}"
+        out.append(f"{tag}={address}" if tag else address)
+    return out
 
 
 def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
@@ -20,17 +42,20 @@ def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
     node = db.query(Node).filter(Node.id == node_id).first()
     if not node:
         return []
-    hosts = parse_hosts_json(node.openvpn_remote_hosts, include_alt=True)
+    raw = parse_hosts_json(node.openvpn_remote_hosts, include_alt=True)
+    hosts = expand_relay_hosts(db, node_id, raw)
+    # «Адрес входа» клиента хранится так, как строка записана в списке (без порта реле)
+    expanded = {split_alt(a)[1]: split_alt(b)[1] for a, b in zip(raw, hosts)} | {a: split_alt(b)[1] for a, b in zip(raw, hosts)}
     from app.models import ConfigTag, VpnConfig, VpnConfigTagLink
 
     # свой адрес входа у отдельных клиентов (VpnConfig.entry_host)
     # строка должна быть в текущем списке remote (удалили — у клиента стандартный адрес); «ru2=ip:порт» -> «ip:порт»
     override = {
-        name.lower(): split_alt(host)[1]
+        name.lower(): expanded[host]
         for name, host in db.query(VpnConfig.client_name, VpnConfig.entry_host)
         .filter(VpnConfig.node_id == node_id, VpnConfig.entry_host.isnot(None), VpnConfig.entry_host != "")
         .all()
-        if host in hosts
+        if host in raw
     }
     if not override and not any(split_alt(h)[0] for h in hosts):
         return hosts
@@ -136,6 +161,17 @@ def profile_files_for_delivery(adapter, client_name: str, vpn_type) -> list[dict
     return adapter.get_profile_files(client_name, vt)
 
 
+def _client_is_ipv4_only(adapter, client: str) -> bool:
+    """Строка «имя ipv4» в ipv6-profile.txt узла; без строки клиент считается dual, как в awg3_clients."""
+    try:
+        text = adapter.read_config_file("ipv6-profile.txt")
+    except Exception as exc:  # noqa: BLE001 - выдача не должна падать из-за этого файла
+        logger.warning("profile delivery: ipv6-profile.txt unavailable: %s", exc)
+        return False
+    names = {client, f"antizapret-{client}"}
+    return any(p[0] in names and p[1] == "ipv4" for p in (ln.split() for ln in str(text).splitlines()) if len(p) >= 2)
+
+
 def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
     if path.startswith(AWG3_VIRTUAL_PREFIX):
         client = path[len(AWG3_VIRTUAL_PREFIX):]
@@ -150,7 +186,8 @@ def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
     raw = adapter.read_profile_file(path)
     name = PurePosixPath(path.replace("\\", "/")).name
     if name.lower().endswith(".ovpn"):
-        return apply_openvpn_remote_hosts(raw, hosts)
+        out = apply_openvpn_remote_hosts(raw, hosts)
+        return ovpn_ipv4_only(out) if _client_is_ipv4_only(adapter, client) else out
     proto = protocol_key_from_file(protocol="", path=path)
     if proto in ("wireguard", "amneziawg", "amneziawg2") or name.lower().endswith(".conf"):
         # GubernievS / AZ-AWG2: Endpoint host is WIREGUARD_HOST, never the OpenVPN remote list.

@@ -607,7 +607,7 @@ function ConnectionAddressesCard({
                 </div>
                 <p className="text-xs text-muted-foreground">
                   {listSynced
-                    ? 'Адрес берётся из списка remote (первый в списке). Чтобы поменять, отредактируйте список.'
+                    ? 'Значение из setup узла: его первый прямой адрес из списка remote. Релеи из списка попадают только в remote профилей.'
                     : fieldDisplay(openvpnField).description}
                 </p>
                 <p className="font-mono text-[10px] text-muted-foreground/70">
@@ -616,7 +616,7 @@ function ConnectionAddressesCard({
               </div>
               <Input
                 id={openvpnField.html_id || openvpnField.key}
-                value={listSynced ? (syncedOpenvpnHost ?? '') : (draft.openvpn_host ?? '')}
+                value={draft.openvpn_host ?? ''}
                 disabled={disabled}
                 readOnly={listSynced}
                 className={cn(listSynced && 'bg-muted/40')}
@@ -670,7 +670,7 @@ function ConnectionAddressesCard({
                 </div>
                 <p className="text-xs text-muted-foreground">
                   {wireguardSynced
-                    ? 'Включена галочка «Также для AmneziaWG / WireGuard»: адрес берётся из списка remote (первый в списке). Чтобы поменять, отредактируйте список.'
+                    ? 'Значение из setup узла. Галочка «Также для AmneziaWG / WireGuard» включена: Endpoint профилей берётся из первой строки списка remote.'
                     : fieldDisplay(wireguardField).description}
                 </p>
                 <p className="font-mono text-[10px] text-muted-foreground/70">
@@ -679,7 +679,7 @@ function ConnectionAddressesCard({
               </div>
               <Input
                 id={wireguardField.html_id || wireguardField.key}
-                value={wireguardSynced ? (syncedOpenvpnHost ?? '') : (draft.wireguard_host ?? '')}
+                value={draft.wireguard_host ?? ''}
                 disabled={disabled}
                 readOnly={wireguardSynced}
                 className={cn(wireguardSynced && 'bg-muted/40')}

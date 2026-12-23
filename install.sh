@@ -1549,6 +1549,7 @@ setup_proxy_env() {
   fi
 
   agent_env_preserve "$PROXY_ENV_FILE" PROXY
+  local old_relay_base="$(agent_env_value "$PROXY_ENV_FILE" PROXY_AGENT_RELAY_PORT_BASE)"
   log "Создание $PROXY_ENV_FILE"
   if [[ -f "$PROXY_ENV_EXAMPLE" ]]; then
     cp "$PROXY_ENV_EXAMPLE" "$PROXY_ENV_FILE"
@@ -1575,6 +1576,10 @@ setup_proxy_env() {
   proxy_env_set PROXY_AGENT_STATE_DIR "$proxy_state"
   proxy_env_set PROXY_AGENT_HOST "0.0.0.0"
   proxy_env_set PROXY_AGENT_MODE "prod"
+  local relay_base="${WIZ_PROXY_AGENT_RELAY_PORT_BASE:-${PROXY_AGENT_RELAY_PORT_BASE:-$old_relay_base}}"
+  if [[ -n "$relay_base" ]]; then
+    proxy_env_set PROXY_AGENT_RELAY_PORT_BASE "$relay_base"
+  fi
 
   local allowed_ips="${WIZ_PROXY_AGENT_ALLOWED_IPS:-}"
   if [[ -n "$allowed_ips" ]]; then

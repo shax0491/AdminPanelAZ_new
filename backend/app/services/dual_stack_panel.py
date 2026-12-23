@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import threading
 import os
+import socket
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,15 @@ MH_NODES_FILE = Path(os.environ.get("MH_NODES_FILE", str(PRODUCTION_MH_NODES_FIL
 MH_REGISTRY_SYNC_TEST_MODE = os.environ.get("MH_REGISTRY_SYNC_TEST_MODE", "").lower() in {"1", "true", "yes"}
 
 
+_MH_REGISTRY_LOCK = threading.Lock()
+
+
 def _sync_mh_registry(node: Node) -> None:
+    with _MH_REGISTRY_LOCK:  # опрос узлов идёт параллельно, файл переписывается целиком
+        _write_mh_registry(node)
+
+
+def _write_mh_registry(node: Node) -> None:
     if MH_REGISTRY_SYNC_TEST_MODE and MH_NODES_FILE == PRODUCTION_MH_NODES_FILE:
         raise ValueError("тестовый режим sync не может использовать production registry")
     if node.node_kind != "vpn" or not MH_NODES_FILE.is_file():
@@ -71,6 +81,17 @@ def _probe_state(probe: Any) -> tuple[str, float | None]:
     return ("online" if probe["reachable"] else "offline"), (float(latency) if latency is not None else None)
 
 
+def _relay_dns_addresses(node: Node) -> dict[str, str]:
+    """Адреса прокси-узла по его имени: на ВМ с несколькими IP агент видит только адрес маршрута по умолчанию."""
+    found: dict[str, str] = {}
+    for field, family in (("ipv4_address", socket.AF_INET), ("ipv6_address", socket.AF_INET6)):
+        try:
+            found[field] = socket.getaddrinfo(node.host, None, family)[0][4][0]
+        except (OSError, IndexError):
+            pass
+    return found
+
+
 def audit_node_network(db: Session, node: Node) -> dict[str, Any]:
     result = _adapter(node).dual_stack_capabilities()
     for field in (
@@ -86,6 +107,9 @@ def audit_node_network(db: Session, node: Node) -> dict[str, Any]:
     ):
         if field in result:
             setattr(node, field, result[field])
+    if node.node_kind == "proxy":
+        for field, address in _relay_dns_addresses(node).items():
+            setattr(node, field, address)
     node.ipv4_probe_status, node.ipv4_latency_ms = _probe_state(result.get("ipv4_probe"))
     node.ipv6_probe_status, node.ipv6_latency_ms = _probe_state(result.get("ipv6_probe"))
     audited_at = result.get("audited_at")

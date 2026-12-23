@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 HEALTH_METADATA_KEYS = (
     "hostname",
     "antizapret_path",
+    "relay_port_base",
     "antizapret_version",
     "server_ip",
     "services_active",

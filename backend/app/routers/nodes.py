@@ -81,6 +81,7 @@ from app.services.ssh_tunnel_pool import forget_ssh_host_key, get_ssh_tunnel_poo
 from app.services.node_transport_preflight import preflight_transport_switch
 from app.services.config_apply_queue import enqueue_doall_and_replicate
 from app.services.node_sync.groups import build_ha_node_context, find_group_for_node
+from app.services.profile_delivery import expand_relay_hosts
 from app.services.openvpn_remote_hosts import (
     RemoteHostsError,
     append_host_to_allow_ips,
@@ -1146,7 +1147,7 @@ def put_remote_hosts(
     db.refresh(node)
     warnings = sync_openvpn_host_from_remotes(
         lambda: get_adapter_for_node(node),
-        hosts,
+        expand_relay_hosts(db, node.id, hosts),
         apply_to_wireguard=payload.apply_to_wireguard,
     )
     if settings.audit_log_enabled:

@@ -119,6 +119,20 @@ def load_wireguard_local_ip_map(adapter: NodeAdapter) -> dict[str, str]:
     return _format_map(collected)
 
 
+def load_amneziawg2_local_ip_map(adapter: NodeAdapter) -> dict[str, str]:
+    collected: dict[str, list[str]] = {}
+    for interface in ("antizapret2", "vpn2"):
+        try:
+            content = adapter.read_amneziawg2_server_config(interface)
+        except Exception:
+            logger.debug("local ip: read awg2 config %s failed", interface, exc_info=True)
+            continue
+        for key, ips in parse_wireguard_allowed_ips_by_client(content or "").items():
+            for ip in ips:
+                _merge_ip(collected, key, ip)
+    return _format_map(collected)
+
+
 def load_awg3_local_ip_map(adapter: NodeAdapter) -> dict[str, str]:
     """AWG3 registry keeps two records per client (<name>_az, <name>_vpn); merge them by base name."""
     collected: dict[str, list[str]] = {}
@@ -131,6 +145,7 @@ def load_awg3_local_ip_map(adapter: NodeAdapter) -> dict[str, str]:
         key = awg3_base_name(str(record.get("name") or "")).strip().lower()
         if key:
             _merge_ip(collected, key, record.get("ip"))
+            _merge_ip(collected, key, record.get("ip6"))
     return _format_map(collected)
 
 
@@ -249,8 +264,8 @@ def local_ip_kind(vpn_type) -> str:
     v = getattr(vpn_type, "value", vpn_type)
     if v == "wireguard":
         return "wg"
-    if v == "amneziawg3":
-        return "awg3"
+    if v in ("amneziawg2", "amneziawg3"):
+        return "awg2" if v == "amneziawg2" else "awg3"
     return "ovpn"
 
 
@@ -265,7 +280,7 @@ def build_client_local_ip_map_by_kind(
 
     build_client_local_ip_map сливает всё по имени, и на карточке WireGuard оказывались адреса OpenVPN и AWG3 того же клиента.
     """
-    kinds: dict[str, set[str]] = {"wg": set(), "awg3": set(), "ovpn": set()}
+    kinds: dict[str, set[str]] = {"wg": set(), "awg2": set(), "awg3": set(), "ovpn": set()}
     for config in configs:
         key = (getattr(config, "client_name", "") or "").strip().lower()
         if key:
@@ -275,6 +290,10 @@ def build_client_local_ip_map_by_kind(
         for key, ip in load_wireguard_local_ip_map(adapter).items():
             if key in kinds["wg"]:
                 result[(key, "wg")] = ip
+    if kinds["awg2"]:
+        for key, ip in load_amneziawg2_local_ip_map(adapter).items():
+            if key in kinds["awg2"]:
+                result[(key, "awg2")] = ip
     if kinds["awg3"]:
         for key, ip in load_awg3_local_ip_map(adapter).items():
             if key in kinds["awg3"]:
