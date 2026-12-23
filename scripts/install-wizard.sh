@@ -793,6 +793,7 @@ wizard_ask_proxy_agent() {
   WIZ_PROXY_AGENT_ALLOWED_IPS="$REPLY"
   wiz_prompt "Начало портов реле этого узла (6100, 6200, …); пусто — реле слушает порты самого узла" \
     "$(agent_env_value "$PROXY_ENV_FILE" PROXY_AGENT_RELAY_PORT_BASE)"
+  # shellcheck disable=SC2034  # читается в install.sh
   WIZ_PROXY_AGENT_RELAY_PORT_BASE="$REPLY"
   echo
 }

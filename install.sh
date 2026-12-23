@@ -1549,7 +1549,8 @@ setup_proxy_env() {
   fi
 
   agent_env_preserve "$PROXY_ENV_FILE" PROXY
-  local old_relay_base="$(agent_env_value "$PROXY_ENV_FILE" PROXY_AGENT_RELAY_PORT_BASE)"
+  local old_relay_base
+  old_relay_base="$(agent_env_value "$PROXY_ENV_FILE" PROXY_AGENT_RELAY_PORT_BASE)"
   log "Создание $PROXY_ENV_FILE"
   if [[ -f "$PROXY_ENV_EXAMPLE" ]]; then
     cp "$PROXY_ENV_EXAMPLE" "$PROXY_ENV_FILE"
