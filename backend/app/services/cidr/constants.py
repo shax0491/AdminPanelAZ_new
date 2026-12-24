@@ -43,12 +43,6 @@ IP_FILES: dict[str, dict[str, str | list[str]]] = {
         "category": "cdn",
         "tags": ["cdn", "security", "enterprise"],
     },
-    "fastly-ips.txt": {
-        "name": "Fastly",
-        "description": "Маршрутизация сетей Fastly через Antizapret.",
-        "category": "cdn",
-        "tags": ["cdn", "social", "streaming", "enterprise"],
-    },
     "azure-ips.txt": {
         "name": "Microsoft Azure",
         "description": "Маршрутизация сетей Microsoft/Azure через Antizapret.",

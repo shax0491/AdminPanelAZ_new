@@ -153,6 +153,10 @@ def _user_provisioning_modules(path: str) -> tuple[str, ...] | None:
 
 
 def _modules_for_path(path: str) -> tuple[str, ...] | None:
+    # Готовые файлы для роутеров нужны в «Выдаче профилей» и без модуля «Маршрутизация» (он запускает выкатку списков на узлы).
+    if path == "/api/routing/results" or path.startswith("/api/routing/results/"):
+        return None
+
     for resolver in (
         _user_provisioning_modules,
         _public_qr_modules,
