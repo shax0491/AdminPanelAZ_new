@@ -82,6 +82,7 @@ sudo systemctl restart adminpanelaz
 | server_monitor | Страница «Сервер» |
 | action_logs | Журнал действий администраторов |
 | proxy_nodes | Прокси-узлы на странице **Узлы** (**default off**); см. [proxy-nodes](../proxy-nodes.md), [uzly](../uzly.md), [proxy-agent](../proxy-agent.md) |
+| ipv6_ui | Показ всего про IPv6 (**default off**); переключатель — вверху **Настроек**, см. [README](README.md#режим-ipv6-dual-stack-в-панели) |
 
 ---
 

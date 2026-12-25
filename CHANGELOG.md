@@ -61,6 +61,9 @@
 
 ### ✨ Added
 
+- **Режим IPv6 панели:** переключатель вверху «Настроек» («Dual-Stack» / «Только IPv4», модуль `ipv6_ui`, по умолчанию выключен). Скрывает блоки IPv6 во всей панели; узел с работающим Dual-Stack показывает их всегда. Серверы не меняет.
+- **`proxy_agent` 1.4.0 — nftables:** статус и смена DESTINATION на реле без `proxy.sh`, где правила лежат в `/etc/nftables.conf`: одна транзакция nft, запись в конфиг с копией `*.bak-panel`, откат при ошибке ([proxy-agent.md](docs/proxy-agent.md#реле-на-nftables-без-proxysh)).
+- **Профили без IPv6:** если на узле Dual-Stack выключен, панель отдаёт `.ovpn` и конфиги WireGuard/AmneziaWG без IPv6; файлы на узле не меняются.
 - **Список remote узла принимает `host:port`** (порт РУ-реле на конкретный узел); в `OPENVPN_HOST`, `WIREGUARD_HOST` и `allow-ips` попадает только хост.
 - **Скачивание маршрутов IPv6:** готовые файлы `keenetic-wireguard-routes6.txt`, `keenetic-amneziawg2-routes6.txt`, `keenetic-amneziawg3-routes6.txt` (Keenetic CLI `ipv6 route`, шлюзы `fd29:8::1`/`fd29:9::1`/`fd29:7::1`) и `mikrotik-wireguard-routes6.txt` (`/ipv6 route add`) в «Настройки → Выдача VPN-профилей → Скачивание маршрутов»; внутри `fd00:30::/64` и подсети `include-ips6`. Нужен node agent с этой версией и `parse.sh` от 12.11.2026.
 - **IPv6 клиентов AWG 3.0 и профиль клиента:** при профиле `dual` (или `IPV6_PROFILE_DEFAULT=dual` + `ENABLE_IPV6=y`) AWG 3.0 выдаёт адрес `fd29:7::N` (split, AllowedIPs `fd00:30::/64` + подсети `include-ips6`) или `fd28:7::N` (full, `::/0`) и пишет IPv6 пира на сервере; `awg3-up.sh` агента ставит IPv6-адреса интерфейса awg1. Селектор профиля `default/ipv4/dual` в модалке создания и в карточке клиента (OpenVPN, AWG 1.5, AWG 2.0, AWG 3.0), `PUT /api/client-ipv6/{client}`, агент `POST /awg3/clients/{name}/ipv6/refresh`.

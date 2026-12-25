@@ -217,6 +217,30 @@ Security-критичные зоны (auth, middleware, public download, telegra
 
 ---
 
+## Тесты
+
+Те же проверки выполняет CI (`.github/workflows/ci.yml`):
+
+```bash
+# бэкенд
+ruff check backend/
+cd backend && PYTHONPATH=. pytest tests/ -q
+
+# фронтенд
+cd frontend && npm ci && npm run lint && npm run typecheck && npm test
+npm run build:all && npm run check:bundle
+```
+
+| Что меняли | Какие тесты запустить первыми |
+|---|---|
+| `proxy_agent`, nftables, DESTINATION | `tests/test_proxy_agent_nft.py` |
+| Выдача профилей без IPv6 | `tests/test_ipv4_only_profiles.py`, `tests/test_remote_hosts_with_port.py` |
+| Dual-Stack узлов и relay | `tests/test_dual_stack_panel.py` |
+| Режим IPv6 панели | `npx vitest run Ipv6ModeCard NodeDualStackControls NodeEgressGuardStatus` |
+
+- Полный pytest запускайте на Linux из git-клона. На Windows несколько тестов падают из-за окончаний строк CRLF, а не из-за кода.
+- На Node 25 и новее для vitest нужен `NODE_OPTIONS=--no-experimental-webstorage`.
+
 ## Быстрый старт для разработчика
 
 1. Клон репозитория, Python/Node как в README / `install.sh` (или локальный venv + `frontend` npm).

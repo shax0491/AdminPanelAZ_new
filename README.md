@@ -140,7 +140,7 @@ curl -fsSL https://raw.githubusercontent.com/shax0491/AdminPanelAZ_new/refs/head
 
 - Несколько VPN-серверов (узлов) из одной панели ([инструкция](docs/uzly.md))
 - **Способ связи с агентом** — HTTP, HTTPS+mTLS или **SSH-туннель** (модуль, по умолчанию выкл.); preflight перед сменой ([SSH](docs/node-ssh-transport.md))
-- **Прокси-узлы** (модуль, по умолчанию выкл.) — RU `proxy.sh` + `proxy_agent`, DESTINATION из панели, домашний IP в NOC ([прокси](docs/proxy-nodes.md))
+- **Прокси-узлы** (модуль, по умолчанию выкл.) — RU-реле на `proxy.sh` (iptables) или со своими правилами nftables + `proxy_agent`, DESTINATION из панели, домашний IP в NOC ([прокси](docs/proxy-nodes.md))
 - **HA (отказоустойчивость)** — группы синхронизации primary + replica, один домен, Push full (с префлайтом связи), verify и авто-репликация с primary ([Node Sync](docs/NodeSync.md), UI: **Узлы → Группы синхронизации**)
 
 <p align="center">
@@ -180,11 +180,21 @@ curl -fsSL https://raw.githubusercontent.com/shax0491/AdminPanelAZ_new/refs/head
 
 ### 🌐 Dual-Stack, Egress-Guard и Reverse-Tunnel в панели
 
-Раздел **Узлы → карточка узла** (нужны роль admin и включённый модуль «Узлы»).
+Раздел **Узлы → карточка узла** (нужны роль admin и включённый модуль «Узлы»). Блоки IPv6 видны, если включён режим IPv6 панели или Dual-Stack самого узла.
 
-### Dual-Stack / IPv6
+### Режим IPv6 панели: «Dual-Stack» или «Только IPv4»
+Главный переключатель — в самом верху **Настройки** (`/settings`): **«Режим IPv6 (Dual-Stack) в панели»**. По умолчанию выключен.
+
+* **Выкл (только IPv4)** — блоки, слои и кнопки IPv6 скрыты по всей панели: на узлах, в маршрутизации, в создании и карточке клиента, в скачивании маршрутов.
+* **Вкл** — всё это снова на месте.
+* Переключатель меняет **только интерфейс**, серверы не трогает. Если на узле Dual-Stack реально включён, его блоки IPv6 видны и в режиме «Только IPv4», чтобы работающий IPv6 не остался незамеченным.
+* На самом сервере IPv6 включается отдельно: **Узлы → карточка узла → «Dual-Stack сервера»**.
+* Если на узле Dual-Stack выключен, панель выдаёт профили без IPv6: в `.ovpn` нет IPv6-адресов сервера, в WireGuard/AmneziaWG — IPv6 в `Address`, `AllowedIPs` и `DNS`. Файлы на узле не меняются.
+* Через `.env`: `FEATURE_IPV6_UI_ENABLED=true`.
+
+### Dual-Stack / IPv6 узла
 * Бейджи **IPv4 / IPv6** с задержкой и адресами узла; кнопка **«Проверить IPv4/IPv6»** запускает аудит (`POST /nodes/{id}/dual-stack/audit`).
-* **Транспорт**: `Auto (Dual-Stack)`, `Force IPv6`, `Force IPv4` (недоступные семейства отключены), у привязанного relay — `Reverse Tunnel`.
+* **Транспорт**: `Auto (Dual-Stack)`, `Force IPv6`, `Force IPv4` (недоступные семейства отключены), у привязанного relay — `Reverse Tunnel`. `Force IPv4` на relay без Reverse Tunnel только снимает автопереключение, правила DNAT остаются как есть. Если узел не отвечает на ping (защита от сканирования), задержка меряется в обратную сторону — от узла до relay.
 * **Выходной шлюз** (VPN-узлы): Native Dual-Stack, Proton VPN (v4+v6), Cloudflare WARP, IPv4 Only, IPv6 Prefer. Первые три пишут `IPV6_EGRESS` в настройки антизапрета и перезапускают `antizapret`; режимы туннелей Proton/WARP (`ANTIZAPRET_WARP`, `VPN_WARP`) селектор не меняет, они задаются на вкладке «Конфиг антизапрета». В проверке IPv4/IPv6 туннельные интерфейсы (`proton`, `warp*`, `wg*`, `awg*` и др.) не считаются нативным IPv6 сервера.
 * **Ротировать IPv6 адрес (из /64)** — если хостер выдаёт /64.
 * Включение IPv6 на самом узле (sysctl, ip -6 rule, ip6tables) делается установщиком `setup.sh` (вопрос Dual-Stack) — см. README [AntiZapret-VPN_new](https://github.com/shax0491/AntiZapret-VPN_new).
@@ -386,6 +396,7 @@ sudo ./scripts/nginx-repair.sh             # восстановить nginx
 
 - **Пользователям и администраторам** — [docs/README.md](docs/README.md), инструкция по каждому разделу
 - **Разработчикам** — [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)
+- **Проверки перед PR** — [CONTRIBUTING.md → Тесты](CONTRIBUTING.md#тесты)
 - **История изменений** — [CHANGELOG.md](CHANGELOG.md), текущая версия панель **2.49.0** (апстрим 2.26.5) / node agent **1.26.0**
 - **Предыдущая версия на Flask** — [AdminAntizapret](https://github.com/Kirito0098/AdminAntizapret) (архив)
 
