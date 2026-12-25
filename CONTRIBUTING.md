@@ -250,4 +250,4 @@ npm run build:all && npm run check:bundle
 5. Команды прогонов — в [`AGENTS.md`](AGENTS.md), раздел «Команды проверок»: ruff, точечный pytest, `npm run typecheck && npm run lint`, для UI — `npm run build:all`.
 6. PR: понятное описание, зелёный CI. Крупные изменения — отдельными reviewable коммитами, ветка — активная `release/X.Y.Z`.
 
-Вопросы и идеи по продукту: [Fider](https://claymore0098.fider.io/). Баги безопасности — см. [`SECURITY.md`](SECURITY.md).
+Вопросы и идеи по продукту: [GitHub Issues](https://github.com/shax0491/AdminPanelAZ_new/issues). Баги безопасности — см. [`SECURITY.md`](SECURITY.md).
