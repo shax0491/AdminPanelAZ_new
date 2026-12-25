@@ -8,6 +8,8 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { useNotifications } from '@/context/NotificationContext'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
+import { useIpv6Status } from '@/components/dashboard/Ipv6Badge'
+import { useIpv6Visible } from '@/hooks/useIpv6Ui'
 import { createLatestRequest } from '@/lib/latestRequest'
 import type { DnsAaaaState, DnsAaaaTarget } from '@/types'
 
@@ -25,6 +27,7 @@ export default function DnsAaaaCard({ activeNodeId, disabled = false }: DnsAaaaC
   const { success, error: notifyError } = useNotifications()
   const { confirm, dialogProps } = useConfirmDialog()
   const idBase = useId()
+  const ipv6Off = !useIpv6Visible(useIpv6Status()?.enabled)
   const [state, setState] = useState<DnsAaaaState | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -75,6 +78,9 @@ export default function DnsAaaaCard({ activeNodeId, disabled = false }: DnsAaaaC
       },
     })
   }
+
+  // Dual-Stack выключен: узел сам отвечает на все AAAA пустым ответом, переключатель ничего не меняет
+  if (ipv6Off) return null
 
   const controlsDisabled = disabled || loading || saving || state == null
 

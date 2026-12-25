@@ -106,9 +106,9 @@ export default function ProxyNodePanel({
             <Badge
               variant={status.installed ? 'default' : 'outline'}
               className="text-[10px]"
-              title="Классический AntiZapret proxy.sh - не нужен, если узел используется только как фронт автопереключения (dnat_front)"
+              title="Где на прокси найдены правила проброса на VPN-узел"
             >
-              {status.installed ? 'proxy.sh обнаружен' : 'proxy.sh не установлен (не нужен для dnat_front)'}
+              {status.installed ? `Правила активны: ${status.backend ?? 'iptables'}` : 'Правила проброса не найдены'}
             </Badge>
           )}
         </div>
@@ -132,12 +132,11 @@ export default function ProxyNodePanel({
       ) : (
         <>
           {showProxyShWarning && (
-            <SettingsAlert variant="warning" title="proxy.sh не установлен на этом сервере">
+            <SettingsAlert variant="warning" title="На сервере нет правил проброса на VPN-узел">
               Это нужно, только если узел пересылает трафик как классический RU-прокси AntiZapret.
-              Если он используется исключительно как фронт пула автопереключения (dnat_front) —
-              proxy.sh не требуется, это предупреждение можно игнорировать. Иначе установите прокси
-              сами по инструкции AntiZapret, затем обновите статус. Панель не ставит и не запускает
-              proxy.sh.{' '}
+              Если он используется исключительно как фронт пула автопереключения (dnat_front),
+              предупреждение можно игнорировать. Иначе установите прокси сами по инструкции
+              AntiZapret, затем обновите статус. Панель не ставит и не запускает proxy.sh.{' '}
               <a
                 href={AZ_PROXY_SH_DOCS_URL}
                 target="_blank"
@@ -180,9 +179,22 @@ export default function ProxyNodePanel({
               </Button>
             </div>
             <p className="text-xs text-muted-foreground">
-              Меняет целевой IP в iptables DNAT/SNAT на RU-прокси (не через proxy.sh).
+              Меняет целевой IP в правилах {status?.backend ?? 'iptables'} на RU-прокси.
             </p>
           </div>
+
+          {status?.rules && status.rules.length > 0 && (
+            <details className="text-xs">
+              <summary className="cursor-pointer font-medium">Активные DNAT-правила nftables: {status.rules.length}</summary>
+              <ul className="mt-1 grid gap-x-4 font-mono text-[11px] text-muted-foreground sm:grid-cols-2">
+                {status.rules.map((rule) => (
+                  <li key={`${rule.proto}-${rule.port}-${rule.to}`}>
+                    {rule.proto} {rule.port} → {rule.to}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
 
           {(status?.destination_ip || node.destination_ip) && (
             <p className="font-mono text-[11px] text-muted-foreground">

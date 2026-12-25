@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import threading
 import os
 import socket
@@ -15,6 +16,8 @@ from sqlalchemy.orm import Session
 from app.models import Node, ReverseTunnelLink
 from app.services.node_manager import get_adapter_for_node, get_proxy_adapter
 from app.services.reverse_tunnel import pick_direct_ipv4
+
+logger = logging.getLogger(__name__)
 
 TRANSPORT_MODES = {"auto", "force_ipv6", "force_ipv4", "reverse"}
 EGRESS_MODES = {"native", "proton", "warp", "ipv4_only", "ipv6_prefer"}
@@ -133,6 +136,15 @@ def probe_relay_link(db: Session, relay: Node) -> None:
     adapter = get_proxy_adapter(relay)
     target4 = exit_node.ipv4_address or exit_node.host
     result4 = adapter.probe_dual_stack(4, target4)
+    if isinstance(result4, dict) and result4.get("reachable") is False and relay.has_ipv4 and relay.ipv4_address:
+        # узлы не отвечают на ping (защита от сканирования): тот же путь меряем с узла до реле (реле за NAT так не измерить)
+        try:
+            back = _adapter(exit_node).probe_dual_stack(4, relay.ipv4_address)
+        except Exception as exc:  # noqa: BLE001 - остаётся прямой результат
+            logger.debug("relay %s: reverse probe failed: %s", relay.name, exc)
+        else:
+            if isinstance(back, dict) and back.get("reachable") is True:
+                result4 = back
     relay.ipv4_probe_status, relay.ipv4_latency_ms = _probe_state(result4)
     if exit_node.ipv6_address:
         result6 = adapter.probe_dual_stack(6, exit_node.ipv6_address)
@@ -171,6 +183,15 @@ def set_node_transport_mode(db: Session, node: Node, mode: str) -> Node:
             direct_ipv4 = pick_direct_ipv4([exit_node.ipv4_address, node.destination_ip, exit_node.host])
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if mode == "force_ipv4" and not link:
+            # без Reverse Tunnel правила реле уже ведут на IPv4 узла: снимаем связь с автопереключения, DNAT не трогаем.
+            # apply_transport агента здесь не подходит: он требует ответа узла на ping, а узлы ping не отвечают
+            get_proxy_adapter(node).teardown_reverse_tunnel(node.id)
+            node.transport_mode = mode
+            db.add(node)
+            db.commit()
+            db.refresh(node)
+            return node
         # ключ watchdog = id proxy-узла: так же, как link_id в reverse_panel (relay.id)
         get_proxy_adapter(node).set_dual_stack_transport(
             mode,

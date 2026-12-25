@@ -6,6 +6,7 @@ import {
   getRoutingResults,
 } from '@/api/client'
 import { useIpv6Status } from '@/components/dashboard/Ipv6Badge'
+import { useIpv6Visible } from '@/hooks/useIpv6Ui'
 import AppDialog from '@/components/shared/AppDialog'
 import Spinner from '@/components/ui/Spinner'
 import { Badge } from '@/components/ui/badge'
@@ -145,11 +146,9 @@ function RouterFileRow({
   onPreview,
   onCopyLink,
   onCopyCli,
-  ipv6Off,
 }: {
   file: RouteResultFileEntry
   onCopyCli: (target: string) => void
-  ipv6Off: boolean
   showPublicLinks: boolean
   downloading: boolean
   onDownload: () => void
@@ -183,11 +182,6 @@ function RouterFileRow({
               <Badge variant={ready ? 'success' : 'secondary'} className="text-[10px]">
                 {ready ? 'Готов' : 'Нет файла'}
               </Badge>
-              {ipv6Off && meta?.label.includes('IPv6') && (
-                <Badge variant="outline" className="border-amber-500/40 text-[10px] text-amber-600 dark:text-amber-400">
-                  IPv6 на этом узле выключен
-                </Badge>
-              )}
             </div>
             <p className="text-xs text-muted-foreground">
               {ready ? `${file.line_count} строк` : 'Сгенерируйте в «Маршрутизация»'}
@@ -235,7 +229,7 @@ function RouterFileRow({
 
 export default function RouteResultsPanel({ showPublicLinks = false }: RouteResultsPanelProps) {
   const { error: notifyError, success } = useNotifications()
-  const ipv6Status = useIpv6Status()
+  const ipv6Off = !useIpv6Visible(useIpv6Status()?.enabled)
   const [files, setFiles] = useState<RouteResultFileEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -326,7 +320,7 @@ export default function RouteResultsPanel({ showPublicLinks = false }: RouteResu
   }
 
   const previewPublicUrl = previewKey ? buildPublicRouteUrl(previewKey) : null
-  const routerFiles = files.filter((f) => PUBLIC_SLUGS[f.key])
+  const routerFiles = files.filter((f) => PUBLIC_SLUGS[f.key] && !(ipv6Off && PUBLIC_SLUGS[f.key].endsWith('-ipv6')))
   const readyCount = routerFiles.filter((f) => f.exists).length
 
   if (loading) {
@@ -377,7 +371,6 @@ export default function RouteResultsPanel({ showPublicLinks = false }: RouteResu
               onPreview={() => void openPreview(file.key)}
               onCopyLink={() => void copyPublicLink(file.key)}
               onCopyCli={(target) => void copyCliCommands(file.key, target)}
-              ipv6Off={ipv6Status != null && !ipv6Status.enabled}
             />
           ))}
         </ul>

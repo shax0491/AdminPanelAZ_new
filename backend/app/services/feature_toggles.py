@@ -338,6 +338,17 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
         frontend_paths=("/telegram",),
     ),
     FeatureToggleDefinition(
+        key="ipv6_ui",
+        env_key="FEATURE_IPV6_UI_ENABLED",
+        label="Режим IPv6 (Dual-Stack)",
+        description="Показывает в панели всё про IPv6: Dual-Stack узлов, выход IPv6, слои, профили клиентов. Серверы не меняет.",
+        icon="🌐",
+        disable_hint="Панель работает в режиме «Только IPv4»: блоки, слои и кнопки IPv6 скрыты.",
+        resource_impact_level="minimal",
+        default=False,
+        group="app_module",
+    ),
+    FeatureToggleDefinition(
         key="proxy_nodes",
         env_key="FEATURE_PROXY_NODES_ENABLED",
         label="Прокси-узлы",

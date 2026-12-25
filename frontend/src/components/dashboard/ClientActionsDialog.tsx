@@ -48,6 +48,8 @@ import {
   setProfileTrafficLimits,
 } from '@/lib/profileTrafficLimit'
 import ClientIpv6Control from '@/components/dashboard/ClientIpv6Control'
+import { useIpv6Status } from '@/components/dashboard/Ipv6Badge'
+import { useIpv6Visible } from '@/hooks/useIpv6Ui'
 import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
 import EntryPortsHint from '@/components/dashboard/EntryPortsHint'
 import { ENTRY_HOST_CHOICE_MIN, useEntryHosts } from '@/components/dashboard/useEntryHosts'
@@ -248,6 +250,7 @@ export default function ClientActionsDialog({
   const wireguardFamilyEnabled = isEnabled('wireguard') || isEnabled('amneziawg')
   const awg2Enabled = isEnabled('awg2')
   const haReplicaReadonly = useHaReplicaReadonly()
+  const ipv6Off = !useIpv6Visible(useIpv6Status()?.enabled)
   const { confirm, dialogProps, isOpen: confirmOpen } = useConfirmDialog()
   const [promptMode, setPromptMode] = useState<PromptMode>(null)
   const [promptTitle, setPromptTitle] = useState('')
@@ -1313,7 +1316,7 @@ export default function ClientActionsDialog({
               </ProfileSection>
             )}
 
-            {isAdmin && (
+            {isAdmin && !ipv6Off && (
               <ProfileSection
                 title="IPv6"
                 description="Профиль клиента на узле: по умолчанию, только IPv4 или dual. Конфиги WG/AWG перегенерируются; OpenVPN — при переподключении."

@@ -301,10 +301,10 @@ def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
     return re.sub(r"(?m)^(\s*server-poll-timeout)[ \t]+\d+", r"\1 6", "".join(before + new_remotes + after))
 
 
-def ovpn_ipv4_only(content: str) -> str:
-    """Профиль клиента «ipv4»: без remote по IPv6 и без IPv6 внутри туннеля."""
+def ovpn_ipv4_only(content: str, *, filters: bool = True) -> str:
+    """Профиль клиента «ipv4»: без remote по IPv6 и без IPv6 внутри туннеля. filters=False - узел сам не выдаёт IPv6, pull-filter не нужен."""
     content = re.sub(r"(?m)^remote[ \t]+\S+[ \t]+\d+[ \t]+(?:udp|tcp)6[ \t]*\r?\n", "", content)
-    if "pull-filter ignore \"route-ipv6\"" in content:
+    if not filters or "pull-filter ignore \"route-ipv6\"" in content:
         return content
     add = "pull-filter ignore \"route-ipv6\"\npull-filter ignore \"ifconfig-ipv6\"\n"
     return re.sub(r"(?m)^client[ \t]*\r?\n", lambda m: m.group(0) + add, content, count=1)

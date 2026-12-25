@@ -2,9 +2,11 @@ import { Copy } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { useIpv6Mode } from '@/hooks/useIpv6Ui'
 
 interface Feature {
   title: string
+  ipv6?: boolean
   what: string
   where: string
   command: string
@@ -14,6 +16,7 @@ interface Feature {
 const FEATURES: Feature[] = [
   {
     title: 'IPv6 Dual-Stack',
+    ipv6: true,
     what: 'Клиенты получают IPv4 и IPv6. Нужен рабочий нативный IPv6 на узле (проверка: curl -6 https://ifconfig.co).',
     where: 'Параметры setup → ENABLE_IPV6, IPV6_MODE, IPV6_PROFILE_*; узел → Dual-Stack',
     command: 'cd az-guard && ./az-guard-install.sh --dualstack y',
@@ -57,12 +60,13 @@ const FEATURES: Feature[] = [
 ]
 
 export default function AdditionalFeaturesTab() {
+  const ipv6Mode = useIpv6Mode()
   return (
     <div className="space-y-3">
       <p className="text-sm text-muted-foreground">
         Эти возможности не спрашиваются при установке (по умолчанию выключены). Включайте нужные в указанном разделе панели или командой на узле.
       </p>
-      {FEATURES.map((f) => (
+      {FEATURES.filter((f) => ipv6Mode || !f.ipv6).map((f) => (
         <Card key={f.title}>
           <CardHeader className="pb-2">
             <CardTitle className="flex items-center gap-2 text-base">

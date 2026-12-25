@@ -2,12 +2,18 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getNodeEgressStatus } from '@/api/client';
+import { getNodesIpv6Summary } from '@/api/ipv6';
+import { refreshNodesIpv6 } from '@/hooks/useNodeIpv6';
 import type { Node } from '@/types';
 import { NodeEgressGuardStatus } from './NodeEgressGuardStatus';
 
+const modules = vi.hoisted(() => ({ features: {} as Record<string, boolean>, refresh: vi.fn() }))
+vi.mock('@/context/FeatureModulesContext', () => ({ useFeatureModules: () => modules }))
 vi.mock('@/api/client', () => ({
   getNodeEgressStatus: vi.fn(),
 }));
+
+vi.mock('@/api/ipv6', () => ({ getNodesIpv6Summary: vi.fn().mockResolvedValue({}) }));
 
 const mockedGet = vi.mocked(getNodeEgressStatus);
 
@@ -67,6 +73,31 @@ describe('NodeEgressGuardStatus', () => {
     expect(screen.getByText('live')).toBeTruthy();
     expect(screen.getByText('25 с назад')).toBeTruthy();
     expect(screen.getByText('панель изолирована:')).toBeTruthy();
+  });
+
+  it.each([
+    [false, false, 0],
+    [true, false, 1],
+    [false, true, 1],
+  ])('подсети и правила IPv6: Dual-Stack узла = %s, режим панели = %s', async (enabled, mode, count) => {
+    modules.features = { ipv6_ui: mode };
+    vi.mocked(getNodesIpv6Summary).mockResolvedValue({ '7': { enabled } });
+    refreshNodesIpv6();
+    mockedGet.mockResolvedValue({
+      installed: true,
+      errors: [],
+      has_ipv6: true,
+      layers: [{ name: 'awg1', iface: 'awg1', v4: ['10.9.0.0/24'], v6: ['fd29:7::/64'] }],
+      layers_v6: [{ name: 'awg1', iface: 'awg1', v6_status: 'active' }],
+      jump_first: { filter: true, mangle: true, nat: true, filter6: true, mangle6: true, nat6: true },
+      guard_active: true,
+    });
+    render(<NodeEgressGuardStatus node={vpnNode} />);
+    expect(await screen.findByText('10.9.0.0/24')).toBeTruthy();
+    if (count) await screen.findByText('IPv6-слои');
+    expect(screen.queryAllByText('IPv6-слои')).toHaveLength(count);
+    expect(screen.queryAllByText('fd29:7::/64')).toHaveLength(count);
+    expect(screen.queryAllByText(/filter6|mangle6|nat6/)).toHaveLength(count * 3);
   });
 
   it('ошибка API отображается через role=alert', async () => {

@@ -9,6 +9,7 @@ import {
 import type { Node, ReverseTunnelLink } from '@/types';
 import { NodeReverseTunnelControls } from './NodeReverseTunnelControls';
 
+vi.mock('@/context/FeatureModulesContext', () => ({ useFeatureModules: () => ({ features: {} }) }));
 vi.mock('@/api/client', () => ({
   getNodeReverseStatus: vi.fn(),
   provisionNodeReverse: vi.fn(),

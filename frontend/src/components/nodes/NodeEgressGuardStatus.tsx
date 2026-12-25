@@ -3,6 +3,8 @@ import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { getNodeEgressStatus } from '@/api/client';
+import { useIpv6Visible } from '@/hooks/useIpv6Ui';
+import { useNodeIpv6Summary } from '@/hooks/useNodeIpv6';
 import type { EgressGuardStatus, Node } from '@/types';
 
 const V6_STATUS_LABELS: Record<string, string> = {
@@ -47,6 +49,8 @@ export function NodeEgressGuardStatus({ node }: { node: Node }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ignoreRef = useRef(false);
+  const ipv6 = useNodeIpv6Summary(node.node_kind === 'vpn' ? node.id : null);
+  const ipv6Visible = useIpv6Visible(ipv6?.enabled);
 
   useEffect(() => {
     return () => {
@@ -98,17 +102,19 @@ export function NodeEgressGuardStatus({ node }: { node: Node }) {
   const layers = status?.layers ?? [];
   const layersV6 = status?.layers_v6 ?? [];
 
+  // Список слоёв guard берётся из /etc/az-guard.conf: подсети IPv6 остаются там для защиты при включении Dual-Stack
+  const showIpv6 = status?.has_ipv6 === true && ipv6Visible;
+
   const flags: Array<[string, boolean | undefined]> = [];
   if (status?.installed) {
     if (status.jump_first) {
       const j = status.jump_first;
-      const hasV6 = status.has_ipv6 === true;
       flags.push(['jump filter первым', j.filter]);
-      if (hasV6) flags.push(['jump filter6 первым', j.filter6]);
+      if (showIpv6) flags.push(['jump filter6 первым', j.filter6]);
       flags.push(['jump mangle первым', j.mangle]);
-      if (hasV6) flags.push(['jump mangle6 первым', j.mangle6]);
+      if (showIpv6) flags.push(['jump mangle6 первым', j.mangle6]);
       flags.push(['jump nat первым', j.nat]);
-      if (hasV6) flags.push(['jump nat6 первым', j.nat6]);
+      if (showIpv6) flags.push(['jump nat6 первым', j.nat6]);
     }
     flags.push(['fwmark-правило', status.fwmark_rule]);
     flags.push(['blackhole', status.blackhole]);
@@ -190,7 +196,7 @@ export function NodeEgressGuardStatus({ node }: { node: Node }) {
                     <th className="py-1 pr-2 font-medium">Слой</th>
                     <th className="py-1 pr-2 font-medium">Интерфейс</th>
                     <th className="py-1 pr-2 font-medium">IPv4</th>
-                    <th className="py-1 pr-2 font-medium">IPv6</th>
+                    {showIpv6 && <th className="py-1 pr-2 font-medium">IPv6</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -201,7 +207,7 @@ export function NodeEgressGuardStatus({ node }: { node: Node }) {
                         <code className="font-mono">{layer.iface}</code>
                       </td>
                       <td className="py-1 pr-2">{(layer.v4 ?? []).join(', ') || '—'}</td>
-                      <td className="py-1 pr-2">{(layer.v6 ?? []).join(', ') || '—'}</td>
+                      {showIpv6 && <td className="py-1 pr-2">{(layer.v6 ?? []).join(', ') || '—'}</td>}
                     </tr>
                   ))}
                 </tbody>
@@ -209,7 +215,7 @@ export function NodeEgressGuardStatus({ node }: { node: Node }) {
             </div>
           )}
 
-          {status.has_ipv6 === true && layersV6.length > 0 && (
+          {showIpv6 && layersV6.length > 0 && (
             <div>
               <h4 className="mb-1 text-sm font-medium">IPv6-слои</h4>
               <ul className="space-y-1">

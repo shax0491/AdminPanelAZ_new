@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -330,11 +331,40 @@ def test_proxy_transport_uses_relay_node_id_as_link_id(db, monkeypatch):
     proxy = ProxyCapture()
     monkeypatch.setattr(dual_stack_panel, "get_proxy_adapter", lambda _node: proxy)
 
-    dual_stack_panel.set_node_transport_mode(db, relay, "force_ipv4")
+    dual_stack_panel.set_node_transport_mode(db, relay, "auto")
 
     mode, payload = proxy.calls[0]
     assert payload["link_id"] == relay.id  # тот же ключ, что reverse_panel передаёт агенту (relay.id)
     assert payload["direct_ipv4"] == "198.51.100.10"
+
+
+def test_relay_ipv4_only_without_reverse_tunnel_skips_ping_gated_switch(db, monkeypatch):
+    from app.services import dual_stack_panel
+
+    _exit_node, relay = _pair(db)
+    proxy = ProxyCapture()
+    monkeypatch.setattr(dual_stack_panel, "get_proxy_adapter", lambda _node: proxy)
+
+    assert dual_stack_panel.set_node_transport_mode(db, relay, "force_ipv4").transport_mode == "force_ipv4"
+    assert proxy.torn == [relay.id] and proxy.calls == []
+
+
+@pytest.mark.parametrize("back,expected", [(True, "online"), (False, "offline")])
+def test_relay_link_is_measured_from_exit_when_exit_ignores_ping(db, monkeypatch, back, expected):
+    from app.services import dual_stack_panel
+
+    _exit_node, relay = _pair(db)
+    relay.has_ipv4, relay.ipv4_address = True, "203.0.113.50"
+    silent = SimpleNamespace(probe_dual_stack=lambda *_a: {"reachable": False})
+    exit_side = SimpleNamespace(
+        probe_dual_stack=lambda family, target: {"reachable": back and (family, target) == (4, "203.0.113.50"), "latency_ms": 20.0}
+    )
+    monkeypatch.setattr(dual_stack_panel, "get_proxy_adapter", lambda _node: silent)
+    monkeypatch.setattr(dual_stack_panel, "get_adapter_for_node", lambda _node: exit_side)
+
+    dual_stack_panel.probe_relay_link(db, relay)
+
+    assert relay.ipv4_probe_status == expected
 
 
 def test_proxy_transport_rejects_non_ip_exit_before_calling_agent(db, monkeypatch):

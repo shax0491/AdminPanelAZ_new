@@ -5,7 +5,10 @@ import type { Node } from '@/types'
 import NodeDualStackControls from './NodeDualStackControls'
 import { getNodeIpv4Egress, setNodeIpv4Egress, rotateNodeIpv6, setNodeDualStackEnabled, setNodeEgressMode, setNodeTransportMode } from '@/api/client'
 import { getNodesIpv6Summary } from '@/api/ipv6'
+import { refreshNodesIpv6 } from '@/hooks/useNodeIpv6'
 
+const modules = vi.hoisted(() => ({ features: {} as Record<string, boolean>, refresh: vi.fn() }))
+vi.mock('@/context/FeatureModulesContext', () => ({ useFeatureModules: () => modules }))
 vi.mock('@/api/client', () => ({
   auditNodeDualStack: vi.fn(),
   setNodeTransportMode: vi.fn(),
@@ -52,15 +55,17 @@ function node(overrides: Partial<Node> = {}): Node {
 describe('NodeDualStackControls', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    modules.features = {}
+    refreshNodesIpv6()
     live()
     vi.mocked(getNodeIpv4Egress).mockResolvedValue({ ipv4_egress: 'direct' })
   })
   afterEach(cleanup)
 
-  it('shows independent family health and IPv6-only active state', () => {
+  it('shows independent family health and IPv6-only active state', async () => {
     render(<NodeDualStackControls node={node()} onUpdated={vi.fn()} />)
 
-    expect(screen.getByText('IPv4 Blocked / Active via IPv6')).not.toBeNull()
+    expect(await screen.findByText('IPv4 Blocked / Active via IPv6')).not.toBeNull()
     expect(screen.getByText(/21\.2/)).not.toBeNull()
     expect(screen.getByText(/2001:db8::1/)).not.toBeNull()
   })
@@ -70,25 +75,26 @@ describe('NodeDualStackControls', () => {
     vi.mocked(rotateNodeIpv6).mockResolvedValue({ ipv6_address: '2001:db8::2' })
     render(<NodeDualStackControls node={node()} onUpdated={onUpdated} />)
 
-    fireEvent.click(screen.getByRole('button', { name: /Ротировать IPv6/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Ротировать IPv6/ }))
 
     await waitFor(() => expect(rotateNodeIpv6).toHaveBeenCalledWith(1))
     expect(onUpdated).toHaveBeenCalled()
   })
 
-  it('disables rotation without a confirmed public /64', () => {
+  it('disables rotation without a confirmed public /64', async () => {
     render(
       <NodeDualStackControls
         node={node({ ipv6_rotation_supported: false, ipv6_subnet_prefix: '128' })}
         onUpdated={vi.fn()}
       />,
     )
-    expect(screen.getByRole('button', { name: /Ротировать IPv6/ })).toHaveProperty('disabled', true)
+    expect(await screen.findByRole('button', { name: /Ротировать IPv6/ })).toHaveProperty('disabled', true)
   })
 
   it('changes transport through the panel API', async () => {
     vi.mocked(setNodeTransportMode).mockResolvedValue(node({ transport_mode: 'force_ipv6' }))
     render(<NodeDualStackControls node={node()} onUpdated={vi.fn()} />)
+    await screen.findByRole('option', { name: 'Force IPv6' })
 
     fireEvent.change(screen.getByLabelText('Транспорт'), { target: { value: 'force_ipv6' } })
 
@@ -117,18 +123,55 @@ describe('NodeDualStackControls', () => {
     expect(screen.queryByRole('option', { name: /IPv4 Only|IPv6 Prefer/ })).toBeNull()
   })
 
-  it('blocks the IPv6 egress selector when Dual-Stack is off or unknown', async () => {
+  it('hides every IPv6 control when the panel mode is off and the node runs IPv4 only or did not answer', async () => {
+    for (const answer of [{ enabled: false }, { error: 'timeout' }]) {
+      refreshNodesIpv6()
+      live(answer)
+      const { unmount } = render(<NodeDualStackControls node={node()} onUpdated={vi.fn()} />)
+      await waitFor(() => expect(getNodesIpv6Summary).toHaveBeenCalled())
+      await screen.findByText('Сеть')
+      expect(document.body.textContent).not.toMatch(/IPv6|Dual-Stack|2001:db8/)
+      unmount()
+    }
+  })
+
+  it('global IPv6 mode shows every control of a node with Dual-Stack off, server actions stay blocked', async () => {
+    modules.features = { ipv6_ui: true }
     live({ enabled: false })
-    const { unmount } = render(<NodeDualStackControls node={node()} onUpdated={vi.fn()} />)
+    render(<NodeDualStackControls node={node()} onUpdated={vi.fn()} />)
     await waitFor(() => expect((screen.getByLabelText('Dual-Stack сервера') as HTMLSelectElement).value).toBe('off'))
     expect(screen.getByLabelText('Выход IPv6')).toHaveProperty('disabled', true)
-    unmount()
+    expect(screen.getByRole('button', { name: /Ротировать IPv6/ })).toHaveProperty('disabled', true)
+    expect(screen.getByText(/2001:db8::1/)).not.toBeNull()
+  })
 
-    vi.mocked(getNodesIpv6Summary).mockRejectedValue(new Error('down'))
+  it('brings IPv6 controls back when Dual-Stack is switched on again', async () => {
+    modules.features = { ipv6_ui: true }
+    live({ enabled: false })
+    vi.mocked(setNodeDualStackEnabled).mockImplementation(async () => {
+      live()
+      return { enabled: true, changed: true }
+    })
     render(<NodeDualStackControls node={node()} onUpdated={vi.fn()} />)
-    await waitFor(() => expect((screen.getByLabelText('Dual-Stack сервера') as HTMLSelectElement).value).toBe('unknown'))
+    await screen.findByDisplayValue('Выкл')
     expect(screen.getByLabelText('Выход IPv6')).toHaveProperty('disabled', true)
-    expect(screen.getByLabelText('Dual-Stack сервера')).toHaveProperty('disabled', true)
+
+    fireEvent.change(screen.getByLabelText('Dual-Stack сервера'), { target: { value: 'on' } })
+    await waitFor(() => expect(screen.getByLabelText('Выход IPv6')).toHaveProperty('disabled', false))
+    expect(screen.getByRole('button', { name: /Ротировать IPv6/ })).not.toBeNull()
+    expect(screen.getByText(/2001:db8::1/)).not.toBeNull()
+  })
+
+  it('relay follows its VPN node: no IPv6 status, IPv4-only transport, ping silence is not an outage', async () => {
+    live({ enabled: false })
+    vi.mocked(setNodeTransportMode).mockResolvedValue(node())
+    const relay = node({ id: 5, node_kind: 'proxy', linked_vpn_node_id: 1, ipv4_address: '203.0.113.5', ipv6_probe_status: 'offline' })
+    render(<NodeDualStackControls node={relay} onUpdated={vi.fn()} />)
+
+    expect(await screen.findByText('IPv4: нет ответа на ping')).not.toBeNull()
+    expect(document.body.textContent).not.toMatch(/IPv6|Dual-Stack/)
+    fireEvent.change(screen.getByLabelText('Транспорт'), { target: { value: 'force_ipv4' } })
+    await waitFor(() => expect(setNodeTransportMode).toHaveBeenCalledWith(5, 'force_ipv4'))
   })
 
   it('switches Dual-Stack and IPv6 egress through separate API calls', async () => {

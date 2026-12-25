@@ -53,6 +53,7 @@ import {
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { useIpv6Visible } from "@/hooks/useIpv6Ui";
 
 type AntizapretPageTab = "setup" | "openvpn-panel" | "extras";
 
@@ -863,7 +864,12 @@ export default function AntizapretConfigTab() {
     [],
   );
 
-  const sections = useMemo(() => groupSchema(schema), [schema]);
+  // Режим IPv6 панели выключен: поля IPv6 скрыты, значения в файле узла не меняются
+  const ipv6On = useIpv6Visible(draft.ENABLE_IPV6 === "y");
+  const sections = useMemo(
+    () => groupSchema(ipv6On ? schema : schema.filter((field) => !/IPV6/.test(field.key))),
+    [schema, ipv6On],
+  );
   const sectionsByTitle = useMemo(() => indexSectionsByTitle(sections), [sections]);
   const extraSections = useMemo(
     () => sections.filter((section) => !PLACED_SECTIONS.has(section.title)),

@@ -950,6 +950,8 @@ def get_proxy_status(
         installed=bool(payload.get("installed")),
         destination_ip=payload.get("destination_ip"),
         detail=payload.get("detail"),
+        backend=payload.get("backend"),
+        rules=payload.get("rules") or [],
     )
 
 
@@ -1007,6 +1009,8 @@ def put_proxy_destination(
         installed=bool(status_payload.get("installed")),
         destination_ip=status_payload.get("destination_ip"),
         detail=status_payload.get("detail"),
+        backend=status_payload.get("backend"),
+        rules=status_payload.get("rules") or [],
     )
 
 

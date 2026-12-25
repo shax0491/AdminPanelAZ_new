@@ -19,8 +19,8 @@ describe('ipv6BadgeInfo', () => {
   it('Dual-Stack с названием выхода', () => {
     expect(ipv6BadgeInfo({ ...base, active_egress: 'warp' })).toEqual({ tone: 'ok', text: 'IPv6: Dual-Stack (WARP)' })
   })
-  it('режим a без запроса IPv6 - защита от утечек', () => {
-    expect(ipv6BadgeInfo({ ...base, enabled: false, requested_mode: 'a', effective_mode: 'a' })?.tone).toBe('safe')
+  it('режим a без запроса IPv6 - только IPv4', () => {
+    expect(ipv6BadgeInfo({ ...base, enabled: false, requested_mode: 'a', effective_mode: 'a' })).toEqual({ tone: 'safe', text: 'Только IPv4' })
   })
   it('запрошен IPv6, но up.sh откатил на a - ошибка выхода', () => {
     expect(ipv6BadgeInfo({ ...base, effective_mode: 'a', reason: 'не отвечает' })?.tone).toBe('error')

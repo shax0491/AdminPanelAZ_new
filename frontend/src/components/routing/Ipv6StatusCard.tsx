@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { useNotifications } from '@/context/NotificationContext'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
+import { useIpv6Visible } from '@/hooks/useIpv6Ui'
 import type { Ipv6Status } from '@/types'
 
 type Ipv6StatusCardProps = {
@@ -23,6 +24,7 @@ export default function Ipv6StatusCard({ activeNodeId, disabled = false }: Ipv6S
   const { success, error: notifyError } = useNotifications()
   const { confirm, dialogProps } = useConfirmDialog()
   const [state, setState] = useState<Ipv6Status | null>(null)
+  const ipv6Visible = useIpv6Visible(state?.enabled)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
 
@@ -60,6 +62,8 @@ export default function Ipv6StatusCard({ activeNodeId, disabled = false }: Ipv6S
       },
     })
   }
+
+  if (!ipv6Visible) return null
 
   const fellBack = state != null && state.enabled && state.requested_mode !== state.effective_mode
 

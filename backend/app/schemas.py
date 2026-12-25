@@ -2359,10 +2359,19 @@ class ProxyDestinationBody(BaseModel):
     destination_ip: str = Field(min_length=7, max_length=64)
 
 
+class ProxyForwardRule(BaseModel):
+    proto: str
+    port: str
+    to: str
+
+
 class ProxyStatusResponse(BaseModel):
     installed: bool
     destination_ip: str | None = None
     detail: str | None = None
+    # iptables | nftables | iptables+nftables; None - правил нет или агент старше 1.4.0
+    backend: str | None = None
+    rules: list[ProxyForwardRule] = []
 
 
 class ProxyMappingItem(BaseModel):

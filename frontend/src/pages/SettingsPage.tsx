@@ -9,6 +9,7 @@ import PageSectionHeader from '@/components/shared/PageSectionHeader'
 import DocsLink from '@/components/shared/DocsLink'
 import { DOCS } from '@/lib/docsUrls'
 import BackupTab from '@/components/settings/BackupTab'
+import Ipv6ModeCard from '@/components/settings/Ipv6ModeCard'
 import ConfigDeliveryTab from '@/components/settings/ConfigDeliveryTab'
 import FeatureTogglesTab from '@/components/settings/FeatureTogglesTab'
 import MaintenanceTab from '@/components/settings/MaintenanceTab'
@@ -203,6 +204,7 @@ export default function SettingsPage() {
           }
           docsHref={isAdmin ? DOCS.settings : DOCS.profile}
         />
+        {isAdmin && <Ipv6ModeCard />}
         <SettingsSectionBrowser groups={visibleGroups} variant="hub" />
       </div>
     )

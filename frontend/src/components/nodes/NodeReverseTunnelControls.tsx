@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useIpv6Mode } from '@/hooks/useIpv6Ui';
 import { Cable, Check, Copy, RefreshCw } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -61,6 +62,7 @@ function KeyRow({
 }
 
 export function NodeReverseTunnelControls({ node, onUpdated }: { node: Node; onUpdated: () => void }) {
+  const ipv6Mode = useIpv6Mode();
   const [status, setStatus] = useState<ReverseTunnelStatus | null>(null);
   const [link, setLink] = useState<ReverseTunnelLink | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -194,8 +196,12 @@ export function NodeReverseTunnelControls({ node, onUpdated }: { node: Node; onU
             <dd className="font-mono">{link.listen_port}</dd>
             <dt className="text-muted-foreground">Tunnel IPv4</dt>
             <dd className="font-mono break-all">{link.tunnel_ipv4 || '—'}</dd>
-            <dt className="text-muted-foreground">Tunnel IPv6</dt>
-            <dd className="font-mono break-all">{link.tunnel_ipv6 || '—'}</dd>
+            {ipv6Mode && (
+              <>
+                <dt className="text-muted-foreground">Tunnel IPv6</dt>
+                <dd className="font-mono break-all">{link.tunnel_ipv6 || '—'}</dd>
+              </>
+            )}
           </dl>
           <KeyRow
             label="Публичный ключ relay"

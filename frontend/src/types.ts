@@ -76,10 +76,19 @@ export interface Node {
   updated_at: string
 }
 
+export interface ProxyForwardRule {
+  proto: string
+  port: string
+  to: string
+}
+
 export interface ProxyStatusResponse {
   installed: boolean
   destination_ip?: string | null
   detail?: string | null
+  /** iptables | nftables | iptables+nftables; пусто - правил нет или старый агент */
+  backend?: string | null
+  rules?: ProxyForwardRule[]
 }
 
 export interface ProxyMappingItem {

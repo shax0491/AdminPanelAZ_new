@@ -1157,7 +1157,7 @@ export default function NodesPage() {
           </div>
         </CardHeader>
         <CardContent className="pt-4">
-          {loading ? (
+          {loading && nodes.length === 0 ? (
             <Spinner label="Загрузка узлов..." className="py-12" />
           ) : nodes.length === 0 ? (
             <EmptyState

@@ -1,6 +1,6 @@
 """Lightweight AntiZapret proxy agent — runs on RU proxy hosts (port 9101).
 
-Never installs or runs proxy.sh. DESTINATION edits use iptables only.
+Never installs or runs proxy.sh. DESTINATION edits use iptables and native nftables tables.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import ipaddress
 import logging
 import os
 import secrets
+import shutil
 import subprocess
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.services.dual_stack_runtime import DualStackRuntime, NetworkOperationError
 from app.services.reverse_tunnel import ReverseTunnelRuntime, ReverseWatchdog
-from proxy_agent import PROXY_AGENT_VERSION
+from proxy_agent import PROXY_AGENT_VERSION, nft_dest
 
 dual_stack_runtime = DualStackRuntime()
 reverse_tunnel_runtime = ReverseTunnelRuntime()
@@ -249,6 +250,30 @@ class DestinationBody(BaseModel):
     destination_ip: str = Field(..., min_length=7, max_length=64)
 
 
+def _only_dest() -> str:
+    """Несколько агентов на одном хосте: каждый видит только правила своего узла (PROXY_AGENT_ONLY_DEST)."""
+    return os.environ.get("PROXY_AGENT_ONLY_DEST", "").strip()
+
+
+def _remember_only_dest(old_ip: str, new_ip: str) -> None:
+    """Узел сменили: агент должен видеть правила нового узла и после перезапуска (env-файл этого экземпляра)."""
+    if _only_dest() != old_ip:
+        return
+    os.environ["PROXY_AGENT_ONLY_DEST"] = new_ip
+    names = [f"proxy_agent_{PROXY_AGENT_PORT}.env", "proxy_agent.env"]
+    for path in (Path(__file__).resolve().parents[1] / name for name in names):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if f"PROXY_AGENT_PORT={PROXY_AGENT_PORT}" in text.splitlines():
+            line = f"PROXY_AGENT_ONLY_DEST={old_ip}"
+            path.write_text(
+                "\n".join(f"PROXY_AGENT_ONLY_DEST={new_ip}" if x.strip() == line else x for x in text.split("\n")),
+                encoding="utf-8",
+            )
+            return
+
+
 def _run_iptables_save_nat(*, raw: bool = False) -> str:
     try:
         proc = subprocess.run(
@@ -259,6 +284,8 @@ def _run_iptables_save_nat(*, raw: bool = False) -> str:
             timeout=30,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        if isinstance(exc, FileNotFoundError) and shutil.which("nft"):
+            return ""  # сервер только на nftables
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"iptables-save недоступен: {exc}",
@@ -270,8 +297,7 @@ def _run_iptables_save_nat(*, raw: bool = False) -> str:
             detail=f"iptables-save ошибка: {err}",
         )
     out = proc.stdout or ""
-    # Несколько агентов на одном хосте: каждый видит только правила своего узла (PROXY_AGENT_ONLY_DEST)
-    only = os.environ.get("PROXY_AGENT_ONLY_DEST", "").strip()
+    only = _only_dest()
     return out if raw or not only else filter_rules_for_destination(out, only)
 
 
@@ -360,19 +386,33 @@ def _persist_iptables() -> None:
         pass
 
 
-def _status_from_rules(rules_text: str) -> dict:
-    installed = is_proxy_installed(rules_text)
+def _status_from_rules(rules_text: str, nft_rules: list[dict] | None = None) -> dict:
+    in_iptables = is_proxy_installed(rules_text)
     dest = detect_proxy_destination(rules_text)
+    nft_rules = nft_rules or []
+    if not dest:
+        targets = nft_dest.destinations(nft_rules)
+        only = _only_dest()
+        # без PROXY_AGENT_ONLY_DEST на хосте с несколькими узлами выбирать наугад нельзя
+        dest = only if only in targets else next(iter(targets)) if not only and len(targets) == 1 else None
+    forwards = nft_dest.dnat_rules(nft_rules, dest) if dest else []
+    backends = [name for name, found in (("iptables", in_iptables), ("nftables", forwards)) if found]
     detail = None
-    if not installed:
-        detail = "Правила AntiZapret proxy (DNAT на известные порты / SNAT) не найдены"
+    if not backends:
+        detail = "Правила проброса (DNAT/SNAT) на VPN-узел не найдены ни в iptables, ни в nftables"
     elif not dest:
         detail = "Прокси-правила есть, но DESTINATION IP не определён"
     return {
-        "installed": installed,
+        "installed": bool(backends),
         "destination_ip": dest,
         "detail": detail,
+        "backend": "+".join(backends) or None,
+        "rules": forwards,
     }
+
+
+def _current_status() -> dict:
+    return _status_from_rules(_run_iptables_save_nat(), nft_dest.read_ruleset())
 
 
 def _relay_port_base() -> int | None:
@@ -430,8 +470,7 @@ def mtproxy_action(payload: dict, _: None = Depends(verify_api_key)):
 
 @app.get("/proxy/status")
 def proxy_status(_: None = Depends(verify_api_key)):
-    rules = _run_iptables_save_nat()
-    return _status_from_rules(rules)
+    return _current_status()
 
 
 @app.put("/proxy/destination")
@@ -441,28 +480,62 @@ def proxy_destination(payload: DestinationBody, _: None = Depends(verify_api_key
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    rules = _run_iptables_save_nat()
-    old_ip = detect_proxy_destination(rules)
+    before = _current_status()
+    old_ip = before["destination_ip"]
     if not old_ip:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Текущий DESTINATION не найден в nat-правилах (proxy.sh установлен?)",
+            detail="Текущий DESTINATION не найден ни в iptables, ни в nftables",
         )
     if old_ip == new_ip:
-        return _status_from_rules(rules)
+        return before
 
+    nft_rules = nft_dest.read_ruleset()
+    if new_ip in nft_dest.destinations(nft_rules):
+        # после слияния правил двух узлов разделить их обратно было бы нечем
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"На этом сервере уже есть проброс на {new_ip} (другой прокси). Выберите адрес, который ещё не занят",
+        )
     try:
         plan = plan_destination_rewrite(_run_iptables_save_nat(raw=True), old_ip, new_ip)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    if not plan:
+    script, undo = nft_dest.plan_retarget(nft_rules, old_ip, new_ip)
+    if not plan and not script:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Нет правил для замены DESTINATION",
         )
-    _apply_iptables_plan(plan)
-    _persist_iptables()
-    return _status_from_rules(_run_iptables_save_nat())
+    saved: dict = {}
+    if script:
+        try:
+            nft_dest.run_script(script)
+            saved = nft_dest.persist_retarget(old_ip, new_ip)
+        except (nft_dest.NftApplyError, OSError) as exc:
+            _undo_nft(undo)
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    if plan:
+        try:
+            _apply_iptables_plan(plan)
+        except HTTPException:
+            if script:
+                _undo_nft(undo)
+                nft_dest.restore_conf(saved)
+            raise
+        _persist_iptables()
+    _remember_only_dest(old_ip, new_ip)
+    after = _current_status()
+    if script and not saved:
+        after["detail"] = f"Правила сменены, но в {nft_dest.NFT_CONF} их нет: после перезагрузки вернётся {old_ip}"
+    return after
+
+
+def _undo_nft(script: str) -> None:
+    try:
+        nft_dest.run_script(script)
+    except nft_dest.NftApplyError as exc:
+        logger.error("nftables: откат не удался: %s", exc)
 
 
 class FailoverDestinationBody(BaseModel):

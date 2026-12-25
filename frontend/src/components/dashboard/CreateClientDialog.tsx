@@ -10,6 +10,8 @@ import {
 } from '@/api/client'
 import { setClientIpv6Profile, type ClientIpv6Profile } from '@/api/ipv6'
 import ClientIpv6Select from '@/components/dashboard/ClientIpv6Select'
+import { useIpv6Status } from '@/components/dashboard/Ipv6Badge'
+import { useIpv6Visible } from '@/hooks/useIpv6Ui'
 import EntryHostSelect from '@/components/dashboard/EntryHostSelect'
 import EntryPortsHint from '@/components/dashboard/EntryPortsHint'
 import { ENTRY_HOST_CHOICE_MIN, useEntryHosts } from '@/components/dashboard/useEntryHosts'
@@ -127,6 +129,7 @@ export default function CreateClientDialog({
   const [limitValue, setLimitValue] = useState('50')
   const [limitUnit, setLimitUnit] = useState('GB')
   const [limitPeriodDays, setLimitPeriodDays] = useState('')
+  const ipv6Off = !useIpv6Visible(useIpv6Status()?.enabled)
   const [ipv6Profile, setIpv6Profile] = useState<ClientIpv6Profile>('default')
   const [submitting, setSubmitting] = useState(false)
 
@@ -575,7 +578,7 @@ export default function CreateClientDialog({
               )}
             </div>
 
-            {isAdmin && (
+            {isAdmin && !ipv6Off && (
               <div className="space-y-2">
                 <Label htmlFor="createIpv6Profile" className="lg:text-base">
                   IPv6

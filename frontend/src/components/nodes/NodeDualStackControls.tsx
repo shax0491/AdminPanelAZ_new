@@ -9,14 +9,16 @@ import {
   setNodeIpv4Egress,
   setNodeTransportMode,
 } from '@/api/client'
-import { getNodesIpv6Summary, type NodeIpv6Summary } from '@/api/ipv6'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { useIpv6Visible } from '@/hooks/useIpv6Ui'
+import { refreshNodesIpv6, useNodeIpv6Summary } from '@/hooks/useNodeIpv6'
 import type { NodeIpv4Egress } from '@/api/nodes'
 import type { Node } from '@/types'
 
-function familyLabel(status?: string, latency?: number | null) {
-  const text = status === 'online' ? 'online' : status === 'offline' ? 'offline' : 'unknown'
+function familyLabel(status?: string, latency?: number | null, relay = false) {
+  // связь реле с узлом меряется ping-ом: закрытый ICMP - не обрыв, трафик через реле при этом идёт
+  const text = status === 'online' ? 'online' : status === 'offline' ? (relay ? 'нет ответа на ping' : 'offline') : 'unknown'
   return `${text}${latency != null ? ` · ${latency} ms` : ''}`
 }
 
@@ -31,20 +33,9 @@ export default function NodeDualStackControls({
   const [error, setError] = useState<string | null>(null)
   const isVpn = (node.node_kind ?? 'vpn') === 'vpn'
   const isLinkedRelay = node.node_kind === 'proxy' && node.linked_vpn_node_id != null
-  // Фактическое состояние узла (ENABLE_IPV6, выход IPv6), а не значение из БД: null = ещё не получено / узел не ответил
-  const [live, setLive] = useState<NodeIpv6Summary | null>(null)
-  const reload = useCallback(async () => {
-    try {
-      const all = await getNodesIpv6Summary()
-      const item = all[String(node.id)]
-      setLive(item && !item.error ? item : null)
-    } catch {
-      setLive(null)
-    }
-  }, [node.id])
-  useEffect(() => {
-    if (isVpn) void reload()
-  }, [isVpn, reload])
+  // Фактическое состояние узла (ENABLE_IPV6, выход IPv6), а не значение из БД; у реле - состояние его VPN-узла
+  const summary = useNodeIpv6Summary(isVpn ? node.id : node.linked_vpn_node_id)
+  const live = summary && !summary.error ? summary : null
   // IPv4-выход = существующий механизм WARP (провайдер + режимы): direct/proton выбираются, прочее только показывается
   const [ipv4Egress, setIpv4Egress] = useState<NodeIpv4Egress>('unknown')
   const reloadIpv4 = useCallback(async () => {
@@ -58,6 +49,7 @@ export default function NodeDualStackControls({
     if (isVpn) void reloadIpv4()
   }, [isVpn, reloadIpv4])
   const dualStack: 'on' | 'off' | 'unknown' = live == null || live.enabled == null ? 'unknown' : live.enabled ? 'on' : 'off'
+  const showIpv6 = useIpv6Visible(live?.enabled)
   const liveEgress = live?.active_egress || live?.egress || node.egress_mode
   const ipv6Only = node.ipv4_probe_status === 'offline' && node.ipv6_probe_status === 'online'
 
@@ -67,7 +59,7 @@ export default function NodeDualStackControls({
     try {
       await operation()
       await onUpdated()
-      await reload()
+      refreshNodesIpv6()
       await reloadIpv4()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Операция не выполнена')
@@ -79,25 +71,29 @@ export default function NodeDualStackControls({
   return (
     <div className="space-y-3 rounded-md border border-border/60 bg-muted/10 p-3">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs font-medium">Dual-Stack</span>
+        <span className="text-xs font-medium">{showIpv6 ? 'Dual-Stack' : 'Сеть'}</span>
         {node.dual_stack_telemetry === false && <Badge variant="outline">Нет данных (аудит не выполнялся)</Badge>}
         <Badge variant={node.ipv4_probe_status === 'online' ? 'default' : 'outline'}>
-          IPv4: {familyLabel(node.ipv4_probe_status, node.ipv4_latency_ms)}
+          IPv4: {familyLabel(node.ipv4_probe_status, node.ipv4_latency_ms, isLinkedRelay)}
         </Badge>
-        <Badge variant={node.ipv6_probe_status === 'online' ? 'default' : 'outline'}>
-          IPv6: {familyLabel(node.ipv6_probe_status, node.ipv6_latency_ms)}
-        </Badge>
-        {ipv6Only && <Badge variant="secondary">IPv4 Blocked / Active via IPv6</Badge>}
+        {showIpv6 && (
+          <Badge variant={node.ipv6_probe_status === 'online' ? 'default' : 'outline'}>
+            IPv6: {familyLabel(node.ipv6_probe_status, node.ipv6_latency_ms, isLinkedRelay)}
+          </Badge>
+        )}
+        {showIpv6 && ipv6Only && <Badge variant="secondary">IPv4 Blocked / Active via IPv6</Badge>}
         {node.reverse_state && node.reverse_state !== 'disabled' && (
           <Badge variant="secondary">Reverse: {node.reverse_state}</Badge>
         )}
       </div>
       <div className="grid gap-1 text-xs sm:grid-cols-2">
         <span className="break-all font-mono">IPv4: {node.ipv4_address ?? '—'}</span>
-        <span className="break-all font-mono">
-          IPv6: {node.ipv6_address ?? '—'}
-          {node.ipv6_subnet_prefix ? ` /${node.ipv6_subnet_prefix}` : ''}
-        </span>
+        {showIpv6 && (
+          <span className="break-all font-mono">
+            IPv6: {node.ipv6_address ?? '—'}
+            {node.ipv6_subnet_prefix ? ` /${node.ipv6_subnet_prefix}` : ''}
+          </span>
+        )}
       </div>
       <div className={`grid gap-3 ${isVpn ? 'sm:grid-cols-2 lg:grid-cols-4' : ''}`}>
         <div className="space-y-1">
@@ -110,9 +106,11 @@ export default function NodeDualStackControls({
             disabled={busy !== null}
             onChange={(event) => void run('transport', () => setNodeTransportMode(node.id, event.target.value))}
           >
-            <option value="auto">Auto (Dual-Stack)</option>
-            <option value="force_ipv6" disabled={!node.has_ipv6}>Force IPv6</option>
-            <option value="force_ipv4" disabled={!node.has_ipv4}>Force IPv4</option>
+            <option value="auto">{showIpv6 ? 'Auto (Dual-Stack)' : 'Auto'}</option>
+            {(showIpv6 || node.transport_mode === 'force_ipv6') && (
+              <option value="force_ipv6" disabled={!node.has_ipv6}>Force IPv6</option>
+            )}
+            <option value="force_ipv4" disabled={!node.ipv4_address}>IPv4-only</option>
             {isLinkedRelay && <option value="reverse">Reverse Tunnel (Зарубеж → РФ)</option>}
           </select>
         </div>
@@ -139,7 +137,7 @@ export default function NodeDualStackControls({
             <p className="text-xs text-muted-foreground">Меняет только выход сервера для IPv4, клиентские конфиги не меняются.</p>
           </div>
         )}
-        {isVpn && (
+        {isVpn && showIpv6 && (
           <div className="space-y-1">
             <label htmlFor={`dualstack-${node.id}`} className="text-xs font-medium">Dual-Stack сервера</label>
             <select
@@ -159,7 +157,7 @@ export default function NodeDualStackControls({
             </p>
           </div>
         )}
-        {isVpn && (
+        {isVpn && showIpv6 && (
           <div className="space-y-1">
             <label htmlFor={`egress-${node.id}`} className="text-xs font-medium">Выход IPv6</label>
             <select
@@ -191,14 +189,14 @@ export default function NodeDualStackControls({
           onClick={() => void run('audit', () => auditNodeDualStack(node.id))}
         >
           <RefreshCw className={busy === 'audit' ? 'animate-spin' : ''} />
-          Проверить IPv4/IPv6
+          {showIpv6 ? 'Проверить IPv4/IPv6' : 'Проверить связь'}
         </Button>
-        {isVpn && (
+        {isVpn && showIpv6 && (
           <Button
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy !== null || !node.ipv6_rotation_supported}
+            disabled={busy !== null || dualStack !== 'on' || !node.ipv6_rotation_supported}
             onClick={() => void run('rotate', () => rotateNodeIpv6(node.id))}
           >
             <RotateCw className={busy === 'rotate' ? 'animate-spin' : ''} />

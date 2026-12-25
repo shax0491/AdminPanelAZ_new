@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import PurePosixPath
 
 from sqlalchemy.orm import Session
@@ -161,6 +162,31 @@ def profile_files_for_delivery(adapter, client_name: str, vpn_type) -> list[dict
     return adapter.get_profile_files(client_name, vt)
 
 
+def _node_ipv6_off(adapter) -> bool:
+    """Ползунок Dual-Stack узла выключен: профили всех клиентов только IPv4, даже без строки в ipv6-profile.txt."""
+    try:
+        return (adapter.get_ipv6_status() or {}).get("enabled") is False
+    except Exception as exc:  # noqa: BLE001 - выдача не должна падать из-за статуса IPv6
+        logger.warning("profile delivery: ipv6 status unavailable: %s", exc)
+        return False
+
+
+_WG_LIST_LINE = re.compile(r"(?mi)^([ \t]*(?:Address|AllowedIPs|DNS)[ \t]*=[ \t]*)([^\r\n]*)(\r?\n|\Z)")
+
+
+def wg_ipv4_only(content: str) -> str:
+    """Профиль WG/AWG без IPv6 в Address, AllowedIPs и DNS; строка, где был только IPv6, убирается. Файл на узле не меняется."""
+
+    def line(match: re.Match) -> str:
+        items = [item.strip() for item in match[2].split(",") if item.strip()]
+        keep = [item for item in items if ":" not in item]
+        if len(keep) == len(items):
+            return match[0]
+        return f"{match[1]}{', '.join(keep)}{match[3]}" if keep else ""
+
+    return _WG_LIST_LINE.sub(line, content)
+
+
 def _client_is_ipv4_only(adapter, client: str) -> bool:
     """Строка «имя ipv4» в ipv6-profile.txt узла; без строки клиент считается dual, как в awg3_clients."""
     try:
@@ -182,14 +208,20 @@ def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
     hosts = hosts_for_client(hosts, client)
     if path.startswith(AWG3_VIRTUAL_PREFIX):
         cfg = adapter.awg3_client_config(path[len(AWG3_VIRTUAL_PREFIX):])
+        if _node_ipv6_off(adapter):
+            cfg = wg_ipv4_only(cfg)
         return apply_first_remote_endpoint(cfg, hosts[0]) if hosts else cfg
     raw = adapter.read_profile_file(path)
     name = PurePosixPath(path.replace("\\", "/")).name
     if name.lower().endswith(".ovpn"):
         out = apply_openvpn_remote_hosts(raw, hosts)
+        if _node_ipv6_off(adapter):
+            return ovpn_ipv4_only(out, filters=False)
         return ovpn_ipv4_only(out) if _client_is_ipv4_only(adapter, client) else out
     proto = protocol_key_from_file(protocol="", path=path)
     if proto in ("wireguard", "amneziawg", "amneziawg2") or name.lower().endswith(".conf"):
+        if _node_ipv6_off(adapter):
+            raw = wg_ipv4_only(raw)
         # GubernievS / AZ-AWG2: Endpoint host is WIREGUARD_HOST, never the OpenVPN remote list.
         # Proxy is opt-in (remotes save with apply_to_wireguard writes WIREGUARD_HOST).
         # Port stays from the profile (stock AWG ports or az-awg2 random UDP from services.env).

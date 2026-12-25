@@ -73,6 +73,25 @@ def test_ipv6_literal_is_udp6_only_and_ipv4_profile_drops_it():
     assert ovpn_ipv4_only(v4) == v4
 
 
+def test_node_with_dual_stack_off_delivers_ipv4_only_ovpn():
+    from types import SimpleNamespace
+
+    from app.services.profile_delivery import read_profile_file_for_delivery
+
+    raw = "client\nremote h 50443 udp4\n"
+    hosts = ["ru2.example.com:6201", "2a0c::a"]
+
+    def deliver(status):
+        return read_profile_file_for_delivery(
+            SimpleNamespace(read_profile_file=lambda _p: raw, read_config_file=lambda _p: "", get_ipv6_status=lambda: status),
+            "/x/antizapret-new-(h)-udp.ovpn",
+            hosts,
+        )
+
+    assert deliver({"enabled": False}) == "client\nremote ru2.example.com 6201 udp4\n"
+    assert "udp6" in deliver({"enabled": True})
+
+
 def test_amneziawg_redirect_ports_go_to_relay():
     from app.services.wireguard_endpoint import relay_endpoint
     assert relay_endpoint("relay.example:6201", "52443") == ("relay.example", "6203")
