@@ -421,11 +421,6 @@ sudo ./scripts/nginx-repair.sh             # восстановить nginx
 
 Полный список: **[CHANGELOG.md](CHANGELOG.md)**
 
-## 💖 Поддержка проекта
-
-- Донат: [cloudtips.ru](https://pay.cloudtips.ru/p/3c6704ca)
-- Приватная группа Telegram: [Приватная группа в Telegram](https://t.me/+XJwXHTmMvUk3NTli)
-
 ---
 
 *Сделано с ❤️ для сообщества AntiZapret · [⭐ Star на GitHub](https://github.com/shax0491/AdminPanelAZ_new)*
