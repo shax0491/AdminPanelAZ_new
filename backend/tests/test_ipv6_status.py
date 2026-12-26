@@ -10,7 +10,7 @@ from app.services.kresd_aaaa import NODATA_BLOCK, aaaa_mode, with_aaaa_nodata
 
 def _fake_run(cmd, **_):
     if cmd[:3] == ["ip", "-6", "route"]:
-        return SimpleNamespace(stdout="default via 2001:db8::1 dev ens3 metric 1024\n")
+        return SimpleNamespace(stdout="default via 2606:4700:4::1 dev ens3 metric 1024\n")
     return SimpleNamespace(stdout="elements = { fd00:30::1 : 2606:4700::1, fd00:30::2 : 2606:4700::2 }\n")
 
 
