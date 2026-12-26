@@ -43,7 +43,9 @@ import {
 } from '@/tg-mini/api'
 import { formatDate, formatDateTime } from '@/lib/datetime'
 import { formatBytes } from '@/lib/trafficFormat'
+import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
 import { selectablePlanNodes } from '@/tg-mini/lib/planNodes'
+import { isVpnTypeEnabled } from '@/tg-mini/lib/vpnVisibility'
 import { cn } from '@/lib/utils'
 import type {
   PresetResponse,
@@ -315,6 +317,7 @@ function ClientActionsDialog({
   onResetTraffic,
   onDelete,
 }: ClientActionsDialogProps) {
+  const { features } = useTgAuth()
   const [tab, setTab] = useState<ClientTab>('actions')
   const [reason, setReason] = useState('Заблокирован администратором')
   const [limitGb, setLimitGb] = useState('')
@@ -642,7 +645,7 @@ function ClientActionsDialog({
                 <Label>Видимые протоколы</Label>
                 {canEditVisibility ? (
                   <div className="flex flex-wrap gap-1.5">
-                    {['openvpn', 'wireguard', 'amneziawg2'].map((protocol) => (
+                    {['openvpn', 'wireguard', 'amneziawg2'].filter((protocol) => isVpnTypeEnabled(protocol, features)).map((protocol) => (
                       <button
                         key={protocol}
                         type="button"
