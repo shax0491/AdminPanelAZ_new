@@ -104,6 +104,7 @@ const FIELD_SECTIONS: {
       "cloudflare_include",
       "telegram_include",
       "whatsapp_include",
+      "fastly_include",
       "roblox_include",
     ],
   },
