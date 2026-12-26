@@ -1,6 +1,8 @@
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
+import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
+import { isVpnTypeEnabled } from '@/tg-mini/lib/vpnVisibility'
 import type { TgMiniNode } from '@/types'
 
 const PROTOCOL_OPTIONS = ['openvpn', 'wireguard', 'amneziawg2'] as const
@@ -31,6 +33,7 @@ export default function MiniPlanFields({
   onCountChange,
   idPrefix,
 }: MiniPlanFieldsProps) {
+  const { features } = useTgAuth()
   return (
     <>
       <div className="space-y-1.5">
@@ -55,7 +58,7 @@ export default function MiniPlanFields({
       <div className="space-y-1.5">
         <Label>Протоколы</Label>
         <div className="flex flex-wrap gap-1.5">
-          {PROTOCOL_OPTIONS.map((protocol) => (
+          {PROTOCOL_OPTIONS.filter((protocol) => isVpnTypeEnabled(protocol, features)).map((protocol) => (
             <button
               key={protocol}
               type="button"
