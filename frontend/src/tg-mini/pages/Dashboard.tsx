@@ -24,6 +24,7 @@ import { NODE_STATUS_LABELS } from '@/lib/uiLabels'
 import { cn } from '@/lib/utils'
 import { getTgDashboard } from '@/tg-mini/api'
 import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
+import { isVpnTypeEnabled } from '@/tg-mini/lib/vpnVisibility'
 import type { TgMiniDashboard } from '@/types'
 
 function DashboardSkeleton() {
@@ -123,7 +124,9 @@ function FilterEmptyState({ onReset }: { onReset: () => void }) {
 }
 
 export default function Dashboard() {
-  const { isAdmin } = useTgAuth()
+  const { isAdmin, features } = useTgAuth()
+  const wireguardOn = isVpnTypeEnabled('wireguard', features)
+  const awg2On = isVpnTypeEnabled('amneziawg2', features)
   const [data, setData] = useState<TgMiniDashboard | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -161,30 +164,30 @@ export default function Dashboard() {
   }, [data, protocol, search])
 
   const filteredWireguard = useMemo(() => {
-    if (!data || (protocol !== 'all' && protocol !== 'wireguard')) return []
+    if (!data || !wireguardOn || (protocol !== 'all' && protocol !== 'wireguard')) return []
     return data.wireguard_peers.filter((peer) => {
       const label = peer.client_name || peer.public_key
       return matchesSearchQuery(label, search)
     })
-  }, [data, protocol, search])
+  }, [data, protocol, search, wireguardOn])
 
   const filteredAmneziawg2 = useMemo(() => {
-    if (!data || (protocol !== 'all' && protocol !== 'amneziawg2')) return []
+    if (!data || !awg2On || (protocol !== 'all' && protocol !== 'amneziawg2')) return []
     return data.amneziawg2_peers.filter((peer) => {
       const label = peer.client_name || peer.public_key
       return matchesSearchQuery(label, search)
     })
-  }, [data, protocol, search])
+  }, [data, protocol, search, awg2On])
 
   const protocolCounts = useMemo(() => {
     if (!data) return undefined
     return {
-      all: data.connected_openvpn + data.connected_wireguard + data.connected_amneziawg2,
+      all: data.connected_openvpn + (wireguardOn ? data.connected_wireguard : 0) + (awg2On ? data.connected_amneziawg2 : 0),
       openvpn: data.connected_openvpn,
       wireguard: data.connected_wireguard,
       amneziawg2: data.connected_amneziawg2,
     }
-  }, [data])
+  }, [data, wireguardOn, awg2On])
 
   const resetFilters = () => {
     setSearch('')
@@ -194,7 +197,7 @@ export default function Dashboard() {
   const hasActiveFilters = search.trim().length > 0 || protocol !== 'all'
   const visibleConnections = filteredOpenVpn.length + filteredWireguard.length + filteredAmneziawg2.length
   const totalConnections = data
-    ? data.connected_openvpn + data.connected_wireguard + data.connected_amneziawg2
+    ? data.connected_openvpn + (wireguardOn ? data.connected_wireguard : 0) + (awg2On ? data.connected_amneziawg2 : 0)
     : 0
 
   if (loading && !data) {
@@ -214,7 +217,7 @@ export default function Dashboard() {
     )
   }
 
-  const totalOnline = data.connected_openvpn + data.connected_wireguard + data.connected_amneziawg2
+  const totalOnline = data.connected_openvpn + (wireguardOn ? data.connected_wireguard : 0) + (awg2On ? data.connected_amneziawg2 : 0)
   const totalWireguardPeers = data.total_wireguard_peers ?? data.wireguard_peers.length
   const totalAmneziawg2Peers = data.total_amneziawg2_peers ?? data.amneziawg2_peers.length
 
@@ -241,20 +244,24 @@ export default function Dashboard() {
           icon={Wifi}
           accent="cyan"
         />
-        <MetricCard
-          label="WG/AWG 1.5 онлайн"
-          value={String(data.connected_wireguard)}
-          sub={`из ${totalWireguardPeers} пиров`}
-          icon={Radio}
-          accent="green"
-        />
-        <MetricCard
-          label="AWG 2 онлайн"
-          value={String(data.connected_amneziawg2)}
-          sub={`из ${totalAmneziawg2Peers} пиров`}
-          icon={Shield}
-          accent="amber"
-        />
+        {wireguardOn && (
+          <MetricCard
+            label="WG/AWG 1.5 онлайн"
+            value={String(data.connected_wireguard)}
+            sub={`из ${totalWireguardPeers} пиров`}
+            icon={Radio}
+            accent="green"
+          />
+        )}
+        {awg2On && (
+          <MetricCard
+            label="AWG 2 онлайн"
+            value={String(data.connected_amneziawg2)}
+            sub={`из ${totalAmneziawg2Peers} пиров`}
+            icon={Shield}
+            accent="amber"
+          />
+        )}
       </div>
 
       <div className="tg-mini-cards">
@@ -262,7 +269,11 @@ export default function Dashboard() {
           label="Всего онлайн"
           value={totalOnline}
           icon={Shield}
-          sub={`OVPN ${data.connected_openvpn} · WG ${data.connected_wireguard} · AWG2 ${data.connected_amneziawg2}`}
+          sub={[
+            `OVPN ${data.connected_openvpn}`,
+            wireguardOn && `WG ${data.connected_wireguard}`,
+            awg2On && `AWG2 ${data.connected_amneziawg2}`,
+          ].filter(Boolean).join(' · ')}
         />
         <SecondaryMetric
           label="Конфиги"
@@ -340,7 +351,7 @@ export default function Dashboard() {
                 </Card>
               )}
 
-              {(protocol === 'all' || protocol === 'wireguard') && (
+              {wireguardOn && (protocol === 'all' || protocol === 'wireguard') && (
                 <Card>
                   <CardHeader className="pb-2">
                     <div className="flex items-center justify-between gap-2">
@@ -372,7 +383,7 @@ export default function Dashboard() {
                 </Card>
               )}
 
-              {(protocol === 'all' || protocol === 'amneziawg2') && (
+              {awg2On && (protocol === 'all' || protocol === 'amneziawg2') && (
                 <Card>
                   <CardHeader className="pb-2">
                     <div className="flex items-center justify-between gap-2">
