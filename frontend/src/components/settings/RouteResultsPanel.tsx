@@ -12,6 +12,7 @@ import Spinner from '@/components/ui/Spinner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useNotifications } from '@/context/NotificationContext'
 import { publicApiUrl } from '@/lib/panelBase'
 import { triggerFileDownload } from '@/lib/triggerFileDownload'
@@ -113,6 +114,15 @@ const ROUTER_FILENAMES: Record<string, string> = {
 
 // В Keenetic на вкладке IPv6-маршрутов нет импорта из файла: команды вставляются целиком в веб-консоль http://192.168.1.1/a
 const KEENETIC_CLI_KEYS = new Set(['keenetic_wg6', 'keenetic_awg2_6', 'keenetic_awg3_6'])
+
+/** Карточка видна, пока в «Модулях» включён хотя бы один из её протоколов. */
+export function isRouteCardEnabled(key: string, isEnabled: (feature: string) => boolean): boolean {
+  if (key.startsWith('tplink_ovpn')) return isEnabled('openvpn')
+  if (key.includes('_awg2')) return isEnabled('awg2')
+  if (key.includes('_awg3')) return isEnabled('awg3')
+  if (key === 'tplink_wg') return isEnabled('wireguard')
+  return isEnabled('wireguard') || isEnabled('amneziawg')
+}
 
 /** Подставляет свой интерфейс/шлюз вместо шлюза слоя в строках `ipv6 route <prefix> <gw> auto`. */
 export function applyKeeneticTarget(content: string, target: string): string {
@@ -229,6 +239,7 @@ function RouterFileRow({
 
 export default function RouteResultsPanel({ showPublicLinks = false }: RouteResultsPanelProps) {
   const { error: notifyError, success } = useNotifications()
+  const { isEnabled } = useFeatureModules()
   const ipv6Off = !useIpv6Visible(useIpv6Status()?.enabled)
   const [files, setFiles] = useState<RouteResultFileEntry[]>([])
   const [loading, setLoading] = useState(true)
@@ -320,7 +331,12 @@ export default function RouteResultsPanel({ showPublicLinks = false }: RouteResu
   }
 
   const previewPublicUrl = previewKey ? buildPublicRouteUrl(previewKey) : null
-  const routerFiles = files.filter((f) => PUBLIC_SLUGS[f.key] && !(ipv6Off && PUBLIC_SLUGS[f.key].endsWith('-ipv6')))
+  const routerFiles = files.filter(
+    (f) =>
+      PUBLIC_SLUGS[f.key] &&
+      !(ipv6Off && PUBLIC_SLUGS[f.key].endsWith('-ipv6')) &&
+      isRouteCardEnabled(f.key, isEnabled),
+  )
   const readyCount = routerFiles.filter((f) => f.exists).length
 
   if (loading) {
