@@ -1,6 +1,8 @@
 import { Search, X } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
+import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
+import { isVpnTypeEnabled } from '@/tg-mini/lib/vpnVisibility'
 
 export type ProtocolFilter = 'all' | 'openvpn' | 'wireguard' | 'amneziawg2' | 'amneziawg3'
 
@@ -47,11 +49,12 @@ export default function MiniListToolbar({
   protocolOptions,
   className,
 }: MiniListToolbarProps) {
+  const { features } = useTgAuth()
   const showProtocol = protocol != null && onProtocolChange != null
-  const options =
-    protocolOptions != null
-      ? PROTOCOL_OPTIONS.filter((option) => protocolOptions.includes(option.value))
-      : PROTOCOL_OPTIONS
+  const options = PROTOCOL_OPTIONS.filter(
+    (option) =>
+      isVpnTypeEnabled(option.value, features) && (protocolOptions == null || protocolOptions.includes(option.value)),
+  )
 
   return (
     <div className={cn('tg-mini-list-toolbar', className)}>
