@@ -24,6 +24,15 @@ export function isVpnTypeVisibleInPolicy(
   return false
 }
 
+/** Протокол включён в «Модулях» панели; значения по умолчанию те же, что на страницах конфигов. */
+export function isVpnTypeEnabled(vpnType: string, features: Record<string, boolean>): boolean {
+  if (vpnType === 'openvpn') return features.openvpn ?? true
+  if (vpnType === 'wireguard') return (features.wireguard ?? true) || (features.amneziawg ?? true)
+  if (vpnType === 'amneziawg2') return Boolean(features.awg2)
+  if (vpnType === 'amneziawg3') return Boolean(features.awg3)
+  return true
+}
+
 export function protocolFiltersForPolicy(
   policy: VisibleVpnProfilesPolicy | null | undefined,
   isAdmin: boolean,
