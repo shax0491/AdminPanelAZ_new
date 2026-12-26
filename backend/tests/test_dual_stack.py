@@ -202,9 +202,9 @@ def test_snapshot_ignores_tunnel_interface_ipv6_as_native():
     tunnel_only = [{"ifname": "proton", "addr_info": [{"local": "2a07:b944::2:2", "prefixlen": 128, "scope": "global"}]}]
     assert parse_network_snapshot(ADDRS4, tunnel_only, [])["has_ipv6"] is False
 
-    both = tunnel_only + [{"ifname": "ens3", "addr_info": [{"local": "2001:db8::1", "prefixlen": 64, "scope": "global"}]}]
+    both = tunnel_only + [{"ifname": "ens3", "addr_info": [{"local": "2606:4700:4:2a5::d", "prefixlen": 64, "scope": "global"}]}]
     result = parse_network_snapshot(ADDRS4, both, [])
-    assert result["ipv6_address"] == "2001:db8::1"
+    assert result["ipv6_address"] == "2606:4700:4:2a5::d"
     assert result["network_interface"] == "ens3"
 
 
