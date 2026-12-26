@@ -61,6 +61,7 @@
 
 ### ✨ Added
 
+- **Fastly в «Конфигурации AntiZapret»** — переключатель `FASTLY_INCLUDE` и список `fastly-ips.txt` (AS54113) среди провайдеров CIDR.
 - **Режим IPv6 панели:** переключатель вверху «Настроек» («Dual-Stack» / «Только IPv4», модуль `ipv6_ui`, по умолчанию выключен). Скрывает блоки IPv6 во всей панели; узел с работающим Dual-Stack показывает их всегда. Серверы не меняет.
 - **`proxy_agent` 1.4.0 — nftables:** статус и смена DESTINATION на реле без `proxy.sh`, где правила лежат в `/etc/nftables.conf`: одна транзакция nft, запись в конфиг с копией `*.bak-panel`, откат при ошибке ([proxy-agent.md](docs/proxy-agent.md#реле-на-nftables-без-proxysh)).
 - **Профили без IPv6:** если на узле Dual-Stack выключен, панель отдаёт `.ovpn` и конфиги WireGuard/AmneziaWG без IPv6; файлы на узле не меняются.
