@@ -86,6 +86,13 @@ PROVIDER_SOURCES = {
             "format": "cidr_text",
         },
     ],
+    "fastly-ips.txt": [
+        {
+            "name": "ripe-as54113-announced",
+            "url": "https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS54113",
+            "format": "ripe_json",
+        }
+    ],
     "azure-ips.txt": [
         {
             "name": "ripe-as8075-announced",
@@ -189,6 +196,7 @@ DPI_NODE_CODE_TO_FILE = {
     "CDN77": "cdn77-ips.txt",
     "CF": "cloudflare-ips.txt",
     "DO": "digitalocean-ips.txt",
+    "FST": "fastly-ips.txt",
     "GC": "google-ips.txt",
     "HE": "hetzner-ips.txt",
     "ME": "m247-ips.txt",
@@ -203,6 +211,7 @@ DPI_PROVIDER_TO_FILE = {
     "CDN77": "cdn77-ips.txt",
     "Cloudflare": "cloudflare-ips.txt",
     "DigitalOcean": "digitalocean-ips.txt",
+    "Fastly": "fastly-ips.txt",
     "Google Cloud": "google-ips.txt",
     "Hetzner": "hetzner-ips.txt",
     "M247 Europe SRL": "m247-ips.txt",
