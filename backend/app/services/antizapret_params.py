@@ -70,6 +70,15 @@ ANTIZAPRET_PARAMS = [
         "description": "Перенаправляет трафик WhatsApp через Antizapret, включая обмен сообщениями, звонки и медиафайлы.",
     },
     {
+        "key": "fastly_include",
+        "env": "FASTLY_INCLUDE",
+        "type": "flag",
+        "default": "n",
+        "html_id": "fastly-toggle",
+        "title": "Fastly",
+        "description": "Перенаправляет через Antizapret подсети CDN Fastly (Reddit, Twitch, GitHub, PyPI, СМИ): напрямую часть соединений рвётся.",
+    },
+    {
         "key": "roblox_include",
         "env": "ROBLOX_INCLUDE",
         "type": "flag",
