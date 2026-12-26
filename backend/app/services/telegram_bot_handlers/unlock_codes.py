@@ -98,22 +98,31 @@ def _parse_grant_days(text: str) -> int:
     return grant_days
 
 
+def _enabled_protocols() -> tuple[str, ...]:
+    features = get_feature_service()
+    enabled = {
+        "openvpn": features.is_enabled("openvpn"),
+        "wireguard": features.is_enabled("wireguard") or features.is_enabled("amneziawg"),
+        "amneziawg2": features.is_enabled("awg2"),
+    }
+    return tuple(protocol for protocol in _ALLOWED_PROTOCOLS if enabled[protocol])
+
+
 def _parse_protocols(text: str) -> tuple[str, ...]:
     raw = (text or "").strip().lower()
     if not raw:
         raise ValueError("Введите протоколы для unlock-ключа.")
     if raw in {"all", "все", "all protocols", "все протоколы"}:
-        return _ALLOWED_PROTOCOLS
+        return _enabled_protocols()
 
     tokens = [part for part in re.split(r"[,\s;/|]+", raw) if part]
     protocols: list[str] = []
     seen: set[str] = set()
     for token in tokens:
         protocol = _PROTOCOL_ALIASES.get(token)
-        if protocol is None:
-            raise ValueError(
-                "Неизвестный протокол. Используйте OpenVPN, WireGuard, AmneziaWG2 или «все»."
-            )
+        if protocol not in _enabled_protocols():
+            names = ", ".join(_PROTOCOL_LABELS[key] for key in _enabled_protocols())
+            raise ValueError(f"Неизвестный или выключенный протокол. Используйте {names} или «все».")
         if protocol in seen:
             continue
         seen.add(protocol)
@@ -206,7 +215,7 @@ async def handle_unlock_codes_callback(ctx: BotContext, data: str, *, message_id
             if preset == "ovpn30":
                 protocols = ("openvpn",)
             elif preset == "all30":
-                protocols = _ALLOWED_PROTOCOLS
+                protocols = _enabled_protocols()
             else:
                 await send_message(ctx.bot_token, ctx.chat_id, "Неизвестный пресет unlock-ключа.")
                 return True
@@ -269,7 +278,7 @@ async def handle_unlock_codes_text(ctx: BotContext, text: str) -> bool:
                 ctx.bot_token,
                 ctx.chat_id,
                 "Введите протоколы через запятую или пробел.\n"
-                "Доступны: OpenVPN, WireGuard, AmneziaWG2.\n"
+                f"Доступны: {_format_protocols(_enabled_protocols())}.\n"
                 "Можно написать «все».",
                 reply_markup=_FORCE_REPLY,
             )
