@@ -7,9 +7,11 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from app.models import UserRole
 from app.services import telegram_bot_i18n as i18n
-from app.services.telegram_bot_handlers import unlock_codes_fsm
+from app.services.telegram_bot_handlers import unlock_codes, unlock_codes_fsm
 from app.services.telegram_bot_handlers.unlock_codes import (
     handle_unlock_codes_callback,
     handle_unlock_codes_root,
@@ -139,3 +141,15 @@ def test_unlock_flow_creates_code_after_mode_choice():
     assert unlock_codes_fsm.get_pending(ctx.telegram_user_id) is None
     send_or_edit.assert_awaited()
     assert "<code>ABCD-EFGH-IJKL</code>" in send_or_edit.await_args.args[1]
+
+
+def test_disabled_modules_are_not_offered():
+    features = SimpleNamespace(is_enabled=lambda key: key not in {"wireguard", "amneziawg", "awg2"})
+    with patch("app.services.telegram_bot_handlers.unlock_codes.get_feature_service", return_value=features):
+        assert unlock_codes._parse_protocols("все") == ("openvpn",)
+        with pytest.raises(ValueError, match="выключенный"):
+            unlock_codes._parse_protocols("awg2")
+
+    features.is_enabled = lambda key: True
+    with patch("app.services.telegram_bot_handlers.unlock_codes.get_feature_service", return_value=features):
+        assert unlock_codes._parse_protocols("все") == ("openvpn", "wireguard", "amneziawg2")
