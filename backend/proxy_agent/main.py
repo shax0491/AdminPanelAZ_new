@@ -12,6 +12,8 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -100,14 +102,31 @@ async def _reverse_watchdog_loop():
         await asyncio.sleep(15)
 
 
+def _agent_sensitive_paths() -> list[Path]:
+    from app.services.node_update import resolve_repo_root
+
+    paths = [Path("/etc/adminpanelaz/proxy_agent.env"), Path(PROXY_AGENT_MTLS_SERVER_KEY)]
+    root = resolve_repo_root()
+    if root is not None:
+        paths.insert(0, root / "backend" / "proxy_agent.env")
+    return paths
+
+
 @asynccontextmanager
 async def _proxy_agent_lifespan(_: FastAPI):
+    app.state.listen_tls = _resolve_listen_tls()
+    try:
+        from app.services.security_bootstrap import restrict_sensitive_file_permissions
+
+        restrict_sensitive_file_permissions(_agent_sensitive_paths())
+    except Exception:  # noqa: BLE001 - permission tightening must not prevent the agent from starting
+        pass
     try:
         from app.services.node_update import resolve_repo_root
         from app.services.systemd_refresh import migrate_stale_systemd_units_on_startup
 
         migrate_stale_systemd_units_on_startup(resolve_repo_root(), panel=False, node=False, proxy=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional unit refresh must not block proxy startup
         pass
     watchdog_task = asyncio.create_task(_reverse_watchdog_loop())
     try:
@@ -120,7 +139,16 @@ async def _proxy_agent_lifespan(_: FastAPI):
             pass
 
 
-app = FastAPI(title="AntiZapret Proxy Agent", version=PROXY_AGENT_VERSION, lifespan=_proxy_agent_lifespan)
+_DESTINATION_LOCK = threading.Lock()
+
+app = FastAPI(
+    title="AntiZapret Proxy Agent",
+    version=PROXY_AGENT_VERSION,
+    lifespan=_proxy_agent_lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 class ProxyAgentIpAllowlistMiddleware(BaseHTTPMiddleware):
@@ -152,7 +180,9 @@ app.add_middleware(ProxyAgentIpAllowlistMiddleware)
 
 def verify_api_key(x_node_key: str = Header(..., alias="X-Node-Key")) -> None:
     """Auth header name matches node_agent; value checked against PROXY_AGENT_API_KEY."""
-    if not x_node_key or not secrets.compare_digest(x_node_key, PROXY_AGENT_API_KEY):
+    if not x_node_key or not secrets.compare_digest(
+        x_node_key.encode("utf-8"), PROXY_AGENT_API_KEY.encode("utf-8")
+    ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный API-ключ узла")
 
 
@@ -402,6 +432,8 @@ def _status_from_rules(rules_text: str, nft_rules: list[dict] | None = None) -> 
         detail = "Правила проброса (DNAT/SNAT) на VPN-узел не найдены ни в iptables, ни в nftables"
     elif not dest:
         detail = "Прокси-правила есть, но DESTINATION IP не определён"
+    elif shutil.which("conntrack") is None:
+        detail = "Не установлен пакет conntrack: адреса клиентов за прокси не видны (apt install conntrack)"
     return {
         "installed": bool(backends),
         "destination_ip": dest,
@@ -427,6 +459,10 @@ def health(_: None = Depends(verify_api_key)):
     if started is None:
         started = datetime.now(timezone.utc)
         app.state.started_at = started
+    listen_tls = getattr(app.state, "listen_tls", None)
+    if listen_tls is None:
+        listen_tls = _resolve_listen_tls()
+        app.state.listen_tls = listen_tls
     now = datetime.now(timezone.utc)
     return {
         "ok": True,
@@ -434,7 +470,7 @@ def health(_: None = Depends(verify_api_key)):
         "agent_version": PROXY_AGENT_VERSION,
         "started_at": started.isoformat().replace("+00:00", "Z"),
         "uptime_sec": max(0, int((now - started).total_seconds())),
-        "listen_tls": bool(_uvicorn_ssl_kwargs()),
+        "listen_tls": listen_tls,
         "mtproxyl": _mtproxyl_present(),
         "relay_port_base": _relay_port_base(),
     }
@@ -473,6 +509,41 @@ def proxy_status(_: None = Depends(verify_api_key)):
     return _current_status()
 
 
+def _persist_nat_rules() -> tuple[bool, str | None]:
+    """Save live nat rules so DESTINATION survives a reboot.
+
+    The rewrite itself already succeeded; this only reports whether the RU VPS will
+    keep it after restart (`persisted=False` + Russian `warn` for the admin card).
+    """
+    try:
+        proc = subprocess.run(
+            ["netfilter-persistent", "save"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except FileNotFoundError:
+        return False, (
+            "Правила DESTINATION применены, но netfilter-persistent не найден: после перезагрузки "
+            "прокси-сервера DESTINATION вернётся к прежнему. Установите iptables-persistent "
+            "или сохраните правила вручную."
+        )
+    except subprocess.TimeoutExpired:
+        return False, (
+            "Правила DESTINATION применены, но netfilter-persistent save не ответил за 60 с: "
+            "после перезагрузки DESTINATION может вернуться к прежнему. Сохраните правила вручную."
+        )
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout or "").strip()
+        suffix = f" ({reason})" if reason else ""
+        return False, (
+            f"Правила DESTINATION применены, но netfilter-persistent save завершился с ошибкой{suffix}: "
+            "после перезагрузки DESTINATION может вернуться к прежнему. Сохраните правила вручную."
+        )
+    return True, None
+
+
 @app.put("/proxy/destination")
 def proxy_destination(payload: DestinationBody, _: None = Depends(verify_api_key)):
     try:
@@ -480,6 +551,11 @@ def proxy_destination(payload: DestinationBody, _: None = Depends(verify_api_key
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    with _DESTINATION_LOCK:
+        return _retarget_destination(new_ip)
+
+
+def _retarget_destination(new_ip: str) -> dict:
     before = _current_status()
     old_ip = before["destination_ip"]
     if not old_ip:
@@ -523,9 +599,12 @@ def proxy_destination(payload: DestinationBody, _: None = Depends(verify_api_key
                 _undo_nft(undo)
                 nft_dest.restore_conf(saved)
             raise
-        _persist_iptables()
+        persisted, warn = _persist_nat_rules()
     _remember_only_dest(old_ip, new_ip)
     after = _current_status()
+    if plan:
+        after["persisted"] = persisted
+        after["warn"] = warn
     if script and not saved:
         after["detail"] = f"Правила сменены, но в {nft_dest.NFT_CONF} их нет: после перезагрузки вернётся {old_ip}"
     return after
@@ -664,7 +743,7 @@ def failover_awg3_teardown(label: str, _: None = Depends(verify_api_key)):
 
 @app.get("/proxy/mappings")
 def proxy_mappings(_: None = Depends(verify_api_key)):
-    """Best-effort conntrack mappings; empty list if conntrack unavailable."""
+    """Conntrack mappings; ``error`` says why the list could not be read."""
     try:
         proc = subprocess.run(
             ["conntrack", "-L"],
@@ -673,11 +752,19 @@ def proxy_mappings(_: None = Depends(verify_api_key)):
             text=True,
             timeout=15,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return {"mappings": []}
+    except FileNotFoundError:
+        return {"mappings": [], "error": "на прокси не установлен пакет conntrack"}
+    except subprocess.TimeoutExpired:
+        return {"mappings": [], "error": "conntrack не ответил за 15 с"}
     if proc.returncode != 0:
-        return {"mappings": []}
-    return {"mappings": parse_conntrack_mappings(proc.stdout or "")}
+        return {"mappings": [], "error": f"conntrack: {(proc.stderr or '').strip()[:200] or proc.returncode}"}
+    return {"mappings": parse_conntrack_mappings(proc.stdout or ""), "error": None}
+
+
+def _resolve_listen_tls() -> bool:
+    if any(arg == "--ssl-certfile" or arg.startswith("--ssl-certfile=") for arg in sys.argv):
+        return True
+    return bool(_uvicorn_ssl_kwargs())
 
 
 def _uvicorn_ssl_kwargs() -> dict:
