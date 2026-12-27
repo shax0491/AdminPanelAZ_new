@@ -18,6 +18,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import SettingsAlert from '@/components/settings/SettingsAlert'
+import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useNotifications } from '@/context/NotificationContext'
 
 /** Короткая подпись по умолчанию — полный адрес уходит в title. */
@@ -26,6 +27,7 @@ function shortUrl(url: string): string {
 }
 
 export default function PortalAppLinksCard() {
+  const { isEnabled } = useFeatureModules()
   const { success, error: notifyError, warning: notifyWarning } = useNotifications()
   const [links, setLinks] = useState<PortalAppLinks>({})
   const [saved, setSaved] = useState<PortalAppLinks | null>(null)
@@ -124,7 +126,7 @@ export default function PortalAppLinksCard() {
           </div>
         ) : (
           <>
-            {PORTAL_APP_PROTOCOLS.map((protocol) => {
+            {PORTAL_APP_PROTOCOLS.filter((protocol) => isEnabled(protocol.feature)).map((protocol) => {
               const hasOverrides = Object.keys(links[protocol.id] ?? {}).length > 0
               return (
                 <div key={protocol.id} className="space-y-2 rounded-lg border p-3">

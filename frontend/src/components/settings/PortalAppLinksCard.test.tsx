@@ -11,6 +11,9 @@ const portal = vi.hoisted(() => ({
 const notif = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn() }))
 
 vi.mock('@/api/portal', () => portal)
+vi.mock('@/context/FeatureModulesContext', () => ({
+  useFeatureModules: () => ({ isEnabled: (key: string) => key === 'openvpn' || key === 'awg3' }),
+}))
 vi.mock('@/context/NotificationContext', () => ({ useNotifications: () => notif }))
 
 afterEach(() => {
@@ -43,5 +46,15 @@ describe('PortalAppLinksCard: неудачная загрузка', () => {
     expect(await screen.findByText('Ссылки на приложения')).toBeTruthy()
     expect(document.querySelectorAll('input').length).toBeGreaterThan(0)
     expect(portal.getPortalAppLinks).toHaveBeenCalledTimes(2)
+  })
+
+  it('показывает только протоколы, включённые в «Модулях»', async () => {
+    portal.getPortalAppLinks.mockResolvedValueOnce({ links: {}, defaults: {}, warnings: [] })
+
+    render(<PortalAppLinksCard />)
+
+    expect(await screen.findByText('AWG 3')).toBeTruthy()
+    expect(screen.getByText('OpenVPN')).toBeTruthy()
+    for (const label of ['WireGuard', 'AmneziaWG', 'AWG 2.0']) expect(screen.queryByText(label)).toBeNull()
   })
 })

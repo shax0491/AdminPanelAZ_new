@@ -25,12 +25,12 @@ export const PORTAL_OS_OPTIONS: { id: PortalOsId; label: string }[] = [
   { id: 'linux', label: 'Linux' },
 ]
 
-export const PORTAL_APP_PROTOCOLS: { id: string; label: string; hint: string }[] = [
-  { id: 'openvpn', label: 'OpenVPN', hint: 'OpenVPN Connect' },
-  { id: 'wireguard', label: 'WireGuard', hint: 'официальный клиент' },
-  { id: 'amneziawg', label: 'AmneziaWG', hint: 'стоковый AWG 1.5' },
-  { id: 'amneziawg2', label: 'AWG 2.0', hint: 'AmneziaWG 2.0' },
-  { id: 'amneziawg3', label: 'AWG 3', hint: 'AmneziaWG 3' },
+export const PORTAL_APP_PROTOCOLS: { id: string; label: string; hint: string; feature: string }[] = [
+  { id: 'openvpn', label: 'OpenVPN', hint: 'OpenVPN Connect', feature: 'openvpn' },
+  { id: 'wireguard', label: 'WireGuard', hint: 'официальный клиент', feature: 'wireguard' },
+  { id: 'amneziawg', label: 'AmneziaWG', hint: 'стоковый AWG 1.5', feature: 'amneziawg' },
+  { id: 'amneziawg2', label: 'AWG 2.0', hint: 'AmneziaWG 2.0', feature: 'awg2' },
+  { id: 'amneziawg3', label: 'AWG 3', hint: 'AmneziaWG 3', feature: 'awg3' },
 ]
 
 const APP_LABELS: Record<string, string> = {
