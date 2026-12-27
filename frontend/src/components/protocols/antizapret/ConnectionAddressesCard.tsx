@@ -76,14 +76,14 @@ export default function ConnectionAddressesCard({
                   {!remoteHostsLoaded
                     ? "Список remote не прочитан — поле заблокировано до обновления."
                     : listSynced
-                      ? "Значение из setup узла: его первый прямой адрес из списка remote. Релеи из списка попадают только в remote профилей."
+                      ? "Берётся из списка адресов на странице OpenVPN: первый прямой адрес узла. Меняется там."
                       : fieldDisplay(openvpnField).description}
                 </p>
               </div>
               <Input
                 id={openvpnField.html_id || openvpnField.key}
                 value={draft.openvpn_host ?? ""}
-                disabled={disabled || !remoteHostsLoaded || listSynced}
+                disabled={disabled || !remoteHostsLoaded}
                 readOnly={!remoteHostsLoaded || listSynced}
                 placeholder="Укажите адрес подключения"
                 onChange={(e) => onDraftChange("openvpn_host", e.target.value)}
@@ -129,21 +129,21 @@ export default function ConnectionAddressesCard({
                   {!remoteHostsLoaded
                     ? "Список remote не прочитан — поле заблокировано до обновления."
                     : wireguardSynced
-                      ? "Значение из setup узла. Галочка «Также для AmneziaWG / WireGuard» включена: Endpoint профилей берётся из первой строки списка remote."
+                      ? "Берётся из списка адресов на странице OpenVPN: его первая строка. Меняется там."
                       : fieldDisplay(wireguardField).description}
                 </p>
               </div>
               <Input
                 id={wireguardField.html_id || wireguardField.key}
                 value={draft.wireguard_host ?? ""}
-                disabled={disabled || !remoteHostsLoaded || wireguardSynced}
+                disabled={disabled || !remoteHostsLoaded}
                 readOnly={!remoteHostsLoaded || wireguardSynced}
                 placeholder="Укажите адрес подключения"
                 onChange={(e) => onDraftChange("wireguard_host", e.target.value)}
               />
               <p className="text-xs text-muted-foreground">
                 {wireguardSynced
-                  ? "Галочка «Также для WG/AWG 1.5 / AWG 2.0» на странице OpenVPN."
+                  ? <Link to="/protocols/openvpn" className="font-medium text-primary underline-offset-4 hover:underline">Изменить список адресов →</Link>
                   : "Несколько адресов пока только для OpenVPN. Для прокси GubernievS включите галочку на странице OpenVPN."}
               </p>
             </div>
