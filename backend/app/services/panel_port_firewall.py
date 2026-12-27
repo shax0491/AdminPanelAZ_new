@@ -5,9 +5,11 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import shlex
 import subprocess
 from typing import Iterable
 
+from app.config import DEFAULT_BACKEND_PORT
 from app.services.shared_helpers import env_bool as _env_bool
 
 logger = logging.getLogger(__name__)
@@ -15,17 +17,16 @@ logger = logging.getLogger(__name__)
 CHAIN_V4 = "AA_PANEL_WHITELIST"
 IPSET_ALLOW_V4 = "aa_panel_allow_v4"
 COMMENT_JUMP_V4 = "aa-panel-port-jump-v4"
-CHAIN_V6_LEGACY = "AA_PANEL_WHITELIST6"
 IPSET_ALLOW_V6_LEGACY = "aa_panel_allow_v6"
 COMMENT_JUMP_V6_LEGACY = "aa-panel-port-jump-v6"
 
 
 def _panel_port() -> int:
-    raw = (os.getenv("BACKEND_PORT", "8000") or "").strip()
+    raw = (os.getenv("BACKEND_PORT", str(DEFAULT_BACKEND_PORT)) or "").strip()
     try:
         return max(1, min(65535, int(raw)))
     except ValueError:
-        return 8000
+        return DEFAULT_BACKEND_PORT
 
 
 class PanelPortFirewall:
@@ -45,6 +46,10 @@ class PanelPortFirewall:
 
     @staticmethod
     def _run_command(args: list[str]) -> tuple[bool, str]:
+        """``(True, stdout)`` on success, ``(False, error text)`` on failure."""
+        if args[0] in ("iptables", "ip6tables"):
+            # Без -w команда сразу падает, если iptables занят другим процессом.
+            args = [args[0], "-w", "5", *args[1:]]
         try:
             result = subprocess.run(
                 args,
@@ -54,7 +59,7 @@ class PanelPortFirewall:
                 check=False,
             )
             if result.returncode == 0:
-                return True, ""
+                return True, result.stdout or ""
             stderr = (result.stderr or result.stdout or "").strip()
             return False, stderr
         except (OSError, subprocess.SubprocessError) as exc:
@@ -155,7 +160,7 @@ class PanelPortFirewall:
             rule = line.replace("-A INPUT", "", 1).strip()
             if not rule:
                 continue
-            parts = ["-D", "INPUT"] + rule.split()
+            parts = ["-D", "INPUT"] + shlex.split(rule)
             deleted, err = self._run_command([table_cmd] + parts)
             if not deleted:
                 logger.error("panel firewall: %s -D INPUT %s failed: %s", table_cmd, rule, err)

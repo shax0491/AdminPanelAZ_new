@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.auth import require_admin
 from app.database import get_db
 from app.models import Node, User
-from app.services.node_manager import NODE_KIND_PROXY, get_adapter_for_node
+from app.services.node_manager import get_adapter_for_node
 
 router = APIRouter(prefix="/warp-geo", tags=["warp-geo"])
 

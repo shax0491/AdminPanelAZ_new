@@ -8,12 +8,19 @@ from pathlib import PurePosixPath
 from sqlalchemy.orm import Session
 
 from app.models import Node, VpnType
-from app.services.profile_files import extract_client_from_profile_filename
+from app.services.openvpn_pki import batched_profile_files
+from app.services.profile_files import extract_client_from_profile_filename, profile_files_batch_key
 from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, ovpn_ipv4_only, parse_hosts_json, plain_hosts, split_alt
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host
 
 logger = logging.getLogger(__name__)
+
+# Profile paths per agent request: a node with thousands of profiles is patched in a few
+# round-trips instead of one read+write pair per file.
+PATCH_PATHS_PER_REQUEST = 200
+
+_WIREGUARD_PROTOCOLS = ("wireguard", "amneziawg", "amneziawg2")
 
 
 def expand_relay_hosts(db: Session, node_id: int, hosts: list[str]) -> list[str]:
@@ -75,6 +82,66 @@ def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:
     return HostsList(hosts, assign, override)
 
 
+def _openvpn_profile_paths(adapter, names: list[str]) -> tuple[list[str], list[str]]:
+    """Deduplicated .ovpn paths of the given clients, listed in batched requests."""
+    listed = batched_profile_files(adapter, [(name, VpnType.openvpn) for name in names]) if names else {}
+    paths: list[str] = []
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        files = None
+        if listed is not None:
+            files = listed.get(profile_files_batch_key(name, VpnType.openvpn))
+        if files is None:
+            try:
+                files = adapter.get_profile_files(name, VpnType.openvpn)
+            except Exception as exc:  # noqa: BLE001 - one unreadable client must not stop the patch
+                warnings.append(f"{name}: {exc}")
+                continue
+        for item in files:
+            path = item.get("path") or ""
+            if not path or not path.lower().endswith(".ovpn") or path in seen:
+                continue
+            seen.add(path)
+            paths.append(path)
+    return paths, warnings
+
+
+def patch_remote_hosts_in_files(adapter, hosts: list[str], paths: list[str]) -> dict:
+    """Rewrite ``remote`` lines inside the given .ovpn files on the node itself."""
+    if not hosts:
+        return {"patched": 0, "warnings": []}
+    patched = 0
+    warnings: list[str] = []
+    for path in dict.fromkeys(paths):
+        try:
+            raw = adapter.read_profile_file(path)
+            new = apply_openvpn_remote_hosts(raw, hosts)
+            if new != raw:
+                adapter.write_profile_file(path, new)
+                patched += 1
+        except Exception as exc:  # noqa: BLE001 - one unreadable profile must not stop the batch
+            warnings.append(f"{path}: {exc}")
+    return {"patched": patched, "warnings": warnings}
+
+
+def _patch_paths_on_the_node(batch_patch, hosts: list[str], paths: list[str]) -> tuple[int, list[str]] | None:
+    """Node-side patch over PATCH_PATHS_PER_REQUEST chunks; ``None`` when the route is absent."""
+    patched = 0
+    warnings: list[str] = []
+    for start in range(0, len(paths), PATCH_PATHS_PER_REQUEST):
+        try:
+            result = batch_patch(hosts, paths[start : start + PATCH_PATHS_PER_REQUEST])
+        except Exception as exc:  # noqa: BLE001 - the caller retries file by file
+            logger.warning("OpenVPN remote-hosts batch patch unavailable, patching file by file: %s", exc)
+            return None
+        if result is None:
+            return None
+        patched += int(result.get("patched") or 0)
+        warnings.extend(str(item) for item in result.get("warnings") or [])
+    return patched, warnings
+
+
 def patch_openvpn_profiles_on_node(
     adapter,
     hosts: list[str],
@@ -83,15 +150,13 @@ def patch_openvpn_profiles_on_node(
 ) -> dict:
     """Rewrite remote lines in on-disk .ovpn files (after add or client.sh 7).
 
-    Empty ``hosts`` is a no-op. When ``client_names`` is set, only those
-    clients are patched. Failures on individual files are collected in
-    ``warnings``; they never undo a completed create/recreate.
+    Empty ``hosts`` is a no-op. When ``client_names`` is set, only those clients are patched.
+    Failures on individual files are collected in ``warnings``; they never undo a completed
+    create/recreate.
     """
     hosts = plain_hosts(hosts)  # адреса «_2=…» подставляются только при выдаче
     if not hosts:
         return {"patched": 0, "warnings": []}
-    patched = 0
-    warnings: list[str] = []
     if client_names is not None:
         names = list(client_names)
     else:
@@ -99,26 +164,26 @@ def patch_openvpn_profiles_on_node(
             names = adapter.list_openvpn_clients()
         except Exception as exc:  # noqa: BLE001
             return {"patched": 0, "warnings": [str(exc)]}
-    seen_paths: set[str] = set()
-    for name in names:
-        try:
-            files = adapter.get_profile_files(name, VpnType.openvpn)
-        except Exception as exc:  # noqa: BLE001
-            warnings.append(f"{name}: {exc}")
-            continue
-        for item in files:
-            path = item.get("path") or ""
-            if not path or not path.lower().endswith(".ovpn") or path in seen_paths:
-                continue
-            seen_paths.add(path)
-            try:
-                raw = adapter.read_profile_file(path)
-                new = apply_openvpn_remote_hosts(raw, hosts)
-                if new != raw:
-                    adapter.write_profile_file(path, new)
-                    patched += 1
-            except Exception as exc:  # noqa: BLE001
-                warnings.append(f"{path}: {exc}")
+    paths, warnings = _openvpn_profile_paths(adapter, names)
+
+    batch_patch = getattr(adapter, "patch_openvpn_profile_remote_hosts", None)
+    if batch_patch is not None and paths:
+        result = _patch_paths_on_the_node(batch_patch, hosts, paths)
+        if result is not None:
+            patched, node_warnings = result
+            warnings.extend(node_warnings)
+            if warnings:
+                logger.warning(
+                    "OpenVPN remote-hosts disk patch: %s file(s) ok, warnings=%s",
+                    patched,
+                    warnings,
+                )
+            return {"patched": patched, "warnings": warnings}
+
+    patched = 0
+    fallback = patch_remote_hosts_in_files(adapter, hosts, paths)
+    patched += int(fallback["patched"])
+    warnings.extend(str(item) for item in fallback["warnings"])
     if warnings:
         logger.warning(
             "OpenVPN remote-hosts disk patch: %s file(s) ok, warnings=%s",
@@ -198,7 +263,22 @@ def _client_is_ipv4_only(adapter, client: str) -> bool:
     return any(p[0] in names and p[1] == "ipv4" for p in (ln.split() for ln in str(text).splitlines()) if len(p) >= 2)
 
 
-def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
+def _needs_wireguard_host(path: str) -> bool:
+    return protocol_key_from_file(protocol="", path=path) in _WIREGUARD_PROTOCOLS
+
+
+def read_profile_file_for_delivery(
+    adapter,
+    path: str,
+    hosts: list[str],
+    *,
+    wireguard_host: str | None = None,
+) -> str:
+    """One profile as the client downloads it.
+
+    ``wireguard_host`` lets a caller serving several files resolve WIREGUARD_HOST once for the
+    whole delivery instead of asking the node again for every file.
+    """
     if path.startswith(AWG3_VIRTUAL_PREFIX):
         client = path[len(AWG3_VIRTUAL_PREFIX):]
     else:
@@ -219,7 +299,7 @@ def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
             return ovpn_ipv4_only(out, filters=False)
         return ovpn_ipv4_only(out) if _client_is_ipv4_only(adapter, client) else out
     proto = protocol_key_from_file(protocol="", path=path)
-    if proto in ("wireguard", "amneziawg", "amneziawg2") or name.lower().endswith(".conf"):
+    if proto in _WIREGUARD_PROTOCOLS or name.lower().endswith(".conf"):
         if _node_ipv6_off(adapter):
             raw = wg_ipv4_only(raw)
         # GubernievS / AZ-AWG2: Endpoint host is WIREGUARD_HOST, never the OpenVPN remote list.
@@ -228,5 +308,17 @@ def read_profile_file_for_delivery(adapter, path: str, hosts: list[str]) -> str:
         # Первая строка адресов подключения узла (РУ-реле host:порт или прямой адрес) — Endpoint всех WG/AWG; порт реле считается по порту узла
         if hosts:
             return apply_first_remote_endpoint(raw, hosts[0])
-        return apply_wireguard_endpoint_host(raw, wireguard_host_from_adapter(adapter))
+        host = wireguard_host if wireguard_host is not None else wireguard_host_from_adapter(adapter)
+        return apply_wireguard_endpoint_host(raw, host)
     return raw
+
+
+def read_profile_files_for_delivery(adapter, paths: list[str], hosts: list[str]) -> list[str]:
+    """Several profiles for one delivery: WIREGUARD_HOST is fetched once for the batch."""
+    wireguard_host: str | None = None
+    if any(_needs_wireguard_host(path) for path in paths):
+        wireguard_host = wireguard_host_from_adapter(adapter)
+    return [
+        read_profile_file_for_delivery(adapter, path, hosts, wireguard_host=wireguard_host)
+        for path in paths
+    ]

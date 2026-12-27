@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -11,7 +11,6 @@ from app.services.feature_toggles import (
     FRONTEND_PATH_TO_MODULE,
     SETTINGS_TAB_TO_MODULE,
     FeatureToggleService,
-    VALID_SCENARIO_PRESETS,
 )
 
 router = APIRouter(prefix="/feature-toggles", tags=["feature-toggles"])
@@ -31,8 +30,24 @@ def list_feature_toggles(_: User = Depends(require_admin)):
     return _service().list_toggles()
 
 
+def _schedule_bot_commands_resync(background: BackgroundTasks | None, db: Session) -> None:
+    from app.services.app_setting_store import _get_setting
+
+    token = (_get_setting(db, "telegram_bot_token", "") or "").strip()
+    if not token or background is None:
+        return
+    from app.services.telegram_settings_service import sync_bot_commands_best_effort
+
+    background.add_task(sync_bot_commands_best_effort, token)
+
+
 @router.put("")
-def update_feature_toggles(payload: FeatureToggleUpdate, _: User = Depends(require_admin), db: Session = Depends(get_db)):
+def update_feature_toggles(
+    payload: FeatureToggleUpdate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    background: BackgroundTasks = None,
+):
     service = _service()
     turning_off_telegram = (
         "telegram" in payload.toggles
@@ -46,9 +61,12 @@ def update_feature_toggles(payload: FeatureToggleUpdate, _: User = Depends(requi
     if turning_off_telegram:
         from app.services.telegram_module import shutdown_telegram_integration
 
-        shutdown_telegram_integration(db)
+        shutdown = shutdown_telegram_integration(db)
+        if isinstance(result, dict):
+            result["telegram_webhook_deleted"] = bool(shutdown.get("webhook_deleted"))
     db.commit()
     get_settings.cache_clear()
+    _schedule_bot_commands_resync(background, db)
     return result
 
 
@@ -68,7 +86,12 @@ def preview_scenario_preset(
 
 
 @router.post("/apply-preset")
-def apply_scenario_preset(preset: str, _: User = Depends(require_admin), db: Session = Depends(get_db)):
+def apply_scenario_preset(
+    preset: str,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    background: BackgroundTasks = None,
+):
     service = _service()
     telegram_was_enabled = service.is_enabled("telegram")
     try:
@@ -82,6 +105,7 @@ def apply_scenario_preset(preset: str, _: User = Depends(require_admin), db: Ses
         shutdown_telegram_integration(db)
         db.commit()
     get_settings.cache_clear()
+    _schedule_bot_commands_resync(background, db)
     return result
 
 
@@ -92,19 +116,6 @@ def clear_scenario_locks(_: User = Depends(require_admin), db: Session = Depends
     db.commit()
     get_settings.cache_clear()
     return result
-
-
-@router.get("/current-preset")
-def get_current_scenario_preset(_: User = Depends(require_admin), db: Session = Depends(get_db)):
-    service = _service()
-    resolved = service.resolve_scenario_state(db)
-    return {
-        "preset": resolved["key"],
-        "last_applied": resolved["last_applied"],
-        "resolved": resolved,
-        "requires_restart": True,
-        "valid_presets": sorted(VALID_SCENARIO_PRESETS),
-    }
 
 
 @feature_modules_router.get("")

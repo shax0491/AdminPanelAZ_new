@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.auth import get_tg_mini_user
 from app.database import get_db
 from app.models import User, UserRole, VpnConfig, VpnType
-from app.schemas import MessageResponse
+from app.services.feature_guards import get_feature_service, module_disabled_message
 from app.services.node_manager import get_active_adapter, get_active_node
 from app.services.profile_delivery import profile_files_for_delivery
 from app.services.profile_download_name import build_profile_download_filename, enrich_profile_files
@@ -20,7 +20,13 @@ from app.services.vpn_profile_visibility import (
     resolve_effective_visible_vpn_profiles,
 )
 
-from .helpers import SendConfigV2Request, _get_accessible_config, _qr_download_service, _send_config_file
+from .helpers import (
+    SendConfigResponse,
+    SendConfigV2Request,
+    _get_accessible_config,
+    _qr_download_service,
+    _send_config_file,
+)
 
 router = APIRouter()
 
@@ -67,7 +73,10 @@ def mini_config_files(
 ):
     config = _get_accessible_config(db, config_id, current_user)
     adapter = get_active_adapter(db)
-    files = profile_files_for_delivery(adapter, config.client_name, VpnType(config.vpn_type.value))
+    client_name = config.client_name
+    vpn_type = config.vpn_type
+    db.commit()  # сетевой вызов к узлу не идёт при открытой read-транзакции SQLite
+    files = profile_files_for_delivery(adapter, client_name, vpn_type)
     policy = resolve_effective_visible_vpn_profiles(db, current_user)
     files = filter_profile_files(files, policy)
     if not files:
@@ -75,16 +84,21 @@ def mini_config_files(
     return {"files": enrich_profile_files(config.client_name, files)}
 
 
-@router.post("/configs/{config_id}/send", response_model=MessageResponse)
+@router.post("/configs/{config_id}/send", response_model=SendConfigResponse)
 def mini_send_config(
     config_id: int,
     payload: SendConfigV2Request,
     current_user: User = Depends(get_tg_mini_user),
     db: Session = Depends(get_db),
 ):
+    if not get_feature_service().is_enabled("qr_downloads"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=module_disabled_message("qr_downloads"))
     config = _get_accessible_config(db, config_id, current_user)
     adapter = get_active_adapter(db)
-    files = profile_files_for_delivery(adapter, config.client_name, VpnType(config.vpn_type.value))
+    client_name = config.client_name
+    vpn_type = config.vpn_type
+    db.commit()  # сетевой вызов к узлу не идёт при открытой read-транзакции SQLite
+    files = profile_files_for_delivery(adapter, client_name, vpn_type)
     match = next((item for item in files if item.get("path") == payload.path), None)
     policy = resolve_effective_visible_vpn_profiles(db, current_user)
     if match is None or not profile_file_allowed(

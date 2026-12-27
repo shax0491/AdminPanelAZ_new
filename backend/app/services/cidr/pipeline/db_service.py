@@ -4,15 +4,33 @@ The nightly cron job calls refresh_all_providers() to populate ProviderCidr tabl
 Web UI then reads from DB when generating the final CIDR .txt files.
 """
 
+import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
 from copy import deepcopy
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from datetime import datetime, timezone
+from itertools import chain
+from pathlib import Path
+
+from app.services.cidr.pipeline.ipv4_ranges import (
+    IPV4_MAX,
+    collapse_ranges,
+    format_ipv4_cidr,
+    merge_ranges,
+    parse_ipv4_cidr,
+    split_range,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +55,19 @@ def _safe_progress(progress_callback, pct, stage) -> None:
         logger.debug("CIDR progress callback failed at %s", stage, exc_info=True)
 
 
+def _commit_db_with_retry(db) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    for attempt in range(5):
+        try:
+            db.commit()
+            return
+        except OperationalError as exc:
+            if "database is locked" not in str(exc).lower() or attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
 _UNSET = object()
 
 from app.services.cidr.pipeline.download import _download_text as _download_cidr_text
@@ -46,7 +77,6 @@ from app.services.cidr.pipeline.download import _download_text as _download_cidr
 from app.services.cidr.pipeline.db_extract import (  # noqa: E402
     _extract_asns_from_source_name,
     _extract_asns_from_sources,
-    _extract_asns_from_text,
     _extract_asns_from_url,
     _extract_cidrs_with_meta,
     _normalize_asn,
@@ -77,10 +107,6 @@ ASN_DISCOVERY_MAX_PER_PROVIDER = _read_positive_int_env(
     "CIDR_DB_ASN_DISCOVERY_MAX_PER_PROVIDER",
     256,
 )
-ASN_DISCOVERY_SCAN_EXTRA_LIMIT = _read_positive_int_env(
-    "CIDR_DB_ASN_DISCOVERY_SCAN_EXTRA_LIMIT",
-    128,
-)
 ASN_FETCH_WORKERS = _read_positive_int_env(
     "CIDR_DB_ASN_FETCH_WORKERS",
     4,
@@ -89,10 +115,23 @@ SOURCE_FETCH_WORKERS = _read_positive_int_env(
     "CIDR_DB_SOURCE_FETCH_WORKERS",
     4,
 )
+# Providers downloaded concurrently in the fetch phase of refresh_all_providers.
+PROVIDER_FETCH_WORKERS = _read_positive_int_env(
+    "CIDR_DB_PROVIDER_FETCH_WORKERS",
+    3,
+)
+# Main-thread heartbeat while providers are being downloaded.
+PROVIDER_FETCH_HEARTBEAT_SECONDS = 3.0
 SOURCE_CACHE_TTL_SECONDS = _read_positive_int_env(
     "CIDR_DB_SOURCE_CACHE_TTL_SECONDS",
     900,
 )
+SOURCE_DISK_CACHE_MAX_AGE_SECONDS = _read_positive_int_env(
+    "CIDR_DB_SOURCE_DISK_CACHE_MAX_AGE_SECONDS",
+    7 * 24 * 60 * 60,
+)
+# Bound the on-disk source cache; oldest entries are evicted first.
+SOURCE_DISK_CACHE_MAX_BYTES = 200 * 1024 * 1024
 ASN_FETCH_SOURCE_TIMEOUT_SECONDS = _read_positive_int_env(
     "CIDR_DB_ASN_FETCH_TIMEOUT",
     30,
@@ -105,6 +144,18 @@ SOURCE_FETCH_RETRIES = _read_positive_int_env(
     "CIDR_DB_SOURCE_FETCH_RETRIES",
     3,
 )
+ASN_OPTIONAL_SOURCE_TIMEOUT_SECONDS = _read_positive_int_env(
+    "CIDR_DB_ASN_OPTIONAL_FETCH_TIMEOUT",
+    3,
+)
+OPTIONAL_SOURCE_GRACE_SECONDS = _read_positive_int_env(
+    "CIDR_DB_OPTIONAL_SOURCE_GRACE",
+    3,
+)
+ASN_FETCH_ATTEMPTS = _read_positive_int_env(
+    "CIDR_DB_ASN_FETCH_ATTEMPTS",
+    3,
+)
 CIDR_FALLBACK_DROP_RATIO_WITH_ERRORS = 0.45
 CIDR_FALLBACK_MIN_CANDIDATE = _read_positive_int_env(
     "CIDR_DB_FALLBACK_MIN_CANDIDATE",
@@ -112,17 +163,190 @@ CIDR_FALLBACK_MIN_CANDIDATE = _read_positive_int_env(
 )
 
 
-def _download_text_impl(url, timeout=45):
-    return _download_cidr_text(url, timeout=timeout, user_agent="AdminAntizapret-CIDR-DB/1.0")
+_CIDR_DB_USER_AGENT = "AdminAntizapret-CIDR-DB/1.0"
+_GEO_FALLBACK_STATE = threading.local()
+
+
+from app.services.cidr.pipeline.dbip_geo import (  # noqa: E402
+    DbipGeo,
+    dbip_marker_version as _extract_dbip_version,
+    is_dbip_version as _is_valid_dbip_version,
+)
+
+
+def _strip_dbip_marker(source):
+    if not isinstance(source, str):
+        return ""
+    text = source.strip().rstrip("; ").strip()
+    if text.startswith("dbip:"):
+        return text.split(";", 1)[1].strip() if ";" in text else ""
+    return text
+
+
+def _create_dbip_geo():
+    # Tests replace the module-level DbipGeo with a fake factory or instance.
+    return DbipGeo() if callable(DbipGeo) else DbipGeo
 
 
 def _download_text(url, timeout=45):
-    from app.services.cidr import pipeline_facade as facade
+    return _download_cidr_text(url, timeout=timeout, user_agent=_CIDR_DB_USER_AGENT)
 
-    hook = facade._download_text
-    if hook is not _download_text:
-        return hook(url, timeout=timeout)
-    return _download_text_impl(url, timeout=timeout)
+
+def _custom_provider_list_path():
+    """Resolve the manual list lazily so tests can repoint LIST_DIR."""
+    from app.services.cidr.pipeline.constants import LIST_DIR
+    from app.services.cidr.pipeline.provider_sources import CUSTOM_PROVIDER_KEY
+
+    return Path(LIST_DIR) / CUSTOM_PROVIDER_KEY
+
+
+def _parse_custom_provider_text(text):
+    """Parse a manual list into CIDR items.
+
+    Returns (items, invalid_lines, negated_count). ``!`` negations cannot be
+    stored in ProviderCidr: importing them as includes would silently widen
+    the routing pool, so they are reported to the caller instead.
+    """
+    from app.services.cidr.pipeline.parsers import _normalize_cidrs
+
+    items = []
+    invalid_lines = []
+    negated_count = 0
+    for lineno, raw in enumerate(str(text or "").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("!"):
+            negated_count += 1
+            continue
+        normalized = _normalize_cidrs([line])
+        if not normalized:
+            invalid_lines.append(f"{lineno}: {line[:80]}")
+            continue
+        items.extend({"cidr": cidr, "region": None, "countries": None} for cidr in normalized)
+    return items, invalid_lines, negated_count
+
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Persistent last-good source cache
+# ──────────────────────────────────────────────────────────────────────
+
+def _source_disk_cache_dir() -> Path:
+    """Directory for persisted source responses, next to the CSV staging files."""
+    from app.config import get_settings
+    from app.paths import resolve_backend_path
+
+    return resolve_backend_path(get_settings().cidr_db_staging_dir) / "source_cache"
+
+
+def _source_disk_cache_path(url, source_format) -> Path:
+    # Timeout is intentionally excluded: changing retries/timeouts must not invalidate cache.
+    key = hashlib.sha256(f"{url}|{source_format}".encode("utf-8")).hexdigest()
+    return _source_disk_cache_dir() / f"{key}.json"
+
+
+def _current_source_disk_cache_max_age_seconds() -> int:
+    return _read_positive_int_env(
+        "CIDR_DB_SOURCE_DISK_CACHE_MAX_AGE_SECONDS",
+        SOURCE_DISK_CACHE_MAX_AGE_SECONDS,
+    )
+
+
+def _read_source_disk_cache(url, source_format):
+    """Return cached payload when the file is fresh enough, else None."""
+    path = _source_disk_cache_path(url, source_format)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            entry = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        logger.warning("CIDR source disk cache read failed for %s: %s", path, exc)
+        return None
+
+    payload = entry.get("payload") if isinstance(entry, dict) else None
+    if not isinstance(payload, str):
+        return None
+    try:
+        fetched_at = float(entry.get("fetched_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - fetched_at > _current_source_disk_cache_max_age_seconds():
+        return None
+    return payload
+
+
+def _prune_source_disk_cache(max_bytes=None) -> None:
+    """Evict the oldest cache entries (by fetched_at, then mtime) above the size limit."""
+    limit = SOURCE_DISK_CACHE_MAX_BYTES if max_bytes is None else int(max_bytes)
+    cache_dir = _source_disk_cache_dir()
+    entries = []
+    total = 0
+    try:
+        paths = list(cache_dir.glob("*.json"))
+    except OSError as exc:
+        logger.warning("CIDR source disk cache listing failed for %s: %s", cache_dir, exc)
+        return
+
+    # Hot path stays stat-only: payloads are large and parsing them per write is wasteful.
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        entries.append((stat.st_mtime, stat.st_size, path))
+        total += stat.st_size
+
+    if total <= limit:
+        return
+
+    sized = []
+    for mtime, size, path in entries:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                fetched_at = float((json.load(fh) or {}).get("fetched_at") or 0)
+        except Exception:
+            fetched_at = mtime
+        sized.append((fetched_at, mtime, path, size))
+
+    sized.sort(key=lambda item: (item[0], item[1]))
+    for _fetched_at, _mtime, path, size in sized:
+        if total <= limit:
+            break
+        try:
+            path.unlink()
+            total -= size
+        except OSError as exc:
+            logger.warning("CIDR source disk cache eviction failed for %s: %s", path, exc)
+
+
+def _write_source_disk_cache(url, source_format, payload) -> None:
+    """Store a raw source payload atomically; disk errors never break a refresh."""
+    path = _source_disk_cache_path(url, source_format)
+    tmp_path = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    entry = {
+        "url": url,
+        "format": source_format,
+        "fetched_at": time.time(),
+        "payload": str(payload or ""),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(entry, fh, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        logger.warning("CIDR source disk cache write failed for %s: %s", path, exc)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+
+    _prune_source_disk_cache()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -132,6 +356,10 @@ def _download_text(url, timeout=45):
 class CidrDbUpdaterService:
     _source_cache = {}
     _source_cache_lock = threading.Lock()
+    _dbip_geo_lock = threading.Lock()
+
+    # ASNs added by the user, per provider; filled at the start of a refresh.
+    _manual_asns: dict[str, set[int]] = {}
 
     def __init__(self, *, db, cidr_db=None):
         self.db = db
@@ -148,6 +376,17 @@ class CidrDbUpdaterService:
             self.cidr_db.close()
             self.cidr_db = None
 
+    def _get_dbip_geo(self):
+        instance = getattr(self, "_dbip_geo_instance", None)
+        if instance is not None:
+            return instance
+        with CidrDbUpdaterService._dbip_geo_lock:
+            instance = getattr(self, "_dbip_geo_instance", None)
+            if instance is None:
+                instance = _create_dbip_geo()
+                self._dbip_geo_instance = instance
+        return instance
+
     @staticmethod
     def _current_asn_fetch_workers():
         return _read_positive_int_env("CIDR_DB_ASN_FETCH_WORKERS", ASN_FETCH_WORKERS)
@@ -155,6 +394,12 @@ class CidrDbUpdaterService:
     @staticmethod
     def _current_source_fetch_workers():
         return _read_positive_int_env("CIDR_DB_SOURCE_FETCH_WORKERS", SOURCE_FETCH_WORKERS)
+
+    @staticmethod
+    def _current_provider_fetch_workers():
+        return max(1, min(_read_positive_int_env(
+            "CIDR_DB_PROVIDER_FETCH_WORKERS", PROVIDER_FETCH_WORKERS
+        ), 8))
 
 
     @staticmethod
@@ -178,20 +423,20 @@ class CidrDbUpdaterService:
 
 
     @staticmethod
-    def _build_partial_reasons_by_source(source_details, asn_discovery_errors, asn_fetch_errors, fallback_applied):
+    def _build_partial_reasons_by_source(source_details, asn_fetch_errors, fallback_applied):
         reasons = []
         for detail in source_details or []:
             if str(detail.get("status") or "") == "error":
+                if detail.get("resolved_by_fallback"):
+                    continue
+                reason = detail.get("error") or "Источник вернул ошибку"
+                fallback_error = str(detail.get("fallback_error") or "").strip()
+                if fallback_error:
+                    reason = f"{reason}; DB-IP: {fallback_error}"
                 reasons.append({
                     "source": detail.get("name") or "unknown",
-                    "reason": detail.get("error") or "Источник вернул ошибку",
+                    "reason": reason,
                 })
-        for err in asn_discovery_errors or []:
-            source, _, reason = str(err).partition(":")
-            reasons.append({
-                "source": source.strip() or "asn-discovery",
-                "reason": reason.strip() or str(err),
-            })
         for err in asn_fetch_errors or []:
             source, _, reason = str(err).partition(":")
             reasons.append({
@@ -214,18 +459,49 @@ class CidrDbUpdaterService:
         prev_asn_count,
         prev_active_asn_count,
         progress_callback=None,
+        previous_source=None,
     ):
+        """Fetch one provider's CIDR pool (kept as the integration point for tests).
+
+        Pure network/CPU work: no DB access, so it is safe to run in a worker
+        thread of the parallel fetch phase.
+        """
+        return self._fetch_provider_refresh_context(
+            file_name=file_name,
+            sources=sources,
+            prev_cidr_count=prev_cidr_count,
+            prev_asn_count=prev_asn_count,
+            prev_active_asn_count=prev_active_asn_count,
+            progress_callback=progress_callback,
+            previous_source=previous_source,
+        )
+
+    def _fetch_provider_refresh_context(
+        self,
+        *,
+        file_name,
+        sources,
+        prev_cidr_count,
+        prev_asn_count,
+        prev_active_asn_count,
+        progress_callback=None,
+        previous_source=None,
+    ):
+        """Download and parse one provider. Never touches ``self.db``/``self.cidr_db``."""
+
         def _emit(rel_pct: int, stage: str) -> None:
             _safe_progress(progress_callback, max(0, min(100, int(rel_pct))), stage)
 
         _emit(5, f"{file_name}: обнаружение ASN…")
+        has_explicit_geo = any(
+            str(source.get("format") or "") == "ripe_geo_json"
+            for source in (sources or [])
+        )
         source_hint_asns = _extract_asns_from_sources(sources)
-        discovered_asns, asn_discovery_sources, asn_discovery_errors = self._discover_provider_asns(
-            file_name,
+        discovered_asns, asn_discovery_sources = self._discover_provider_asns(
             sources,
-            seed_asns=set(),
+            seed_asns=self._manual_asns.get(file_name),
             max_asns=ASN_DISCOVERY_MAX_PER_PROVIDER,
-            scan_extra_limit=ASN_DISCOVERY_SCAN_EXTRA_LIMIT,
         )
 
         priority_asns = set(source_hint_asns)
@@ -237,6 +513,7 @@ class CidrDbUpdaterService:
 
         asn_items = []
         asn_source_names = []
+        fallback_versions = set()
         asn_fetch_errors = []
         asn_optional_errors = []
         asn_fetch_meta = {}
@@ -249,10 +526,20 @@ class CidrDbUpdaterService:
 
         if total_asn_rows > 0 and worker_count > 1:
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                future_to_asn = {
-                    executor.submit(self._download_asn_cidrs_with_meta, asn_value): asn_value
-                    for asn_value in discovered_asn_values
-                }
+                future_to_asn = {}
+                for asn_value in discovered_asn_values:
+                    if has_explicit_geo:
+                        future = executor.submit(
+                            self._download_asn_cidrs_with_meta,
+                            asn_value,
+                            allow_geo_fallback=False,
+                        )
+                    else:
+                        future = executor.submit(
+                            self._download_asn_cidrs_with_meta,
+                            asn_value,
+                        )
+                    future_to_asn[future] = asn_value
                 done_asn = 0
                 for future in as_completed(future_to_asn):
                     asn_value = future_to_asn[future]
@@ -268,7 +555,13 @@ class CidrDbUpdaterService:
                         )
         else:
             for asn_index, asn_value in enumerate(discovered_asn_values, start=1):
-                asn_fetch_results[asn_value] = self._download_asn_cidrs_with_meta(asn_value)
+                if has_explicit_geo:
+                    asn_fetch_results[asn_value] = self._download_asn_cidrs_with_meta(
+                        asn_value,
+                        allow_geo_fallback=False,
+                    )
+                else:
+                    asn_fetch_results[asn_value] = self._download_asn_cidrs_with_meta(asn_value)
                 if asn_index == total_asn_rows or asn_index % max(1, total_asn_rows // 10) == 0:
                     _emit(
                         20 + int((asn_index / max(total_asn_rows, 1)) * 55),
@@ -280,6 +573,7 @@ class CidrDbUpdaterService:
                 asn_value,
                 ([], None, "ASN результат не получен"),
             )
+            fetched_items = fetched_items or []
             if fetched_error:
                 if asn_value in priority_asns:
                     asn_fetch_errors.append(f"AS{asn_value}: {fetched_error}")
@@ -287,14 +581,20 @@ class CidrDbUpdaterService:
                     asn_optional_errors.append(f"AS{asn_value}: {fetched_error}")
                 asn_fetch_meta[asn_value] = {
                     "status": "error",
-                    "prefix_count": 0,
+                    "prefix_count": len(fetched_items),
                     "error": fetched_error,
                 }
-                continue
+                if not fetched_items:
+                    continue
 
             asn_items.extend(fetched_items)
             if fetched_source:
                 asn_source_names.append(fetched_source)
+                fetched_version = _extract_dbip_version(fetched_source)
+                if fetched_version:
+                    fallback_versions.add(fetched_version)
+            if fetched_error:
+                continue
             asn_fetch_meta[asn_value] = {
                 "status": "ok",
                 "prefix_count": len(fetched_items),
@@ -306,35 +606,58 @@ class CidrDbUpdaterService:
             sources,
             return_source_details=True,
         )
+        direct_version = _extract_dbip_version(direct_source_used)
+        if direct_version:
+            fallback_versions.add(direct_version)
+        for detail in source_details or []:
+            if not detail.get("resolved_by_fallback"):
+                continue
+            detail_version = detail.get("fallback_version")
+            if _is_valid_dbip_version(detail_version):
+                fallback_versions.add(detail_version)
         merged_items = self._merge_cidr_items(direct_items + asn_items)
+        if fallback_versions:
+            merged_items = self._prune_ungl_overlapping_items(merged_items)
         if not merged_items:
             raise ValueError("Все источники вернули пустой результат")
 
         candidate_cidr_count = self._count_unique_cidrs(merged_items)
-        asn_errors = asn_discovery_errors + asn_fetch_errors
         fallback_applied = self._should_preserve_previous_pool(
             previous_cidr_count=prev_cidr_count,
             candidate_cidr_count=candidate_cidr_count,
-            asn_errors=asn_errors,
+            asn_errors=asn_fetch_errors,
         )
 
         if fallback_applied:
             count = prev_cidr_count
             asn_count = prev_asn_count
             active_asn_count = prev_active_asn_count
+            for detail in source_details or []:
+                if detail.get("resolved_by_fallback") or detail.get("fallback_source"):
+                    detail.pop("fallback_applied", None)
+                    detail.pop("resolved_by_fallback", None)
+                    detail.pop("fallback_version", None)
+                    detail.pop("fallback_source", None)
+                    detail["fallback_discarded"] = True
         else:
             count = candidate_cidr_count
             asn_count = len(discovered_asn_values)
             active_asn_count = asn_count
 
         expected_asn_min = len(source_hint_asns)
+        failed_source_names = [
+            str(detail.get("name") or "unknown")
+            for detail in source_details
+            if str(detail.get("status") or "") == "error"
+            and not detail.get("resolved_by_fallback")
+        ]
         anomaly_level, anomaly_reason = self._compute_provider_anomaly(
             expected_asn_min=expected_asn_min,
             active_asn_count=active_asn_count,
             current_cidr_count=count,
             previous_cidr_count=prev_cidr_count,
-            asn_discovery_errors=asn_discovery_errors,
             asn_fetch_errors=asn_fetch_errors,
+            source_errors=failed_source_names,
         )
 
         if fallback_applied:
@@ -348,20 +671,43 @@ class CidrDbUpdaterService:
                 ),
             )
 
-        source_chunks = []
-        if direct_source_used:
-            source_chunks.append(direct_source_used)
-        if asn_source_names:
-            source_chunks.append(f"ASN-pool:{len(asn_source_names)}")
-        if asn_discovery_sources:
-            source_chunks.append(f"ASN-discovery:{','.join(sorted(asn_discovery_sources))}")
         if fallback_applied:
-            source_chunks.append("fallback:previous-db")
-        source_used = "; ".join(chunk for chunk in source_chunks if chunk)
-        provider_status = "partial" if (asn_discovery_errors or asn_fetch_errors or fallback_applied) else "ok"
+            preserved_source = str(previous_source).strip() if previous_source is not None else ""
+            source_used = preserved_source or "fallback:previous-db"
+        else:
+            source_chunks = []
+            if direct_source_used:
+                direct_label = _strip_dbip_marker(direct_source_used)
+                if direct_label:
+                    source_chunks.append(direct_label)
+            if asn_source_names:
+                source_chunks.append(f"ASN-pool:{len(asn_source_names)}")
+            if asn_discovery_sources:
+                source_chunks.append(f"ASN-discovery:{','.join(sorted(asn_discovery_sources))}")
+            source_used = "; ".join(chunk for chunk in source_chunks if chunk)
+            if fallback_versions:
+                marker_version = sorted(fallback_versions)[-1]
+                existing_version = _extract_dbip_version(source_used)
+                if existing_version is None:
+                    source_used = (
+                        f"dbip:{marker_version}; {source_used}"
+                        if source_used
+                        else f"dbip:{marker_version}"
+                    )
+                elif existing_version != marker_version:
+                    remainder = source_used.split(";", 1)[1].strip() if ";" in source_used else ""
+                    source_used = (
+                        f"dbip:{marker_version}; {remainder}"
+                        if remainder
+                        else f"dbip:{marker_version}"
+                    )
+        provider_status = (
+            "partial"
+            if (asn_fetch_errors or fallback_applied or failed_source_names)
+            else "ok"
+        )
         partial_reasons_by_source = self._build_partial_reasons_by_source(
             source_details,
-            asn_discovery_errors,
             asn_fetch_errors,
             fallback_applied,
         )
@@ -378,9 +724,8 @@ class CidrDbUpdaterService:
             "expected_asn_min": expected_asn_min,
             "anomaly_level": anomaly_level,
             "anomaly_reason": anomaly_reason,
-            "asn_errors": asn_errors,
+            "asn_errors": asn_fetch_errors,
             "asn_optional_errors": asn_optional_errors,
-            "asn_discovery_errors": asn_discovery_errors,
             "asn_fetch_errors": asn_fetch_errors,
             "fallback_applied": fallback_applied,
             "merged_items": merged_items,
@@ -396,6 +741,274 @@ class CidrDbUpdaterService:
             },
         }
 
+    def _persist_provider_refresh_context(
+        self,
+        *,
+        file_name,
+        result,
+        dry_run,
+        log_entry=None,
+        progress_callback=None,
+    ):
+        """Write one fetched provider result to the DB in the calling thread.
+
+        Returns ``{"ok": bool, "count": int, "error": str | None}``. Errors are
+        handled the same way as before: roll back, keep the previous pool,
+        record the failure in provider meta and report it to the caller.
+        """
+        from app.services.cidr.pipeline.provider_sources import LOCAL_PROVIDER_KEYS
+
+        provider_status = str(result.get("status") or "ok")
+        count = int(result.get("cidr_count") or 0)
+        asn_rows = []
+        write_items = (
+            not dry_run
+            and not bool(result.get("fallback_applied"))
+        )
+
+        if write_items:
+            try:
+                # "running" keeps the compile path away from a pool that is being
+                # replaced: a killed import must never look like a usable pool.
+                self._update_provider_meta(
+                    file_name,
+                    cidr_count=None,
+                    source_used=None,
+                    status="running",
+                    error=None,
+                    commit=True,
+                )
+
+                def _provider_write_progress(rel_pct: int, stage: str) -> None:
+                    _safe_progress(progress_callback, rel_pct, stage)
+
+                if file_name not in LOCAL_PROVIDER_KEYS:
+                    # Manual ASNs live only in this provider; a file refresh must not deactivate them.
+                    asn_rows = self._upsert_provider_asns(
+                        file_name, result.get("discovered_asns") or [], commit=True
+                    )
+                    self._apply_provider_asn_runtime_meta(
+                        file_name, result.get("asn_fetch_meta") or {}, commit=True
+                    )
+                count = self._upsert_provider_cidrs(
+                    file_name,
+                    result.get("merged_items") or [],
+                    commit=True,
+                    progress_callback=_provider_write_progress,
+                    progress_label=file_name,
+                )
+                self._update_provider_meta(
+                    file_name,
+                    cidr_count=count,
+                    source_used=result.get("source"),
+                    status=provider_status,
+                    error=(
+                        result.get("error")
+                        or "; ".join((result.get("asn_errors") or [])[:6])
+                        or None
+                    ),
+                    expected_asn_min=result.get("expected_asn_min"),
+                    asn_count=(len(asn_rows) if asn_rows else result.get("asn_count")),
+                    active_asn_count=(
+                        len([row for row in asn_rows if row.active])
+                        if asn_rows
+                        else result.get("active_asn_count")
+                    ),
+                    anomaly_level=result.get("anomaly_level"),
+                    anomaly_reason=result.get("anomaly_reason"),
+                    commit=False,
+                )
+                if log_entry is not None and asn_rows:
+                    self._write_provider_asn_snapshots(
+                        log_entry.id, file_name, asn_rows, commit=False
+                    )
+                _commit_db_with_retry(self.db)
+            except Exception as exc:
+                self.db.rollback()
+                err_msg = str(exc)
+                # Never wipe the provider pool here: the CSV import runs in one
+                # transaction (chunked commits only above cidr_db_csv_import_chunk_rows),
+                # so a rollback leaves the previous rows intact. Even a partially
+                # committed chunked import is a usable pool; deleting it would make
+                # the next compile see no_db_data and drop the provider from routes.
+                m = _get_models()
+                try:
+                    self.cidr_db.rollback()
+                    pool_rows = int(
+                        self.cidr_db.query(m.ProviderCidr)
+                        .filter_by(provider_key=file_name)
+                        .count() or 0
+                    )
+                except Exception as count_exc:
+                    pool_rows = None
+                    logger.warning(
+                        "CIDR DB row count after persist failure for %s failed: %s",
+                        file_name,
+                        count_exc,
+                    )
+                logger.warning(
+                    "CIDR DB persist failed for %s: %s; pool preserved after persist error (%s rows kept)",
+                    file_name,
+                    err_msg,
+                    "unknown" if pool_rows is None else pool_rows,
+                )
+                try:
+                    self._update_provider_meta(
+                        file_name,
+                        cidr_count=None,
+                        source_used=None,
+                        status="error",
+                        error=err_msg,
+                        anomaly_level="critical",
+                        anomaly_reason=err_msg,
+                        commit=True,
+                    )
+                except Exception:
+                    self.db.rollback()
+                    raise
+                return {"ok": False, "count": count, "error": err_msg}
+        elif not dry_run:
+            source_used_value = result.get("source")
+            if result.get("fallback_applied"):
+                m = _get_models()
+                existing_meta = (
+                    self.db.query(m.ProviderMeta)
+                    .filter_by(provider_key=file_name)
+                    .first()
+                )
+                if existing_meta is not None:
+                    source_used_value = existing_meta.source_used
+            try:
+                self._update_provider_meta(
+                    file_name,
+                    cidr_count=count,
+                    source_used=source_used_value,
+                    status=provider_status,
+                    error=(
+                        result.get("error")
+                        or (
+                            "safe-fallback to previous CIDR pool"
+                            if result.get("fallback_applied")
+                            else None
+                        )
+                    ),
+                    expected_asn_min=result.get("expected_asn_min"),
+                    asn_count=result.get("asn_count"),
+                    active_asn_count=result.get("active_asn_count"),
+                    anomaly_level=result.get("anomaly_level"),
+                    anomaly_reason=result.get("anomaly_reason"),
+                    commit=True,
+                )
+            except Exception:
+                self.db.rollback()
+                raise
+
+        return {"ok": True, "count": count, "error": None}
+
+    def _refresh_custom_provider(self, *, previous_cidr_count, dry_run=False):
+        """Build the custom provider pool from the user's own entries (no network).
+
+        Edits of LIST_DIR/custom-ips.txt are taken over first; the file itself is not the
+        source, a build overwrites it with a list cut to the route limit.
+        """
+        from app.services.cidr.pipeline.manual_entries import (
+            custom_entries,
+            read_custom_list,
+            sync_custom_list,
+        )
+        from app.services.cidr.pipeline.provider_sources import CUSTOM_PROVIDER_KEY
+
+        m = _get_models()
+        path = _custom_provider_list_path()
+        previous = int(previous_cidr_count or 0)
+        asn_count = int(
+            self.db.query(m.ProviderAsn).filter_by(provider_key=CUSTOM_PROVIDER_KEY).count() or 0
+        )
+        active_asn_count = int(
+            self.db.query(m.ProviderAsn)
+            .filter_by(provider_key=CUSTOM_PROVIDER_KEY, active=True)
+            .count() or 0
+        )
+
+        def _result(*, count, items, status, error, anomaly_level, anomaly_reason):
+            return {
+                "status": status,
+                "cidr_count": count,
+                "candidate_cidr_count": count,
+                "source": "manual",
+                "source_details": [{
+                    "name": CUSTOM_PROVIDER_KEY,
+                    # No URL: the content is local, do not render a fake link.
+                    "url": None,
+                    "status": "error" if error else "ok",
+                    "count": count,
+                    "error": error,
+                    "cache_hit": False,
+                    "stale": False,
+                }],
+                "partial_reasons_by_source": (
+                    [{"source": CUSTOM_PROVIDER_KEY, "reason": error}] if error else []
+                ),
+                "asn_count": asn_count,
+                "active_asn_count": active_asn_count,
+                "expected_asn_min": 0,
+                "anomaly_level": anomaly_level,
+                "anomaly_reason": anomaly_reason,
+                "asn_errors": [],
+                "asn_optional_errors": [],
+                "asn_fetch_errors": [],
+                "fallback_applied": False,
+                "merged_items": items,
+                "discovered_asns": [],
+                "asn_fetch_meta": {},
+                "error": error,
+                "dry_run_changes": {
+                    "previous_cidr_count": previous,
+                    "candidate_cidr_count": count,
+                    "final_cidr_count": count,
+                    "would_insert": max(0, count - previous),
+                    "would_delete": max(0, previous - count),
+                    "fallback_applied": False,
+                },
+            }
+
+        try:
+            text = read_custom_list()
+        except OSError as exc:
+            raise ValueError(f"Не удалось прочитать {path}: {exc}") from exc
+
+        items, invalid_lines, negated_count = _parse_custom_provider_text(text)
+        problems = []
+        if invalid_lines:
+            problems.append(
+                f"пропущены некорректные строки: {len(invalid_lines)} ({invalid_lines[0]})"
+            )
+        if negated_count:
+            problems.append(
+                f"строки с «!» ({negated_count}) не поддерживаются в БД и выпадут при сборке"
+            )
+        error = "; ".join(problems) or None
+
+        if not items and (invalid_lines or negated_count):
+            # A broken file must not wipe the previous pool.
+            raise ValueError(error)
+
+        read_entries = custom_entries if dry_run else sync_custom_list
+        merged_items = [
+            {"cidr": cidr, "region": None, "countries": None}
+            for cidr in read_entries(self.db, self.cidr_db, text)
+        ]
+        count = len(merged_items)
+
+        return _result(
+            count=count,
+            items=merged_items,
+            status="partial" if error else "ok",
+            error=error,
+            anomaly_level="warning" if error else "none",
+            anomaly_reason=error,
+        )
+
     # ── Public API ────────────────────────────────────────────────────
 
     def refresh_all_providers(
@@ -405,12 +1018,23 @@ class CidrDbUpdaterService:
         selected_files=None,
         progress_callback=None,
         dry_run=False,
+        task_id=None,
     ):
         """Download CIDRs from all providers and store/update in DB.
 
+        Two phases: providers are fetched in parallel (network/CPU only, no DB
+        access) and then persisted one by one in the original order, so both
+        SQLAlchemy sessions stay in this thread. ``task_id`` enables cooperative
+        cancel checks between fetch tasks when the caller owns the task.
+
         Returns a summary dict with status, counts, and per-provider details.
         """
-        from app.services.cidr.pipeline.provider_sources import PROVIDER_SOURCES
+        with CidrDbUpdaterService._dbip_geo_lock:
+            cached_geo = getattr(self, "_dbip_geo_instance", None)
+            if cached_geo is not None and getattr(cached_geo, "failed", False):
+                self._dbip_geo_instance = None
+
+        from app.services.cidr.pipeline.provider_sources import LOCAL_PROVIDER_KEYS, PROVIDER_SOURCES
 
         m = _get_models()
 
@@ -459,11 +1083,23 @@ class CidrDbUpdaterService:
             file_name: int(self.db.query(m.ProviderAsn).filter_by(provider_key=file_name, active=True).count() or 0)
             for file_name in files_to_update
         }
+        previous_source_labels = {
+            pm.provider_key: pm.source_used
+            for pm in self.db.query(m.ProviderMeta)
+            .filter(m.ProviderMeta.provider_key.in_(files_to_update))
+            .all()
+        }
 
         total_files = max(len(files_to_update), 1)
 
+        # Progress must stay monotonic: the fetch phase fills the first slice of
+        # the bar, the persist phase returns to per-provider slots.
+        progress_state = {"max_pct": 0}
+
         def _emit_progress(pct, stage):
-            _safe_progress(progress_callback, pct, stage)
+            value = max(0, min(100, int(pct)))
+            progress_state["max_pct"] = max(progress_state["max_pct"], value)
+            _safe_progress(progress_callback, progress_state["max_pct"], stage)
 
         def _provider_progress_slot(index: int) -> tuple[int, int, int]:
             """Return (slot_base, write_base, slot_end) percents for one provider."""
@@ -473,89 +1109,160 @@ class CidrDbUpdaterService:
             write_base = slot_base + max(1, int(slot_span * 0.25))
             return slot_base, write_base, slot_end
 
-        def _commit_db_with_retry() -> None:
-            from sqlalchemy.exc import OperationalError
+        def _cancel_requested() -> bool:
+            if task_id is None:
+                return False
+            from app.services.cidr.cidr_tasks import is_cancel_requested
 
-            for attempt in range(5):
-                try:
-                    self.db.commit()
-                    return
-                except OperationalError as exc:
-                    if "database is locked" not in str(exc).lower() or attempt == 4:
-                        raise
-                    time.sleep(0.1 * (attempt + 1))
+            return is_cancel_requested(task_id)
+
+        def _cancel_signal() -> BaseException:
+            from app.services.cidr.cidr_tasks import CidrTaskCancelled
+
+            return CidrTaskCancelled(str(task_id))
 
         _emit_progress(3, "Подготовка обновления провайдеров")
 
+        # ── Phase 1: fetch (parallel, no DB access) ───────────────────
+        # Global providers only; the manual list is local and stays in phase 2.
+        fetch_results = {}
+        fetch_jobs = []
         for index, file_name in enumerate(files_to_update, start=1):
-            slot_base, write_base, slot_end = _provider_progress_slot(index)
-            write_span = max(1, slot_end - write_base)
-            sources = PROVIDER_SOURCES.get(file_name) or []
-
-            if not sources:
-                err_msg = "Пустой список источников"
-                logger.warning("CIDR DB refresh failed for %s: %s", file_name, err_msg)
-                if not dry_run:
-                    try:
-                        self._update_provider_meta(
-                            file_name,
-                            cidr_count=None,
-                            source_used=None,
-                            status="error",
-                            error=err_msg,
-                            anomaly_level="critical",
-                            anomaly_reason=err_msg,
-                            commit=True,
-                        )
-                    except Exception:
-                        self.db.rollback()
-                        raise
-                providers_failed += 1
-                per_provider[file_name] = {"status": "error", "error": err_msg}
-                _emit_progress(slot_end, f"Ошибка: {file_name} ({index}/{total_files})")
+            if file_name in LOCAL_PROVIDER_KEYS:
                 continue
+            if not (PROVIDER_SOURCES.get(file_name) or []):
+                fetch_results[file_name] = {
+                    "status": "error",
+                    "error": "Пустой список источников",
+                }
+                continue
+            fetch_jobs.append((index, file_name))
 
-            _emit_progress(slot_base, f"Провайдер {index}/{total_files}: загрузка {file_name}…")
-            fetch_span = max(1, write_base - slot_base)
+        fetch_progress = {}
+        self._manual_asns = {}
+        for row in self.db.query(m.ProviderAsn).filter_by(source="manual", active=True).all():
+            self._manual_asns.setdefault(row.provider_key, set()).add(int(row.asn))
 
-            def _fetch_progress(rel_pct: int, stage: str) -> None:
-                abs_pct = slot_base + int((max(0, min(100, rel_pct)) / 100) * fetch_span)
-                heartbeat_state["pct"] = abs_pct
-                heartbeat_state["stage"] = stage
-                _emit_progress(abs_pct, stage)
+        fetch_progress_lock = threading.Lock()
 
-            heartbeat_stop = threading.Event()
-            heartbeat_state = {
-                "pct": slot_base,
-                "stage": f"Провайдер {index}/{total_files}: загрузка {file_name}…",
-                "tick": 0,
-            }
-
-            def _fetch_heartbeat_loop() -> None:
-                while not heartbeat_stop.wait(3.0):
-                    heartbeat_state["tick"] += 1
-                    elapsed = heartbeat_state["tick"] * 3
-                    _emit_progress(
-                        heartbeat_state["pct"],
-                        f"{heartbeat_state['stage']} ({elapsed}с)",
+        def _collect_fetch_progress(file_name):
+            def _collect(rel_pct, stage):
+                with fetch_progress_lock:
+                    fetch_progress[file_name] = (
+                        max(0, min(100, int(rel_pct))),
+                        str(stage or file_name),
                     )
 
-            heartbeat_thread = threading.Thread(target=_fetch_heartbeat_loop, daemon=True)
-            heartbeat_thread.start()
-            try:
-                result = self._process_provider_refresh_context(
+            return _collect
+
+        def _latest_fetch_stage():
+            with fetch_progress_lock:
+                if not fetch_progress:
+                    return None
+                return next(reversed(fetch_progress.values()))[1]
+
+        fetch_done = 0
+        fetch_total = max(len(fetch_jobs), 1)
+        fetch_start_pct = 5
+        fetch_end_pct = _provider_progress_slot(1)[2]
+
+        def _emit_fetch_progress():
+            span = max(0, fetch_end_pct - fetch_start_pct)
+            pct = fetch_start_pct + int((fetch_done / fetch_total) * span)
+            stage = f"Провайдеры: загрузка {fetch_done}/{len(fetch_jobs)}"
+            latest = _latest_fetch_stage()
+            if latest:
+                stage = f"{stage} — {latest}"
+            _emit_progress(pct, stage)
+
+        if fetch_jobs:
+            fetch_workers = min(self._current_provider_fetch_workers(), len(fetch_jobs))
+            pending = list(fetch_jobs)
+            running = {}
+            cancelled = False
+            executor = ThreadPoolExecutor(max_workers=fetch_workers)
+
+            def _submit_next():
+                index, file_name = pending.pop(0)
+                _emit_progress(
+                    fetch_start_pct,
+                    f"Провайдер {index}/{total_files}: загрузка {file_name}…",
+                )
+                future = executor.submit(
+                    self._process_provider_refresh_context,
                     file_name=file_name,
-                    sources=sources,
+                    sources=PROVIDER_SOURCES.get(file_name) or [],
                     prev_cidr_count=previous_cidr_counts.get(file_name, 0),
                     prev_asn_count=previous_asn_counts.get(file_name, 0),
                     prev_active_asn_count=previous_active_asn_counts.get(file_name, 0),
-                    progress_callback=_fetch_progress,
+                    progress_callback=_collect_fetch_progress(file_name),
+                    previous_source=previous_source_labels.get(file_name),
                 )
-            except Exception as exc:
-                result = {"status": "error", "error": str(exc)}
+                running[future] = (index, file_name)
+
+            try:
+                while pending and len(running) < fetch_workers and not _cancel_requested():
+                    _submit_next()
+
+                while running and not cancelled:
+                    done, _ = wait(
+                        list(running),
+                        timeout=PROVIDER_FETCH_HEARTBEAT_SECONDS,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if not done:
+                        # Heartbeat lives in this thread: the callback touches the task.
+                        _emit_fetch_progress()
+                        if _cancel_requested():
+                            cancelled = True
+                            break
+                        continue
+                    for future in done:
+                        _index, file_name = running.pop(future)
+                        try:
+                            fetch_results[file_name] = future.result()
+                        except Exception as exc:
+                            fetch_results[file_name] = {
+                                "status": "error",
+                                "error": str(exc),
+                            }
+                        fetch_done += 1
+                    _emit_fetch_progress()
+                    # Cancellation check between completed providers.
+                    if _cancel_requested():
+                        cancelled = True
+                        break
+                    while pending and len(running) < fetch_workers:
+                        _submit_next()
             finally:
-                heartbeat_stop.set()
-                heartbeat_thread.join(timeout=0.5)
+                executor.shutdown(wait=False, cancel_futures=True)
+
+            if cancelled:
+                raise _cancel_signal()
+
+        # ── Phase 2: persist (sequential, original order) ─────────────
+        for index, file_name in enumerate(files_to_update, start=1):
+            slot_base, write_base, slot_end = _provider_progress_slot(index)
+            write_span = max(1, slot_end - write_base)
+
+            if _cancel_requested():
+                raise _cancel_signal()
+
+            if file_name in LOCAL_PROVIDER_KEYS:
+                # Manual list: the file in LIST_DIR is the source, nothing to download.
+                _emit_progress(slot_base, f"Провайдер {index}/{total_files}: чтение {file_name}…")
+                try:
+                    result = self._refresh_custom_provider(
+                        previous_cidr_count=previous_cidr_counts.get(file_name, 0),
+                        dry_run=dry_run,
+                    )
+                except Exception as exc:
+                    result = {"status": "error", "error": str(exc)}
+            else:
+                result = fetch_results.get(file_name) or {
+                    "status": "error",
+                    "error": "Результат загрузки не получен",
+                }
 
             if "error" in result and result.get("status") == "error":
                 err_msg = str(result.get("error") or "unknown error")
@@ -581,115 +1288,39 @@ class CidrDbUpdaterService:
                 continue
 
             provider_status = str(result.get("status") or "ok")
-            providers_updated += 1
-            if provider_status == "partial":
-                providers_partial += 1
 
             count = int(result.get("cidr_count") or 0)
             total_cidrs += count
-            asn_rows = []
 
             _emit_progress(write_base, f"Провайдер {index}/{total_files}: запись {file_name}…")
 
-            if not dry_run and not bool(result.get("fallback_applied")):
-                try:
+            def _provider_write_progress(rel_pct: int, stage: str) -> None:
+                abs_pct = write_base + int((max(0, min(100, int(rel_pct))) / 100) * write_span)
+                _emit_progress(abs_pct, stage)
 
-                    def _provider_write_progress(rel_pct: int, stage: str) -> None:
-                        abs_pct = write_base + int((max(0, min(100, rel_pct)) / 100) * write_span)
-                        _emit_progress(abs_pct, stage)
+            persisted = self._persist_provider_refresh_context(
+                file_name=file_name,
+                result=result,
+                dry_run=dry_run,
+                log_entry=log_entry,
+                progress_callback=_provider_write_progress,
+            )
+            if not persisted["ok"]:
+                _emit_progress(slot_end, f"Ошибка записи: {file_name} ({index}/{total_files})")
+                providers_failed += 1
+                per_provider[file_name] = {
+                    "status": "error",
+                    "error": persisted["error"],
+                }
+                continue
 
-                    asn_rows = self._upsert_provider_asns(
-                        file_name, result.get("discovered_asns") or [], commit=True
-                    )
-                    self._apply_provider_asn_runtime_meta(
-                        file_name, result.get("asn_fetch_meta") or {}, commit=True
-                    )
-                    count = self._upsert_provider_cidrs(
-                        file_name,
-                        result.get("merged_items") or [],
-                        commit=True,
-                        progress_callback=_provider_write_progress,
-                        progress_label=file_name,
-                    )
-                    self._update_provider_meta(
-                        file_name,
-                        cidr_count=count,
-                        source_used=result.get("source"),
-                        status=provider_status,
-                        error=(
-                            "; ".join((result.get("asn_errors") or [])[:6])
-                            if (result.get("asn_errors") or [])
-                            else None
-                        ),
-                        expected_asn_min=result.get("expected_asn_min"),
-                        asn_count=(len(asn_rows) if asn_rows else result.get("asn_count")),
-                        active_asn_count=(
-                            len([row for row in asn_rows if row.active])
-                            if asn_rows
-                            else result.get("active_asn_count")
-                        ),
-                        anomaly_level=result.get("anomaly_level"),
-                        anomaly_reason=result.get("anomaly_reason"),
-                        commit=False,
-                    )
-                    if log_entry is not None and asn_rows:
-                        self._write_provider_asn_snapshots(
-                            log_entry.id, file_name, asn_rows, commit=False
-                        )
-                    _commit_db_with_retry()
-                except Exception as exc:
-                    self.db.rollback()
-                    err_msg = str(exc)
-                    logger.warning("CIDR DB persist failed for %s: %s", file_name, err_msg)
-                    try:
-                        m = _get_models()
-                        self.cidr_db.query(m.ProviderCidr).filter_by(provider_key=file_name).delete(
-                            synchronize_session=False
-                        )
-                        self.cidr_db.commit()
-                    except Exception as cleanup_exc:
-                        logger.warning(
-                            "CIDR DB cleanup of %s rows failed: %s", file_name, cleanup_exc
-                        )
-                        self.cidr_db.rollback()
-                    try:
-                        self._update_provider_meta(
-                            file_name,
-                            cidr_count=None,
-                            source_used=None,
-                            status="error",
-                            error=err_msg,
-                            anomaly_level="critical",
-                            anomaly_reason=err_msg,
-                            commit=True,
-                        )
-                    except Exception:
-                        self.db.rollback()
-                        raise
-                    _emit_progress(slot_end, f"Ошибка записи: {file_name} ({index}/{total_files})")
-                    continue
-            elif not dry_run:
-                try:
-                    self._update_provider_meta(
-                        file_name,
-                        cidr_count=count,
-                        source_used=result.get("source"),
-                        status=provider_status,
-                        error=(
-                            "safe-fallback to previous CIDR pool"
-                            if result.get("fallback_applied")
-                            else None
-                        ),
-                        expected_asn_min=result.get("expected_asn_min"),
-                        asn_count=result.get("asn_count"),
-                        active_asn_count=result.get("active_asn_count"),
-                        anomaly_level=result.get("anomaly_level"),
-                        anomaly_reason=result.get("anomaly_reason"),
-                        commit=True,
-                    )
-                except Exception:
-                    self.db.rollback()
-                    raise
+            count = int(persisted["count"] or 0)
+
+            # Count the provider only after its rows and meta were persisted, so a
+            # persist failure lands in the refresh log as failed instead of "ok".
+            providers_updated += 1
+            if provider_status == "partial":
+                providers_partial += 1
 
             per_provider[file_name] = {
                 "status": provider_status,
@@ -732,7 +1363,7 @@ class CidrDbUpdaterService:
                 log_entry.total_cidrs = full_pool_total
                 total_cidrs = full_pool_total
                 log_entry.details_json = json.dumps(per_provider, ensure_ascii=False)
-                _commit_db_with_retry()
+                _commit_db_with_retry(self.db)
             except Exception as exc:
                 self.db.rollback()
                 logger.warning("CIDR DB refresh failed to persist: %s", exc)
@@ -790,7 +1421,10 @@ class CidrDbUpdaterService:
         )
         asn_map = defaultdict(list)
         for row in asn_rows:
-            asn_map[row.provider_key].append(f"AS{row.asn}")
+            # Contract with frontend types.ts: active_asns is number[], no "AS" prefix.
+            asn_value = _normalize_asn(row.asn)
+            if asn_value is not None:
+                asn_map[row.provider_key].append(asn_value)
 
         providers_info = {}
         for provider_key in PROVIDER_SOURCES.keys():
@@ -981,11 +1615,10 @@ class CidrDbUpdaterService:
 
     # ── Private helpers ───────────────────────────────────────────────
 
-    def _discover_provider_asns(self, provider_key, sources, *, seed_asns=None, max_asns=ASN_DISCOVERY_MAX_PER_PROVIDER, scan_extra_limit=ASN_DISCOVERY_SCAN_EXTRA_LIMIT):
-        """Discover provider ASN pool using static metadata + source hints + scanned pages."""
+    def _discover_provider_asns(self, sources, *, seed_asns=None, max_asns=ASN_DISCOVERY_MAX_PER_PROVIDER):
+        """Discover provider ASN pool from manual entries and source names/URLs."""
         discovered = []
         discovered_set = set()
-        scan_limit = max(0, int(scan_extra_limit or 0))
 
         def _append_asns(values):
             for asn_value in values:
@@ -996,43 +1629,22 @@ class CidrDbUpdaterService:
 
         _append_asns(sorted(seed_asns or set()))
         discovery_sources = set()
-        errors = []
-        scan_candidates = set()
 
         for source in sources or []:
             source_name = str(source.get("name") or "unknown")
             source_url = str(source.get("url") or "")
-            source_fmt = str(source.get("format") or "")
 
             from_source_meta = _extract_asns_from_source_name(source_name) | _extract_asns_from_url(source_url)
             if from_source_meta:
                 _append_asns(sorted(from_source_meta))
                 discovery_sources.add("source-meta")
 
-            if source_fmt != "cidr_text_scan" or scan_limit <= 0:
-                continue
-
-            try:
-                text_data = _download_text(source_url, timeout=ASN_FETCH_SOURCE_TIMEOUT_SECONDS)
-                scanned_asns = _extract_asns_from_text(text_data)
-                if scanned_asns:
-                    scan_candidates.update(a for a in scanned_asns if a is not None and a not in discovered_set)
-                    discovery_sources.add(source_name)
-            except Exception as exc:
-                errors.append(f"{source_name}: {exc}")
-
-        scan_list = sorted(scan_candidates)
-        if len(scan_list) > scan_limit:
-            _append_asns(scan_list[:scan_limit])
-        else:
-            _append_asns(scan_list)
-
         if len(discovered) > max_asns:
             discovered = discovered[:max_asns]
 
-        return discovered, discovery_sources, errors
+        return discovered, discovery_sources
 
-    def _download_asn_cidrs_with_meta(self, asn):
+    def _download_asn_cidrs_with_meta(self, asn, *, allow_geo_fallback=True):
         """Download prefixes for one ASN from RIPE endpoints with geo fallback."""
         asn_value = _normalize_asn(asn)
         if asn_value is None:
@@ -1055,18 +1667,39 @@ class CidrDbUpdaterService:
                 "name": f"ripe-as{asn_value}-bgpstate",
                 "url": RIPE_BGP_STATE_URL.format(asn=asn_value),
                 "format": "ripe_bgp_state_json",
-                "timeout": ASN_FETCH_SOURCE_TIMEOUT_SECONDS,
+                "timeout": ASN_OPTIONAL_SOURCE_TIMEOUT_SECONDS,
+                "optional": True,
+                "retries": 1,
             },
         ]
 
         last_error = None
-        for attempt in range(3):
+        for attempt in range(ASN_FETCH_ATTEMPTS):
             try:
-                items, source_used = self._download_cidrs_with_meta(sources)
+                if allow_geo_fallback:
+                    items, source_used = self._download_cidrs_with_meta(sources)
+                else:
+                    items, source_used = self._download_cidrs_with_meta(
+                        sources,
+                        allow_geo_fallback=False,
+                    )
+                if allow_geo_fallback and not _extract_dbip_version(source_used):
+                    name_tokens = {
+                        part.strip()
+                        for part in str(source_used or "").split(",")
+                        if part.strip()
+                    }
+                    fallback_error = getattr(_GEO_FALLBACK_STATE, "error", None)
+                    if (
+                        f"ripe-as{asn_value}-geo" not in name_tokens
+                        and f"ripe-as{asn_value}" in name_tokens
+                        and fallback_error
+                    ):
+                        return items, source_used, f"DB-IP fallback: {fallback_error}"
                 return items, source_used, None
             except Exception as exc:
                 last_error = str(exc)
-                if attempt < 2:
+                if attempt < ASN_FETCH_ATTEMPTS - 1:
                     time.sleep(1 + attempt)
                     continue
         return [], None, last_error
@@ -1134,7 +1767,7 @@ class CidrDbUpdaterService:
                 row.last_seen_at = now
 
         for asn, row in existing_by_asn.items():
-            if asn not in target_asns:
+            if asn not in target_asns and row.source != "manual":
                 row.active = False
 
         if commit:
@@ -1192,14 +1825,14 @@ class CidrDbUpdaterService:
         active_asn_count,
         current_cidr_count,
         previous_cidr_count,
-        asn_discovery_errors=None,
         asn_fetch_errors=None,
+        source_errors=None,
     ):
         """Classify refresh degradation severity for one provider."""
         level = "none"
         reasons = []
-        discovery_errors = list(asn_discovery_errors or [])
         fetch_errors = list(asn_fetch_errors or [])
+        failed_sources = [str(name) for name in (source_errors or []) if name]
         healthy_pool = current_cidr_count >= CIDR_FALLBACK_MIN_CANDIDATE
 
         if expected_asn_min > 0 and active_asn_count < expected_asn_min:
@@ -1222,17 +1855,21 @@ class CidrDbUpdaterService:
             level = "critical"
             reasons.append("CIDR-пул пуст")
 
-        if discovery_errors or fetch_errors:
-            total_asn_errors = len(discovery_errors) + len(fetch_errors)
-            reasons.append(f"Ошибки ASN-источников: {total_asn_errors}")
+        if fetch_errors:
+            reasons.append(f"Ошибки ASN-источников: {len(fetch_errors)}")
             if healthy_pool and no_cidr_drop:
                 if level == "none":
                     level = "info"
-            elif fetch_errors and not healthy_pool:
+            elif not healthy_pool:
                 if level == "none":
                     level = "warning"
-            elif discovery_errors and level == "none":
-                level = "info"
+
+        if failed_sources:
+            reasons.append(
+                f"Ошибки источников: {len(failed_sources)} ({', '.join(failed_sources)})"
+            )
+            if level == "none":
+                level = "info" if healthy_pool and no_cidr_drop else "warning"
 
         return level, "; ".join(reasons) if reasons else None
 
@@ -1339,7 +1976,337 @@ class CidrDbUpdaterService:
         alerts.sort(key=lambda item: severity_order.get(item.get("level"), 9))
         return alerts
 
-    def _download_cidrs_with_meta(self, sources, *, return_source_details=False):
+    def _fetch_fresh_announced_items(self, asn):
+        """Fetch announced prefixes for one AS bypassing memory/disk source caches."""
+        asn_value = _normalize_asn(asn)
+        if asn_value is None:
+            raise ValueError("Некорректный ASN")
+        url = RIPE_ANNOUNCED_PREFIXES_URL.format(asn=asn_value)
+        retries = max(1, int(SOURCE_FETCH_RETRIES))
+        for attempt in range(retries):
+            try:
+                text_data = _download_text(url, timeout=ASN_FETCH_SOURCE_TIMEOUT_SECONDS)
+                items = _extract_cidrs_with_meta(text_data, "ripe_json")
+            except Exception:
+                if attempt == retries - 1:
+                    raise
+                time.sleep(1 + attempt)
+                continue
+            if items:
+                return items
+            if attempt < retries - 1:
+                time.sleep(1 + attempt)
+        return []
+
+    @staticmethod
+    def _normalize_dbip_enriched_items(enriched, candidates=None):
+        if not isinstance(enriched, (list, tuple)):
+            raise ValueError("DB-IP вернул некорректный результат")
+        raw_entries = []
+        for item in enriched:
+            if not isinstance(item, dict):
+                raise ValueError("Элемент DB-IP должен быть объектом")
+            cidr = str(item.get("cidr") or "").strip()
+            if not cidr:
+                raise ValueError("DB-IP вернул пустой CIDR")
+            try:
+                start, end = parse_ipv4_cidr(cidr)
+            except ValueError as exc:
+                raise ValueError(f"Некорректный CIDR DB-IP: {cidr!r}") from exc
+            if end - start == IPV4_MAX:
+                raise ValueError(f"Некорректный IPv4 CIDR DB-IP: {cidr!r}")
+            raw_countries = item.get("countries")
+            countries = None
+            if isinstance(raw_countries, str):
+                code = raw_countries.strip().upper()
+                countries = (code,) if code else None
+            elif raw_countries:
+                cleaned = tuple(
+                    str(code).strip().upper()
+                    for code in raw_countries
+                    if str(code).strip()
+                )
+                countries = cleaned or None
+            region = item.get("region") or None
+            if not region and not countries:
+                raise ValueError(f"DB-IP не заполнил геоданные для {cidr}")
+            raw_entries.append((start, end, region, countries))
+        if not raw_entries:
+            raise ValueError("DB-IP вернул пустой результат")
+
+        candidate_items = list(candidates) if candidates is not None else [
+            {"cidr": format_ipv4_cidr(start, end)} for start, end, _region, _countries in raw_entries
+        ]
+        candidate_networks = []
+        for item in candidate_items:
+            cidr = str(item.get("cidr") or "").strip()
+            if not cidr:
+                raise ValueError("Пустой исходный CIDR для DB-IP")
+            try:
+                start, end = parse_ipv4_cidr(cidr)
+            except ValueError as exc:
+                raise ValueError(f"Некорректный исходный CIDR: {cidr!r}") from exc
+            if end - start == IPV4_MAX:
+                raise ValueError(f"Некорректный исходный IPv4 CIDR: {cidr!r}")
+            candidate_networks.append((start, end, cidr))
+        if not candidate_networks:
+            raise ValueError("Список элементов CIDR пуст")
+
+        import bisect
+        import heapq
+
+        candidate_rows = sorted(
+            (start, end, order) for order, (start, end, _cidr) in enumerate(candidate_networks)
+        )
+        candidate_starts = [row[0] for row in candidate_rows]
+        raw_rows = sorted(raw_entries, key=lambda row: (row[0], row[1]))
+        assignments = [[] for _ in candidate_networks]
+        active = []
+        next_candidate = 0
+        total_candidates = len(candidate_rows)
+        for raw_start, raw_end, region, countries in raw_rows:
+            while (
+                next_candidate < total_candidates
+                and candidate_rows[next_candidate][0] <= raw_start
+            ):
+                cand_start, cand_end, cand_order = candidate_rows[next_candidate]
+                heapq.heappush(active, (cand_end, cand_order, cand_start))
+                next_candidate += 1
+            while active and active[0][0] < raw_start:
+                heapq.heappop(active)
+            for cand_end, cand_order, cand_start in active:
+                if raw_end <= cand_end:
+                    assignments[cand_order].append((raw_start, raw_end, region, countries))
+                elif cand_start == raw_start:
+                    assignments[cand_order].append((cand_start, cand_end, region, countries))
+            position = bisect.bisect_right(candidate_starts, raw_start)
+            while position < total_candidates and candidate_rows[position][0] <= raw_end:
+                cand_start, cand_end, cand_order = candidate_rows[position]
+                if cand_end <= raw_end:
+                    assignments[cand_order].append((cand_start, cand_end, region, countries))
+                position += 1
+
+        normalized = []
+        seen_outputs = set()
+        for order, (input_start, input_end, input_cidr) in enumerate(candidate_networks):
+            overlaps = assignments[order]
+            if not overlaps:
+                raise ValueError(f"DB-IP не покрывает диапазон {input_cidr}")
+            by_range = {}
+            for start, end, region, countries in overlaps:
+                if start < input_start or end > input_end:
+                    raise ValueError(f"DB-IP вышел за границы {input_cidr}")
+                geo = (region, countries)
+                if by_range.setdefault((start, end), geo) != geo:
+                    raise ValueError(f"Противоречивые геоданные DB-IP для {format_ipv4_cidr(start, end)}")
+            # Анонсы вкладываются друг в друга (/15 и /16 внутри неё): ответ по вложенной сети попадает и во
+            # внешнюю. CIDR либо вложены, либо не пересекаются, поэтому достаточно сверить с последней внешней.
+            groups = {}
+            covered = 0
+            outer_end = -1
+            outer_geo = None
+            for start, end in sorted(by_range, key=lambda item: (item[0], -item[1])):
+                geo = by_range[start, end]
+                if end <= outer_end:
+                    if geo != outer_geo:
+                        raise ValueError(f"Противоречивые геоданные DB-IP для {format_ipv4_cidr(start, end)}")
+                    continue
+                outer_end = end
+                outer_geo = geo
+                covered += end - start + 1
+                groups.setdefault(geo, []).append((start, end))
+            if covered != input_end - input_start + 1:
+                raise ValueError(f"DB-IP не полностью покрывает диапазон {input_cidr}")
+            # Группы внутри одной сети не пересекаются, поэтому начала блоков уникальны.
+            ordered = sorted(
+                (
+                    (start, end, geo)
+                    for geo, ranges in groups.items()
+                    for start, end in collapse_ranges(ranges)
+                ),
+                key=lambda row: row[0],
+            )
+            for start, end, (region, countries) in ordered:
+                key = (start, end, region, countries)
+                if key in seen_outputs:
+                    continue
+                seen_outputs.add(key)
+                normalized.append({
+                    "cidr": format_ipv4_cidr(start, end),
+                    "region": region,
+                    "countries": list(countries) if countries else None,
+                })
+        return normalized
+
+    @staticmethod
+    def _prune_ungl_overlapping_items(items):
+        import bisect
+
+        intervals = []
+        for item in items or []:
+            if not (item.get("region") or item.get("countries")):
+                continue
+            try:
+                intervals.append(parse_ipv4_cidr(str(item.get("cidr") or "")))
+            except ValueError:
+                continue
+        if not intervals:
+            return list(items or [])
+        merged_intervals = merge_ranges(intervals)
+        starts = [start for start, _end in merged_intervals]
+        ends = [end for _start, end in merged_intervals]
+
+        kept = []
+        for item in items or []:
+            if item.get("region") or item.get("countries"):
+                kept.append(item)
+                continue
+            try:
+                start, end = parse_ipv4_cidr(str(item.get("cidr") or ""))
+            except ValueError:
+                kept.append(item)
+                continue
+            idx = bisect.bisect_left(ends, start)
+            cursor = start
+            uncovered = []
+            while idx < len(merged_intervals) and starts[idx] <= end:
+                covered_start, covered_end = merged_intervals[idx]
+                if covered_start > cursor:
+                    uncovered.append((cursor, min(end, covered_start - 1)))
+                if covered_end + 1 > cursor:
+                    cursor = covered_end + 1
+                if cursor > end:
+                    break
+                idx += 1
+            if cursor <= end:
+                uncovered.append((cursor, end))
+            if not uncovered:
+                continue
+            if len(uncovered) == 1 and uncovered[0] == (start, end):
+                kept.append(item)
+                continue
+            for range_start, range_end in uncovered:
+                for block in split_range(range_start, range_end):
+                    remainder = dict(item)
+                    remainder["cidr"] = format_ipv4_cidr(*block)
+                    kept.append(remainder)
+        return kept
+
+    @staticmethod
+    def _merge_dbip_enriched_items(all_items, enriched_items):
+        kept = []
+        geolocated_cidrs = set()
+        for item in all_items or []:
+            cidr = str(item.get("cidr") or "").strip()
+            if item.get("region") or item.get("countries"):
+                kept.append(item)
+                if cidr:
+                    geolocated_cidrs.add(cidr)
+                continue
+            kept.append(item)
+        for item in enriched_items:
+            if item["cidr"] in geolocated_cidrs:
+                continue
+            kept.append(item)
+        return CidrDbUpdaterService._prune_ungl_overlapping_items(kept)
+
+    def _apply_geo_fallback(self, source_list, source_details, all_items):
+        """Recover failed RIPE geo sources via fresh announced prefixes + DB-IP."""
+        if len(source_list) != len(source_details):
+            return all_items, None
+        geo_pairs = [
+            (source, detail)
+            for source, detail in zip(source_list, source_details)
+            if str(source.get("format") or "") == "ripe_geo_json"
+        ]
+        if any(str(detail.get("status") or "") == "ok" for _source, detail in geo_pairs):
+            return all_items, None
+        failed_geo = []
+        for source, detail in geo_pairs:
+            if str(detail.get("status") or "") != "error":
+                continue
+            if detail.get("resolved_by_fallback"):
+                continue
+            asns = sorted(
+                _extract_asns_from_url(source.get("url"))
+                | _extract_asns_from_source_name(source.get("name"))
+            )
+            if not asns:
+                continue
+            failed_geo.append((detail, asns))
+        if not failed_geo:
+            return all_items, None
+
+        resolved_details = []
+        candidate_items = []
+        for detail, asns in failed_geo:
+            source_items = []
+            failure = None
+            for asn in asns:
+                try:
+                    fresh_items = self._fetch_fresh_announced_items(asn)
+                except Exception as exc:  # noqa: BLE001 - fallback failure must keep the provider partial
+                    failure = f"AS{asn}: {exc.__class__.__name__}: {exc}"
+                    break
+                if not fresh_items:
+                    failure = f"AS{asn}: пустой результат"
+                    break
+                source_items.extend(fresh_items)
+            if failure is not None:
+                detail["fallback_error"] = (
+                    f"свежий announced-prefixes недоступен ({failure})"
+                )
+                continue
+            if not source_items:
+                detail["fallback_error"] = (
+                    "свежий announced-prefixes недоступен (пустой результат)"
+                )
+                continue
+            resolved_details.append(detail)
+            candidate_items.extend(source_items)
+        if not resolved_details:
+            return all_items, None
+
+        unique_candidates = []
+        seen_cidrs = set()
+        for item in candidate_items:
+            cidr = str(item.get("cidr") or "").strip()
+            if not cidr or cidr in seen_cidrs:
+                continue
+            seen_cidrs.add(cidr)
+            unique_candidates.append({"cidr": cidr, "region": None, "countries": None})
+
+        try:
+            geo = self._get_dbip_geo()
+            raw_enriched = geo.enrich(unique_candidates)
+            version = getattr(geo, "version", None)
+            if not _is_valid_dbip_version(version):
+                raise ValueError("Некорректная версия DB-IP")
+            enriched_items = self._normalize_dbip_enriched_items(
+                raw_enriched,
+                unique_candidates,
+            )
+        except Exception as exc:  # noqa: BLE001 - fallback failure must keep the provider partial
+            error_text = f"{exc.__class__.__name__}: {exc}"
+            for detail in resolved_details:
+                detail["fallback_error"] = error_text
+            return all_items, None
+
+        merged_items = self._merge_dbip_enriched_items(all_items, enriched_items)
+        for detail in resolved_details:
+            detail["fallback_applied"] = True
+            detail["resolved_by_fallback"] = True
+            detail["fallback_version"] = version
+            detail["fallback_source"] = f"dbip:{version}"
+        return merged_items, version
+
+    def _download_cidrs_with_meta(
+        self,
+        sources,
+        *,
+        return_source_details=False,
+        allow_geo_fallback=True,
+    ):
         """Try each source in order and merge all successful CIDR datasets."""
         all_items = []
         source_names_used = []
@@ -1349,21 +2316,46 @@ class CidrDbUpdaterService:
         if not source_list:
             raise ValueError("Список источников пуст")
 
+        if allow_geo_fallback:
+            _GEO_FALLBACK_STATE.error = None
         workers = max(1, int(self._current_source_fetch_workers() or 1))
         workers = min(workers, len(source_list), 16)
 
-        def _fetch_single(source):
-            fmt = source.get("format", "")
+        def _source_retries(source):
+            # Explicit retries: 0 means one attempt, not the default retry count.
+            retries = source.get("retries")
+            return max(1, int(SOURCE_FETCH_RETRIES if retries is None else retries))
+
+        def _source_timeout(source):
             timeout = source.get("timeout", SOURCE_FETCH_TIMEOUT_SECONDS)
             try:
                 timeout = int(timeout)
             except (TypeError, ValueError):
                 timeout = SOURCE_FETCH_TIMEOUT_SECONDS
-            timeout = max(3, min(timeout, 180))
+            return max(3, min(timeout, 180))
+
+        def _source_detail(source, *, status, count, error, cache_hit):
+            return {
+                "name": source.get("name"),
+                "url": source.get("url"),
+                "status": status,
+                "count": count,
+                "error": error,
+                "cache_hit": bool(cache_hit),
+                "stale": source.get("url") in stale_source_urls,
+            }
+
+        # URLs served from the on-disk last-good cache during this call.
+        stale_source_urls = set()
+
+        def _fetch_single(source):
+            fmt = source.get("format", "")
+            timeout = _source_timeout(source)
+            url = source.get("url")
 
             cache_ttl = self._current_source_cache_ttl_seconds()
-            cache_key = f"{source.get('url')}|{fmt}|{timeout}"
-            retries = max(1, int(SOURCE_FETCH_RETRIES or 1))
+            cache_key = f"{url}|{fmt}|{timeout}"
+            retries = _source_retries(source)
             last_exc = None
 
             for attempt in range(retries):
@@ -1378,13 +2370,13 @@ class CidrDbUpdaterService:
 
                 if text_data is None:
                     try:
-                        text_data = _download_text(source["url"], timeout=timeout)
+                        text_data = _download_text(url, timeout=timeout)
                     except Exception as exc:
                         last_exc = exc
                         if attempt < retries - 1:
                             time.sleep(1 + attempt)
                             continue
-                        raise
+                        break
 
                 try:
                     items = _extract_cidrs_with_meta(text_data, fmt)
@@ -1395,88 +2387,179 @@ class CidrDbUpdaterService:
                     if attempt < retries - 1:
                         time.sleep(1 + attempt)
                         continue
-                    raise
+                    break
 
                 if not cache_hit:
+                    payload = str(text_data or "")
                     with self._source_cache_lock:
-                        self._source_cache[cache_key] = {"ts": now, "payload": str(text_data or "")}
+                        self._source_cache[cache_key] = {"ts": now, "payload": payload}
+                    _write_source_disk_cache(url, fmt, payload)
                 return items, cache_hit
+
+            # Upstream failed after retries: fall back to the last good on-disk payload.
+            stale_payload = _read_source_disk_cache(url, fmt)
+            if stale_payload is not None:
+                try:
+                    stale_items = _extract_cidrs_with_meta(stale_payload, fmt)
+                except Exception as exc:
+                    logger.warning(
+                        "CIDR source disk cache unusable for %s: %s", url, exc
+                    )
+                else:
+                    if stale_items:
+                        logger.warning("using stale disk cache for %s", url)
+                        stale_source_urls.add(url)
+                        return stale_items, True
 
             raise last_exc or ValueError("Не удалось загрузить источник")
 
         if workers <= 1:
+            # Sequential mode: an optional source is already bounded by its short
+            # per-source timeout (ASN_OPTIONAL_SOURCE_TIMEOUT_SECONDS), so the
+            # parallel-only grace window is unnecessary here.
             for source in source_list:
                 try:
                     items, cache_hit = _fetch_single(source)
                     all_items.extend(items)
                     source_names_used.append(source["name"])
-                    source_details.append({
-                        "name": source.get("name"),
-                        "url": source.get("url"),
-                        "status": "ok",
-                        "count": len(items),
-                        "error": None,
-                        "cache_hit": bool(cache_hit),
-                    })
+                    source_details.append(_source_detail(
+                        source,
+                        status="ok",
+                        count=len(items),
+                        error=None,
+                        cache_hit=cache_hit,
+                    ))
                 except Exception as exc:
                     err_msg = f"{source['name']}: {exc}"
                     errors.append(err_msg)
-                    source_details.append({
-                        "name": source.get("name"),
-                        "url": source.get("url"),
-                        "status": "error",
-                        "count": 0,
-                        "error": str(exc),
-                        "cache_hit": False,
-                    })
+                    source_details.append(_source_detail(
+                        source,
+                        status="error",
+                        count=0,
+                        error=str(exc),
+                        cache_hit=False,
+                    ))
         else:
             success_by_index = {}
             error_by_index = {}
             cache_hit_by_index = {}
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_index = {
-                    executor.submit(_fetch_single, source): idx
-                    for idx, source in enumerate(source_list)
-                }
-                for future in as_completed(future_to_index):
-                    idx = future_to_index[future]
+            required_indexes = [idx for idx, source in enumerate(source_list) if not source.get("optional")]
+            optional_indexes = [idx for idx, source in enumerate(source_list) if source.get("optional")]
+
+            def _wait_budget():
+                # Required sources start in waves of `workers`; every wave after the
+                # first waits for a free worker, so the budget must cover all waves.
+                waves = max(1, math.ceil(len(required_indexes) / workers))
+                per_source_worst = 0
+                for idx in required_indexes:
                     source = source_list[idx]
-                    try:
-                        items, cache_hit = future.result()
-                        success_by_index[idx] = items
-                        cache_hit_by_index[idx] = bool(cache_hit)
-                    except Exception as exc:
-                        error_by_index[idx] = f"{source['name']}: {exc}"
+                    retries = _source_retries(source)
+                    # _fetch_single sleeps 1 + attempt between attempts; count it in.
+                    backoff = sum(1 + attempt for attempt in range(retries - 1))
+                    per_source_worst = max(
+                        per_source_worst, _source_timeout(source) * retries + backoff
+                    )
+                return waves * per_source_worst + 5
+
+            futures_by_index = {}
+            executor = ThreadPoolExecutor(max_workers=workers)
+            try:
+                for idx, source in enumerate(source_list):
+                    futures_by_index[idx] = executor.submit(_fetch_single, source)
+
+                required_futures = [futures_by_index[idx] for idx in required_indexes]
+                optional_futures = [futures_by_index[idx] for idx in optional_indexes]
+                if required_futures:
+                    budget = _wait_budget()
+                    wait(required_futures, timeout=budget)
+                    for idx in required_indexes:
+                        if not futures_by_index[idx].done():
+                            logger.warning(
+                                "CIDR required source %s skipped after %.1fs budget",
+                                source_list[idx].get("name"),
+                                budget,
+                            )
+                if optional_futures:
+                    # Short grace: a hung optional source must not delay the whole result.
+                    grace = OPTIONAL_SOURCE_GRACE_SECONDS
+                    wait(optional_futures, timeout=grace)
+                    for idx in optional_indexes:
+                        if not futures_by_index[idx].done():
+                            logger.debug(
+                                "CIDR source %s skipped after %.1fs grace",
+                                source_list[idx].get("name"),
+                                grace,
+                            )
+
+                for idx, future in futures_by_index.items():
+                    source = source_list[idx]
+                    if future.done() and not future.cancelled():
+                        try:
+                            items, cache_hit = future.result()
+                            success_by_index[idx] = items
+                            cache_hit_by_index[idx] = bool(cache_hit)
+                        except Exception as exc:
+                            error_by_index[idx] = f"{source['name']}: {exc}"
+                    else:
+                        error_by_index[idx] = (
+                            f"{source['name']}: не получен за отведённое время"
+                        )
+            finally:
+                # wait=False: a stuck urllib worker must not block the caller on exit.
+                executor.shutdown(wait=False, cancel_futures=True)
 
             for idx, source in enumerate(source_list):
                 if idx in success_by_index:
                     all_items.extend(success_by_index[idx])
                     source_names_used.append(source["name"])
-                    source_details.append({
-                        "name": source.get("name"),
-                        "url": source.get("url"),
-                        "status": "ok",
-                        "count": len(success_by_index[idx]),
-                        "error": None,
-                        "cache_hit": bool(cache_hit_by_index.get(idx)),
-                    })
+                    source_details.append(_source_detail(
+                        source,
+                        status="ok",
+                        count=len(success_by_index[idx]),
+                        error=None,
+                        cache_hit=cache_hit_by_index.get(idx),
+                    ))
                 elif idx in error_by_index:
                     errors.append(error_by_index[idx])
-                    source_details.append({
-                        "name": source.get("name"),
-                        "url": source.get("url"),
-                        "status": "error",
-                        "count": 0,
-                        "error": error_by_index[idx],
-                        "cache_hit": False,
-                    })
+                    source_details.append(_source_detail(
+                        source,
+                        status="error",
+                        count=0,
+                        error=error_by_index[idx],
+                        cache_hit=False,
+                    ))
+
+        fallback_version = None
+        if source_details and allow_geo_fallback:
+            all_items, fallback_version = self._apply_geo_fallback(
+                source_list, source_details, all_items
+            )
+            fallback_errors = [
+                str(detail.get("fallback_error") or "").strip()
+                for detail in source_details
+                if detail.get("fallback_error") and not detail.get("resolved_by_fallback")
+            ]
+            _GEO_FALLBACK_STATE.error = "; ".join(fallback_errors) if fallback_errors else None
 
         if not all_items:
-            raise ValueError("; ".join(errors) if errors else "Все источники вернули пустой результат")
+            base_error = "; ".join(errors) if errors else "Все источники вернули пустой результат"
+            fallback_errors = [
+                str(detail.get("fallback_error") or "").strip()
+                for detail in source_details
+                if detail.get("fallback_error")
+            ]
+            if fallback_errors:
+                base_error = f"{base_error}; DB-IP fallback: {'; '.join(fallback_errors)}"
+            raise ValueError(base_error)
 
+        names_used = ", ".join(source_names_used)
+        if fallback_version:
+            source_used = f"dbip:{fallback_version}; {names_used}"
+        else:
+            source_used = names_used
         if return_source_details:
-            return all_items, ", ".join(source_names_used), source_details
-        return all_items, ", ".join(source_names_used)
+            return all_items, source_used, source_details
+        return all_items, source_used
 
     def _upsert_provider_cidrs(
         self,
@@ -1484,18 +2567,24 @@ class CidrDbUpdaterService:
         cidr_items,
         *,
         commit=True,
-        chunk_commit=False,
         progress_callback=None,
         progress_label=None,
     ):
-        """Replace provider CIDRs via CSV staging and native SQLite bulk import."""
-        del chunk_commit  # legacy kwarg, CSV import replaces ORM chunk commits
+        """Replace provider CIDRs via CSV staging and native SQLite bulk import.
+
+        Entries typed in by the user always stay in the pool, whatever the new source holds.
+        """
         from app.services.cidr.pipeline.cidr_csv_import import (
             get_sqlite_db_path,
             import_provider_cidr_csv,
             write_provider_cidr_csv,
         )
+        from app.services.cidr.pipeline.manual_entries import list_manual_cidrs
 
+        manual_items = [
+            {"cidr": cidr, "region": None, "countries": None}
+            for cidr in list_manual_cidrs(self.db, provider_key)
+        ]
         label = str(progress_label or provider_key)
 
         def _emit(rel_pct: int, stage: str) -> None:
@@ -1517,7 +2606,7 @@ class CidrDbUpdaterService:
         _emit(5, f"{label}: запись CSV…")
         csv_path, total = write_provider_cidr_csv(
             provider_key,
-            cidr_items,
+            chain(cidr_items, manual_items),
             refreshed_at=refreshed_at,
         )
         _emit(35, f"{label}: запись CSV ({total} CIDR)…")
@@ -1590,6 +2679,13 @@ class CidrDbUpdaterService:
         from app.services.cidr.constants import IP_FILES
         from app.services.cidr.pipeline.constants import CIDR_V4_SCAN_PATTERN
         from app.services.cidr.pipeline.db_extract import _normalize_asn
+        from app.services.cidr.pipeline.manual_entries import (
+            list_manual_cidrs,
+            store_manual_cidrs,
+            sync_custom_list,
+        )
+        from app.services.cidr.pipeline.parsers import _normalize_cidrs
+        from app.services.cidr.pipeline.provider_sources import CUSTOM_PROVIDER_KEY
 
         key = str(provider_key or "").strip()
         if key not in IP_FILES:
@@ -1618,7 +2714,7 @@ class CidrDbUpdaterService:
                 if match:
                     parsed_cidrs.append(match.group(0))
 
-        deduped_cidrs = list(dict.fromkeys(parsed_cidrs))
+        deduped_cidrs = list(dict.fromkeys(_normalize_cidrs(parsed_cidrs)))
 
         parsed_asns: list[int] = []
         for raw in asns or []:
@@ -1640,33 +2736,17 @@ class CidrDbUpdaterService:
         cidrs_added = 0
 
         if deduped_cidrs:
-            existing_rows = self.cidr_db.query(m.ProviderCidr).filter_by(provider_key=key).all()
-            existing_items = [
-                {
-                    "cidr": row.cidr,
-                    "region": row.region_scope,
-                    "countries": (
-                        [c.strip() for c in row.country_codes.split(",") if c.strip()]
-                        if row.country_codes
-                        else None
-                    ),
-                }
-                for row in existing_rows
-            ]
-            existing_set = {item["cidr"] for item in existing_items}
-            new_items = [
-                {"cidr": cidr, "region": None, "countries": None}
-                for cidr in deduped_cidrs
-                if cidr not in existing_set
-            ]
-            if new_items:
-                self._upsert_provider_cidrs(
-                    key,
-                    existing_items + new_items,
-                    commit=True,
-                    progress_label=f"{key}: custom",
-                )
-                cidrs_added = len(new_items)
+            manual_cidrs = (
+                sync_custom_list(self.db, self.cidr_db)
+                if key == CUSTOM_PROVIDER_KEY
+                else list_manual_cidrs(self.db, key)
+            )
+            store_manual_cidrs(self.db, key, [*manual_cidrs, *deduped_cidrs])
+            self.db.commit()
+            before = int(self.cidr_db.query(m.ProviderCidr).filter_by(provider_key=key).count() or 0)
+            self._rewrite_pool_with_manual_entries(key)
+            self.cidr_db.expire_all()
+            cidrs_added = int(self.cidr_db.query(m.ProviderCidr).filter_by(provider_key=key).count() or 0) - before
 
         asns_added = 0
         if deduped_asns:
@@ -1707,6 +2787,97 @@ class CidrDbUpdaterService:
             "triggered_by": triggered_by,
         }
 
+    def _rewrite_pool_with_manual_entries(self, provider_key, *, without=frozenset()):
+        """Rebuild the stored pool so that it matches the user's entries right away."""
+        m = _get_models()
+        rows = self.cidr_db.query(m.ProviderCidr).filter_by(provider_key=provider_key).all()
+        self._upsert_provider_cidrs(
+            provider_key,
+            [
+                {
+                    "cidr": row.cidr,
+                    "region": row.region_scope,
+                    "countries": [c.strip() for c in (row.country_codes or "").split(",") if c.strip()] or None,
+                }
+                for row in rows
+                if row.cidr not in without
+            ],
+            commit=True,
+            progress_label=f"{provider_key}: custom",
+        )
+
+    def get_manual_entries(self, provider_key: str) -> dict:
+        from app.services.cidr.pipeline.manual_entries import (
+            custom_entries,
+            list_manual_cidrs,
+            read_custom_list,
+        )
+        from app.services.cidr.pipeline.provider_sources import CUSTOM_PROVIDER_KEY
+
+        m = _get_models()
+        cidrs = (
+            custom_entries(self.db, self.cidr_db, read_custom_list())
+            if provider_key == CUSTOM_PROVIDER_KEY
+            else list_manual_cidrs(self.db, provider_key)
+        )
+        asns = (
+            self.db.query(m.ProviderAsn.asn)
+            .filter_by(provider_key=provider_key, source="manual", active=True)
+            .order_by(m.ProviderAsn.asn)
+            .all()
+        )
+        return {"provider_key": provider_key, "cidrs": cidrs, "asns": [int(row.asn) for row in asns]}
+
+    def remove_manual_entries(self, provider_key: str, *, cidrs: list[str], asns: list[int]) -> dict:
+        """Forget the user's entries; what the provider itself publishes returns with the next refresh."""
+        from app.services.cidr.pipeline.manual_entries import store_manual_cidrs, sync_custom_list
+        from app.services.cidr.pipeline.provider_sources import CUSTOM_PROVIDER_KEY
+
+        m = _get_models()
+        if provider_key == CUSTOM_PROVIDER_KEY:
+            sync_custom_list(self.db, self.cidr_db)
+        entries = self.get_manual_entries(provider_key)
+        gone = set(cidrs) & set(entries["cidrs"])
+        gone_asns = set(asns) & set(entries["asns"])
+        if gone:
+            store_manual_cidrs(self.db, provider_key, [cidr for cidr in entries["cidrs"] if cidr not in gone])
+        if gone_asns:
+            self.db.query(m.ProviderAsn).filter(
+                m.ProviderAsn.provider_key == provider_key, m.ProviderAsn.asn.in_(gone_asns)
+            ).delete(synchronize_session=False)
+        self.db.commit()
+        if gone:
+            self._rewrite_pool_with_manual_entries(provider_key, without=gone)
+            meta = self.db.query(m.ProviderMeta).filter_by(provider_key=provider_key).first()
+            if meta is not None:
+                meta.cidr_count = int(
+                    self.cidr_db.query(m.ProviderCidr).filter_by(provider_key=provider_key).count() or 0
+                )
+                self.db.commit()
+        return {
+            "success": True,
+            "message": f"Удалено CIDR: {len(gone)}, ASN: {len(gone_asns)}",
+            "cidrs_removed": len(gone),
+            "asns_removed": len(gone_asns),
+        }
+
+    def edit_custom_list(self, before: str, after: str) -> None:
+        """Take over an edit made in the panel editor.
+
+        The text comes from the active node, which may not be the controller whose file the
+        refresh reads, so the edit is applied here as well; repeating it changes nothing.
+        """
+        from app.services.cidr.pipeline.manual_entries import (
+            apply_list_edit,
+            store_manual_cidrs,
+            sync_custom_list,
+        )
+        from app.services.cidr.pipeline.provider_sources import CUSTOM_PROVIDER_KEY
+
+        entries = sync_custom_list(self.db, self.cidr_db)
+        store_manual_cidrs(self.db, CUSTOM_PROVIDER_KEY, apply_list_edit(entries, before, after))
+        self.db.commit()
+
     # ── Antifilter.download ────────────────────────────────────────────────
 
     def refresh_antifilter(self, *, triggered_by="manual", progress_callback=None):
@@ -1723,15 +2894,19 @@ class CidrDbUpdaterService:
 
         emit(5, "Подключение к antifilter.download…")
         now = datetime.now(timezone.utc)
-        try:
-            text = _download_text(ANTIFILTER_URL, timeout=120)
-        except Exception as exc:
+
+        def _mark_error(message: str) -> None:
             meta = self.db.query(m.AntifilterMeta).first() or m.AntifilterMeta()
             meta.refresh_status = "error"
-            meta.refresh_error = str(exc)[:500]
+            meta.refresh_error = message[:500]
             meta.last_refreshed_at = now
             self.db.add(meta)
             self.db.commit()
+
+        try:
+            text = _download_text(ANTIFILTER_URL, timeout=120)
+        except Exception as exc:
+            _mark_error(str(exc))
             return {"success": False, "message": f"Ошибка загрузки антифильтра: {exc}"}
 
         emit(25, "Парсинг CIDR…")
@@ -1748,24 +2923,39 @@ class CidrDbUpdaterService:
                 pass
 
         total = len(cidrs)
-        existing_count = self.db.query(m.AntifilterCidr).count()
-        if existing_count:
-            emit(42, f"Очистка {existing_count} старых записей…")
-            self.db.query(m.AntifilterCidr).delete(synchronize_session=False)
-            self.db.commit()
-
         if total == 0:
-            emit(90, "Нет CIDR для сохранения")
-        else:
-            emit(45, f"Сохранение {total} CIDR в БД…")
-            batch_size = 1000
+            # An upstream placeholder page parses into nothing: keep the last
+            # good pool and the cached index instead of serving an empty table.
+            _mark_error("Источник вернул 0 CIDR")
+            emit(100, "Ошибка: источник вернул 0 CIDR")
+            return {
+                "success": False,
+                "message": "Источник антифильтра вернул 0 CIDR. Прежние подсети сохранены.",
+                "cidr_count": 0,
+            }
+
+        emit(45, f"Сохранение {total} CIDR в БД…")
+        batch_size = 1000
+        try:
+            self.db.query(m.AntifilterCidr).delete(synchronize_session=False)
             for i in range(0, total, batch_size):
                 batch = cidrs[i:i + batch_size]
                 self.db.bulk_insert_mappings(m.AntifilterCidr, [{"cidr": c} for c in batch])
-                self.db.commit()
-                saved = min(i + len(batch), total)
-                pct = 45 + int(50 * saved / total)
-                emit(pct, f"Сохранено {saved}/{total}")
+            self.db.commit()
+        except Exception as exc:  # noqa: BLE001 - keep the last-good pool and report the failure
+            self.db.rollback()
+            _mark_error(f"Не удалось заменить пул антифильтра: {exc}")
+            emit(100, "Ошибка замены пула антифильтра")
+            return {
+                "success": False,
+                "message": f"Не удалось сохранить антифильтр: {exc}",
+                "cidr_count": 0,
+            }
+
+        # Progress must be reported only after commit: the callback writes to the
+        # main SQLite through a separate session, and a write inside this
+        # transaction deadlocks against its own write lock.
+        emit(95, f"Сохранение {total} CIDR в БД завершено")
 
         from app.services.cidr.pipeline.constants import _ANTIFILTER_INDEX_CACHE
 

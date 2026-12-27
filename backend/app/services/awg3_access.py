@@ -78,7 +78,23 @@ def state_of(row: AmneziaWg3AccessPolicy, now: datetime | None = None) -> dict[s
 
 def policy_view(db: Session, node_id: int, client_name: str, now: datetime | None = None) -> dict[str, Any]:
     """Block state for the client list (same keys the UI reads for AmneziaWG 2)."""
-    row = get_row(db, node_id, client_name)
+    return _view(get_row(db, node_id, client_name), now)
+
+
+def policy_views(db: Session, node_id: int, client_names: list[str]) -> dict[str, dict[str, Any]]:
+    """policy_view() for many clients with one query."""
+    names = {name: _normalize(name) for name in client_names}
+    rows = {
+        row.client_name: row
+        for row in db.query(AmneziaWg3AccessPolicy).filter(
+            AmneziaWg3AccessPolicy.node_id == node_id,
+            AmneziaWg3AccessPolicy.client_name.in_(set(names.values())),
+        )
+    }
+    return {name: _view(rows.get(normalized), None) for name, normalized in names.items()}
+
+
+def _view(row: AmneziaWg3AccessPolicy | None, now: datetime | None) -> dict[str, Any]:
     if row is None:
         return {
             "is_blocked": False,

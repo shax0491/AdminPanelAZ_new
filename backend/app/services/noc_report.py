@@ -10,13 +10,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, true
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import (
     AlertRule,
-    AppSetting,
     CidrDbRefreshLog,
     ConnectionCountSample,
     Node,
@@ -29,12 +28,14 @@ from app.models import (
 )
 from app.services.app_setting_store import _get_setting
 from app.services.shared_helpers import as_utc as _as_utc
+from app.services.shared_helpers import format_avg_peak as _format_resource_avg_peak
 from app.services.feature_guards import get_feature_service
 from app.services.feature_toggles import is_awg2_enabled, is_awg3_enabled
 from app.services.node_compare_metrics import get_traffic_totals_by_node
 from app.services.notify_time import _timezone_suffix, format_notify_when, resolve_notify_timezone
+from app.services.protocols import protocol_badge, protocol_from_profile
 from app.services.resource_metrics import get_latest_samples_by_node, get_resource_stats_by_node
-from app.services.telegram import send_tg_message, send_tg_photo
+from app.services.telegram import send_tg_message, send_tg_message_result, send_tg_photo
 from app.services.traffic_limit import human_bytes
 
 logger = logging.getLogger(__name__)
@@ -45,28 +46,6 @@ DAILY_REPORT_DAYS = 1
 DAILY_TOP_CLIENTS_LIMIT = 3
 WEEKLY_TOP_CLIENTS_LIMIT = 5
 _CIDR_OK_STATUSES = frozenset({"ok", "success"})
-
-
-def _set_setting(db: Session, key: str, value: str) -> None:
-    row = db.query(AppSetting).filter(AppSetting.key == key).first()
-    if row:
-        row.value = value
-    else:
-        db.add(AppSetting(key=key, value=value))
-    db.commit()
-
-
-def _wg_profile(profile: str | None) -> bool:
-    return "-wg" in (profile or "").lower()
-
-
-def _awg_profile(profile: str | None) -> bool:
-    """AmneziaWG 2 / 3.1 session (antizapret-awg2, vpn-awg3, ...).
-
-    Counted from connection samples in their own columns, so it must not fall into the OpenVPN bucket
-    that holds every profile without "-wg".
-    """
-    return "-awg" in (profile or "").lower()
 
 
 def _to_naive_utc(dt: datetime) -> datetime:
@@ -87,7 +66,8 @@ def _session_active_interval(
         return None
 
     connected_ts = int(session.connected_since_ts or 0)
-    is_wg = _wg_profile(session.profile)
+    protocol = protocol_from_profile(session.profile)
+    is_wg = protocol in {"wireguard", "amneziawg2"}
 
     if connected_ts > 0:
         sess_start = datetime.utcfromtimestamp(connected_ts)
@@ -133,13 +113,21 @@ def _peak_concurrent(intervals: list[tuple[datetime, datetime]]) -> int:
     return peak
 
 
-def _query_period_sessions(db: Session, *, since: datetime, until: datetime) -> list[TrafficSessionState]:
+def _query_period_sessions(db: Session, *, since: datetime) -> list[TrafficSessionState]:
+    """Сессии, пересекающиеся с периодом [since, until).
+
+    Верхняя граница намеренно не фильтруется в SQL: у сессии, активной на конец
+    периода, ended_at пуст или выходит за окно. Пересечение с until обрезается в
+    _session_active_interval, поэтому начавшиеся после until строки отбрасываются
+    и на метрики не влияют (лишние строки — только чтение). См. dead-code-audit
+    §7.3 п.6: это не баг, поведение осознанное.
+    """
     since_n = _to_naive_utc(since)
     return (
         db.query(TrafficSessionState)
         .filter(
             or_(
-                TrafficSessionState.is_active.is_(True),
+                TrafficSessionState.is_active == true(),
                 TrafficSessionState.ended_at >= since_n,
                 TrafficSessionState.last_seen_at >= since_n,
             )
@@ -154,7 +142,7 @@ def _session_stats_by_node(
     since: datetime,
     until: datetime,
 ) -> tuple[dict[int, dict[str, float | int]], dict[str, int]]:
-    """Average/peak concurrent OVPN/WG sessions per node and fleet-wide peaks."""
+    """Average/peak concurrent OpenVPN and WG/AWG 1.5 sessions per node and fleet-wide peaks."""
     since_n = _to_naive_utc(since)
     until_n = _to_naive_utc(until)
     period_seconds = (until_n - since_n).total_seconds()
@@ -167,15 +155,16 @@ def _session_stats_by_node(
     )
     fleet_intervals: dict[str, list[tuple[datetime, datetime]]] = {"openvpn": [], "wireguard": []}
 
-    for session in _query_period_sessions(db, since=since, until=until):
-        if _awg_profile(session.profile):
+    for session in _query_period_sessions(db, since=since):
+        protocol = protocol_from_profile(session.profile)
+        if protocol in ("amneziawg2", "amneziawg3"):
             continue
         interval = _session_active_interval(session, since, until)
         if interval is None:
             continue
         start, end = interval
         node_id = int(session.node_id)
-        bucket = "wireguard" if _wg_profile(session.profile) else "openvpn"
+        bucket = "wireguard" if protocol == "wireguard" else "openvpn"
         overlap_totals[node_id][bucket] += (end - start).total_seconds()
         intervals_by_node[node_id][bucket].append(interval)
         fleet_intervals[bucket].append(interval)
@@ -337,7 +326,7 @@ def build_noc_summary(db: Session) -> dict:
             TrafficSessionState.profile,
             func.count(TrafficSessionState.id),
         )
-        .filter(TrafficSessionState.is_active.is_(True))
+        .filter(TrafficSessionState.is_active == true())
         .group_by(TrafficSessionState.node_id, TrafficSessionState.profile)
         .all()
     )
@@ -346,10 +335,11 @@ def build_noc_summary(db: Session) -> dict:
     total_ovpn = 0
     total_wg = 0
     for node_id, profile, count in active_rows:
-        if _awg_profile(profile):
+        protocol = protocol_from_profile(profile)
+        if protocol in ("amneziawg2", "amneziawg3"):
             continue
         bucket = sessions_by_node.setdefault(int(node_id), {"openvpn": 0, "wireguard": 0})
-        if _wg_profile(profile):
+        if protocol == "wireguard":
             bucket["wireguard"] += int(count or 0)
             total_wg += int(count or 0)
         else:
@@ -424,7 +414,7 @@ def _format_period_window(since: datetime, until: datetime, *, period: str, tz_n
     start_dt = _localize_datetime(since, tz_name)
     end_dt = _localize_datetime(until, tz_name)
     tz = start_dt.tzinfo
-    suffix = _timezone_suffix(tz, start_dt) if isinstance(tz, ZoneInfo) else "UTC"
+    suffix = _timezone_suffix(start_dt) if isinstance(tz, ZoneInfo) else "UTC"
     return f"{start_dt.strftime('%d.%m')} — {end_dt.strftime('%d.%m')} {suffix} (7 дн.)"
 
 
@@ -536,14 +526,6 @@ def _traffic_limit_summary(db: Session, *, since: datetime, until: datetime) -> 
             .count()
         )
     return {"blocked_now": blocked_now, "blocks_in_period": blocks_in_period}
-
-
-def _format_resource_avg_peak(avg: float | None, peak: float | None, *, suffix: str = "%") -> str | None:
-    if avg is None and peak is None:
-        return None
-    avg_label = "—" if avg is None else f"{avg:g}{suffix}"
-    peak_label = "—" if peak is None else f"{peak:g}{suffix}"
-    return f"{avg_label} / {peak_label}"
 
 
 def _enrich_summary_with_period_resource_averages(
@@ -765,7 +747,7 @@ def _format_incident_line(incident: dict, *, tz_name: str | None = None) -> str:
     if isinstance(triggered, datetime):
         local = _localize_datetime(triggered, tz_name)
         tz = local.tzinfo
-        suffix = _timezone_suffix(tz, local) if isinstance(tz, ZoneInfo) else "UTC"
+        suffix = _timezone_suffix(local) if isinstance(tz, ZoneInfo) else "UTC"
         when = f"{local.strftime('%d.%m %H:%M')} {suffix}"
     name = html.escape(str(incident.get("name") or "Алерт"))
     return f"• {name} · {when}"
@@ -799,19 +781,19 @@ def format_noc_report_message(
     lines.append(f"Узлы: <b>{summary['nodes_online']}/{summary['nodes_total']}</b> online")
     awg2_enabled = bool(summary.get("awg2_enabled"))
     session_avg_parts = [
-        f"OVPN <b>{_format_session_count(summary['total_openvpn'])}</b>",
-        f"WG <b>{_format_session_count(summary['total_wireguard'])}</b>",
+        f"{protocol_badge('openvpn')} <b>{_format_session_count(summary['total_openvpn'])}</b>",
+        f"{protocol_badge('wireguard')} <b>{_format_session_count(summary['total_wireguard'])}</b>",
     ]
     session_peak_parts = [
-        f"OVPN <b>{summary.get('total_openvpn_peak', 0)}</b>",
-        f"WG <b>{summary.get('total_wireguard_peak', 0)}</b>",
+        f"{protocol_badge('openvpn')} <b>{summary.get('total_openvpn_peak', 0)}</b>",
+        f"{protocol_badge('wireguard')} <b>{summary.get('total_wireguard_peak', 0)}</b>",
     ]
     if awg2_enabled:
         session_avg_parts.append(
-            f"AWG2 <b>{_format_session_count(summary.get('total_amneziawg2', 0))}</b>"
+            f"{protocol_badge('amneziawg2')} <b>{_format_session_count(summary.get('total_amneziawg2', 0))}</b>"
         )
         session_peak_parts.append(
-            f"AWG2 <b>{summary.get('total_amneziawg2_peak', 0)}</b>"
+            f"{protocol_badge('amneziawg2')} <b>{summary.get('total_amneziawg2_peak', 0)}</b>"
         )
     if bool(summary.get("awg3_enabled")):
         session_avg_parts.append(
@@ -908,12 +890,12 @@ def format_noc_report_message(
     for node in nodes:
         status_icon = "🟢" if node.get("status") == NodeStatus.online.value else "🔴"
         parts = [
-            f"OVPN {_format_session_count(node.get('openvpn', 0))} (макс. {node.get('openvpn_peak', 0)})",
-            f"WG {_format_session_count(node.get('wireguard', 0))} (макс. {node.get('wireguard_peak', 0)})",
+            f"{protocol_badge('openvpn')} {_format_session_count(node.get('openvpn', 0))} (макс. {node.get('openvpn_peak', 0)})",
+            f"{protocol_badge('wireguard')} {_format_session_count(node.get('wireguard', 0))} (макс. {node.get('wireguard_peak', 0)})",
         ]
         if awg2_enabled:
             parts.append(
-                f"AWG2 {_format_session_count(node.get('amneziawg2', 0))}"
+                f"{protocol_badge('amneziawg2')} {_format_session_count(node.get('amneziawg2', 0))}"
                 f" (макс. {node.get('amneziawg2_peak', 0)})"
             )
         if bool(summary.get("awg3_enabled")):
@@ -1075,22 +1057,6 @@ def generate_weekly_image_bytes(db: Session, *, since: datetime | None = None, u
     return generate_weekly_image(report_data)
 
 
-def generate_weekly_image_file(
-    db: Session,
-    output_dir: Path | None = None,
-    *,
-    since: datetime | None = None,
-    until: datetime | None = None,
-) -> Path:
-    """Write weekly NOC PNG to disk and return its path."""
-    target_dir = output_dir or Path("data/reports")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    stamp = (_as_utc(until) or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
-    path = target_dir / f"noc-weekly-{stamp}.png"
-    path.write_bytes(generate_weekly_image_bytes(db, since=since, until=until))
-    return path
-
-
 def send_weekly_image_report(
     db: Session,
     *,
@@ -1174,25 +1140,19 @@ def send_weekly_image_report(
                 pass
 
 
-# Backward-compatible aliases (legacy PDF naming)
-generate_weekly_pdf_bytes = generate_weekly_image_bytes
-generate_weekly_pdf_file = generate_weekly_image_file
-send_weekly_pdf_report = send_weekly_image_report
-
-
 def _notify_recipients(db: Session) -> list[User]:
-    from app.services.telegram_recipients import filter_notify_recipients
+    from app.services.telegram_recipients import resolve_notify_recipient_users
 
-    users = [
-        user
-        for user in db.query(User).filter(User.telegram_id.isnot(None)).all()
-        if user.has_tg_notify_event(NOC_REPORT_EVENT)
-    ]
-    return filter_notify_recipients(
+    users = resolve_notify_recipient_users(
         db,
-        users,
         lambda key, default="": _get_setting(db, key, default),
     )
+    return [
+        user
+        for user in users
+        if user.provision_state != "pending_deletion"
+        and user.has_tg_notify_event(NOC_REPORT_EVENT)
+    ]
 
 
 def send_noc_report(db: Session, *, period: str, recipients: list[User] | None = None) -> dict:
@@ -1218,7 +1178,7 @@ def send_noc_report(db: Session, *, period: str, recipients: list[User] | None =
     sent = 0
     for user in target_users:
         try:
-            if send_tg_message(bot_token, user.telegram_id, text):
+            if send_tg_message_result(bot_token, user.telegram_id, text)[0]:
                 sent += 1
         except Exception as exc:
             logger.warning("NOC report TG send failed for user %s: %s", user.id, exc)
@@ -1281,6 +1241,3 @@ def send_weekly_image_preview(
                 image_path.unlink(missing_ok=True)
             except OSError:
                 pass
-
-
-send_weekly_pdf_preview = send_weekly_image_preview

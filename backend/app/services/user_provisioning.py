@@ -34,14 +34,14 @@ from app.models import (
     Node,
     NodeStatus,
     NodeSyncGroup,
-    QrDownloadAuditLog,
-    QrDownloadToken,
     RefreshToken,
     TelegramRequestBan,
     UnlockCode,
     UnlockCodeRedemption,
     User,
     UserAccessRequest,
+    QrDownloadAuditLog,
+    QrDownloadToken,
     UserActionLog,
     UserConfigAccess,
     UserNodeAssignment,
@@ -52,6 +52,7 @@ from app.models import (
     VpnType,
     WebAuthnCredential,
 )
+from app.services.access_policy import RESTRICTED_CONFIG_DETAIL, has_own_restriction
 from app.services.admin_notify import admin_notify_service
 from app.services.background_tasks import _submit_in_current_context, background_task_service
 from app.services.client_names import (
@@ -87,7 +88,6 @@ _PROTOCOL_FEATURE_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 # Совместимость для bulk_user_nodes и тестов, которые импортируют имя.
-_FEATURE_PROTOCOLS = tuple(_PROTOCOL_FEATURE_KEYS)
 
 
 def _protocol_feature_enabled(feature, protocol: str) -> bool:
@@ -467,7 +467,7 @@ def plan_add_index(db: Session, user: User) -> int:
 
 
 def plan_remove_index(
-    db: Session, user: User, index: int, *, confirm_deletions: bool = False
+    db: Session, user: User, index: int, *, confirm_deletions: bool = False, allow_restricted: bool = False
 ) -> None:
     """Удалить имя плана по индексу.
 
@@ -495,6 +495,18 @@ def plan_remove_index(
                 "message": "Последнее имя плана нельзя удалить — удалите пользователя или очистите план",
             },
         )
+
+    if not allow_restricted:
+        # Not from compute_plan(): it lists no deletions while the owner's access is expired.
+        name = plan_name_for_index(user.client_base_name, index)
+        # HA replicas are skipped: their policy rows may lag behind the primary.
+        configs = db.query(VpnConfig).filter(
+            VpnConfig.owner_id == user.id,
+            VpnConfig.ha_primary_config_id.is_(None),
+            func.lower(VpnConfig.client_name) == name.lower(),
+        )
+        if any(has_own_restriction(db, config) for config in configs.all()):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=RESTRICTED_CONFIG_DETAIL)
 
     original = user.plan_config_indexes
     user.plan_config_indexes = json.dumps([item for item in indexes if item != index])
@@ -557,6 +569,11 @@ def move_user_node_assignments(
 def purge_user_before_delete(db: Session, user: User, successor: User) -> None:
     """Переносит владение оставшимися (off-plan) конфигами на successeur и
     обнуляет ссылки на удаляемого пользователя в смежных таблицах."""
+    from app.auth import record_purged_username_tombstone
+    from app.services.active_web_session import active_web_session_service
+
+    record_purged_username_tombstone(db, user.username)
+    active_web_session_service.revoke_user_sessions(db, user.username, commit=False)
     db.query(RefreshToken).filter(RefreshToken.user_id == user.id).delete(synchronize_session=False)
     db.query(UserConfigAccess).filter(UserConfigAccess.user_id == user.id).delete(synchronize_session=False)
     db.query(UserReminderLog).filter(UserReminderLog.user_id == user.id).delete(synchronize_session=False)
@@ -745,7 +762,7 @@ def _apply_delete(
     try:
         config = session.get(VpnConfig, item.config_id)
         if config is not None:
-            deprovision_config(session, config=config, actor=actor, notify=False)
+            deprovision_config(session, config=config, actor_username=actor.username, notify=False)
     except Exception as exc:
         result["status"] = "error"
         result["error"] = str(exc)
@@ -924,13 +941,16 @@ def run_user_provision_task(task_id: str, user_id: int) -> dict[str, Any]:
     finally:
         session.close()
 
+    ok = errors == 0
+    summary_message = f"Готово: создано {created}, удалено {deleted}, ошибок {errors}"
     background_task_service.update_background_task(
         task_id,
-        status="completed",
+        status="completed" if ok else "failed",
         progress_percent=100,
-        progress_stage="Готово",
-        message=f"Готово: создано {created}, удалено {deleted}, ошибок {errors}",
-        output=json.dumps({"success": True, "items": results}, ensure_ascii=False),
+        progress_stage="Готово" if ok else "Ошибка выполнения",
+        message=summary_message,
+        error=None if ok else summary_message,
+        output=json.dumps({"success": ok, "items": results}, ensure_ascii=False),
     )
     # Task 9 hook: после завершения задачи provision — единая доставка «Доступ одобрен».
     try:
@@ -940,7 +960,7 @@ def run_user_provision_task(task_id: str, user_id: int) -> dict[str, Any]:
     except Exception as exc:  # доставка не должна ломать завершение задачи
         logger.exception("delivery follow-up after provision task failed: %s", exc)
 
-    return {"success": True, "items": results}
+    return {"success": ok, "message": summary_message, "items": results}
 
 
 def _resolve_delete_actor(session: Session, actor_username: str | None, fallback: User) -> User:
@@ -955,7 +975,7 @@ def _resolve_delete_actor(session: Session, actor_username: str | None, fallback
     return admin or fallback
 
 
-def enqueue_user_delete_cleanup(db: Session, *, user_id: int, actor_username: str) -> BackgroundTask:
+def enqueue_user_delete_cleanup(*, user_id: int, actor_username: str) -> BackgroundTask:
     """Поставить фоновую задачу очистки при удалении пользователя с планом.
 
     Возвращает уже активную задачу пользователя, если она есть (повторный
@@ -1027,7 +1047,7 @@ def run_user_delete_cleanup(task_id: str, user_id: int, actor_username: str | No
         errors: list[str] = []
         for config in in_plan:
             try:
-                deprovision_config(db, config=config, actor=actor, notify=False)
+                deprovision_config(db, config=config, actor_username=actor.username, notify=False)
             except Exception as exc:  # не гасим всё удаление из-за одного конфига
                 errors.append(f"{config.client_name} (node {config.node_id}): {exc}")
 

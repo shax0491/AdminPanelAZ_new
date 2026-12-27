@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
-import threading
-from datetime import datetime, timezone
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from app.services.node_update import git_pull, resolve_repo_root
+from app.services.node_update import (
+    git_pull,
+    resolve_repo_root,
+    schedule_restart,
+    systemd_restart,
+    systemd_unit_installed,
+)
 from app.services.systemd_refresh import refresh_installed_systemd_units
 
 SYSTEMD_UNIT = "adminpanelaz"
@@ -18,6 +26,20 @@ ProgressCallback = Callable[[int, str], None] | None
 PIP_TIMEOUT = 300.0
 NPM_INSTALL_TIMEOUT = 600.0
 NPM_BUILD_TIMEOUT = 900.0
+# Скрипт сам ждёт свежую сборку до 4 минут, а без связи с GitHub выходит сразу (FRONTEND_ARTIFACT_ATTEMPTS × FRONTEND_ARTIFACT_RETRY_DELAY).
+FRONTEND_ARTIFACT_TIMEOUT = 300.0
+# Проверка ассета до изменений: один HEAD-запрос, без скачивания.
+FRONTEND_ARTIFACT_PROBE_TIMEOUT = 10.0
+FRONTEND_BUILDS_CHANNEL = "frontend-builds"
+# Ниже этого RAM+swap vite обычно падает с JavaScript heap out of memory (2 GiB).
+FRONTEND_MIN_TOTAL_KB = 2 * 1024 * 1024
+LOW_MEMORY_BUILD_ERROR = (
+    "На сервере мало RAM/swap: локальная сборка интерфейса может упасть (JavaScript heap out of memory). "
+    "Дождитесь готовой сборки из GitHub или разрешите локальную сборку осознанно."
+)
+# Тот же минимум, что NODE_MIN_MAJOR в scripts/node-runtime.sh.
+NODE_MIN_MAJOR = 22
+NODE_VERSION_TIMEOUT = 10.0
 RESTART_DELAY_SECONDS = 2.0
 
 
@@ -51,13 +73,34 @@ def _run_command(
         success = result.returncode == 0
         return {
             "success": success,
+            "returncode": result.returncode,
             "output": output,
             "error": None if success else output or f"{label} failed (exit {result.returncode})",
         }
     except subprocess.TimeoutExpired:
-        return {"success": False, "output": "", "error": f"Таймаут: {label}"}
+        return {"success": False, "returncode": None, "output": "", "error": f"Таймаут: {label}"}
     except OSError as exc:
-        return {"success": False, "output": "", "error": str(exc)}
+        return {"success": False, "returncode": None, "output": "", "error": str(exc)}
+
+
+def local_build_node_error() -> str | None:
+    """Почему интерфейс нельзя собрать на сервере: нет npm, нет Node.js или он старый. None — можно.
+
+    Node.js ставит только обновление из терминала: здесь менять пакеты системы нельзя.
+    """
+    hint = "Выполните на сервере: sudo ./install.sh --update — Node.js установится сам"
+    if shutil.which("npm") is None or shutil.which("node") is None:
+        return f"Для сборки интерфейса нужен Node.js {NODE_MIN_MAJOR}+ с npm, на сервере его нет. {hint}"
+    result = _run_command(["node", "-v"], cwd=Path("/"), timeout=NODE_VERSION_TIMEOUT, label="node -v")
+    version = str(result.get("output") or "").strip()
+    major = version.removeprefix("v").split(".", 1)[0]
+    if result["success"] and major.isdigit() and int(major) >= NODE_MIN_MAJOR:
+        return None
+    return f"Для сборки интерфейса нужен Node.js {NODE_MIN_MAJOR}+, на сервере {version or 'неизвестная версия'}. {hint}"
+
+
+def _node_error_result(error: str) -> dict[str, Any]:
+    return {"success": False, "skipped": False, "returncode": None, "output": "", "error": error}
 
 
 def install_backend_requirements(repo_root: Path) -> dict[str, Any]:
@@ -80,6 +123,12 @@ def install_frontend_requirements(repo_root: Path) -> dict[str, Any]:
     package_json = frontend_dir / "package.json"
     if not package_json.is_file():
         return {"skipped": True, "success": True, "output": "frontend/package.json не найден"}
+    reused = frontend_build_reused(repo_root)
+    if reused:
+        return {"skipped": True, "success": True, "output": f"{reused} — npm ci пропущен"}
+    node_error = local_build_node_error()
+    if node_error:
+        return _node_error_result(node_error)
     result = _run_command(
         ["npm", "ci"],
         cwd=frontend_dir,
@@ -90,19 +139,275 @@ def install_frontend_requirements(repo_root: Path) -> dict[str, Any]:
     return result
 
 
-def build_frontend(repo_root: Path) -> dict[str, Any]:
+def build_frontend(repo_root: Path, *, force: bool = False, allow_low_memory: bool = False) -> dict[str, Any]:
+    """Собрать интерфейс на сервере; без allow_low_memory отказ, если RAM+swap меньше порога."""
     frontend_dir = repo_root / "frontend"
     package_json = frontend_dir / "package.json"
     if not package_json.is_file():
         return {"skipped": True, "success": True, "output": "frontend/package.json не найден"}
+    if not force:
+        reused = frontend_build_reused(repo_root)
+        if reused:
+            return {"skipped": True, "success": True, "output": f"{reused} — npm run build:all пропущен"}
+    memory = local_build_memory()
+    if memory["risky"] and not allow_low_memory:
+        return {
+            "success": False,
+            "skipped": False,
+            "returncode": None,
+            "output": "",
+            "error": LOW_MEMORY_BUILD_ERROR,
+            "memory": memory,
+        }
+    node_error = local_build_node_error()
+    if node_error:
+        return _node_error_result(node_error)
     result = _run_command(
         ["npm", "run", "build:all"],
         cwd=frontend_dir,
         timeout=NPM_BUILD_TIMEOUT,
         label="npm run build:all",
     )
+    # Собрали на месте — метка CI больше не описывает dist.
+    (frontend_dir / "dist" / ".build-info.json").unlink(missing_ok=True)
     result["skipped"] = False
     return result
+
+
+def install_frontend_artifact(repo_root: Path, *, reuse_local: bool = True) -> dict[str, Any]:
+    """Готовый интерфейс из GitHub (канал frontend-builds) без npm на сервере.
+
+    Коды scripts/panel-frontend-deploy.sh: 0 — поставлено, 3 — сборки нет,
+    4 — канал недоступен, 1 — не прошло проверку. reuse_local=False — переустановить,
+    даже если dist уже помечен текущим коммитом (кнопка «Переустановить интерфейс»).
+    """
+    script = repo_root / "scripts" / "panel-frontend-deploy.sh"
+    if not script.is_file():
+        return {"skipped": True, "success": False, "returncode": None, "output": "scripts/panel-frontend-deploy.sh не найден"}
+    head = _git_head(repo_root)
+    if not head:
+        return {"skipped": True, "success": False, "returncode": None, "output": "не удалось определить коммит HEAD"}
+    if reuse_local:
+        reused = frontend_build_reused(repo_root)
+        if reused:
+            return {"skipped": True, "success": True, "returncode": 0, "output": f"{reused} — загрузка пропущена"}
+    result = _run_command(
+        ["bash", str(script), "--commit", head, "--dir", str(repo_root), "--no-restart"],
+        cwd=repo_root,
+        timeout=FRONTEND_ARTIFACT_TIMEOUT,
+        label="panel-frontend-deploy.sh",
+    )
+    result["skipped"] = False
+    code = result.get("returncode")
+    if code == 0:
+        result["output"] = result.get("output") or f"готовый интерфейс поставлен из GitHub (коммит {head[:12]})"
+        result["error"] = None
+    elif code in (3, 4):
+        result["success"] = False
+        result["error"] = f"готовой сборки нет (код {code})"
+    else:
+        result["success"] = False
+        result["error"] = f"готовая сборка не прошла проверку (код {code})"
+    return result
+
+
+def _git_head(repo_root: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def frontend_build_reused(repo_root: Path) -> str | None:
+    """Интерфейс уже собран для текущего коммита сборкой из CI (frontend/dist/.build-info.json)."""
+    frontend_dist = repo_root / "frontend" / "dist"
+    if not (frontend_dist / "index.html").is_file():
+        return None
+    try:
+        info = json.loads((frontend_dist / ".build-info.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    commit = info.get("commit") if isinstance(info, dict) else None
+    head = _git_head(repo_root)
+    if not isinstance(commit, str) or not commit or commit != head:
+        return None
+    return f"интерфейс уже собран для коммита {commit[:12]} (.build-info.json)"
+
+
+# ---- Предпроверка перед обновлением: готовый интерфейс и запас RAM ----
+
+
+def _origin_url(repo_root: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (result.stdout or "").strip() or None
+
+
+def _github_repo(repo_root: Path) -> str | None:
+    """OWNER/REPO из origin, только github.com: у зеркал канала сборок нет."""
+    url = _origin_url(repo_root)
+    if not url:
+        return None
+    for prefix in ("https://github.com/", "ssh://git@github.com/", "git@github.com:"):
+        if url.startswith(prefix):
+            url = url.removeprefix(prefix)
+            break
+    else:
+        return None
+    url = url.removesuffix(".git").rstrip("/")
+    return url if url.count("/") == 1 and all(part for part in url.split("/")) else None
+
+
+def _http_status(url: str, *, timeout: float = FRONTEND_ARTIFACT_PROBE_TIMEOUT) -> int | None:
+    """HTTP-код HEAD-запроса; None — сеть/канал недоступны."""
+    request = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return int(getattr(response, "status", response.getcode()))
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def frontend_artifact_status(repo_root: Path, commit: str) -> dict[str, Any]:
+    """Готовый интерфейс канала frontend-builds: ready | missing | unavailable | unmanaged."""
+    repo = _github_repo(repo_root)
+    if not repo:
+        return {"status": "unmanaged", "ready": False, "reason": "origin не на github.com — готовых сборок нет"}
+    base = (
+        f"https://github.com/{repo}/releases/download/{FRONTEND_BUILDS_CHANNEL}"
+        f"/adminpanelaz-frontend-{commit}.tar.gz"
+    )
+    code = _http_status(base)
+    if code == 404:
+        return {"status": "missing", "ready": False, "reason": f"готовой сборки для {commit[:12]} нет на GitHub"}
+    if code is None or not 200 <= code < 300:
+        return {"status": "unavailable", "ready": False, "reason": "GitHub-канал сборок интерфейса недоступен"}
+    sha_code = _http_status(f"{base}.sha256")
+    if sha_code is None or not 200 <= sha_code < 300:
+        return {"status": "missing", "ready": False, "reason": f"у сборки для {commit[:12]} нет .sha256"}
+    return {"status": "ready", "ready": True, "reason": f"готовая сборка для {commit[:12]} есть на GitHub"}
+
+
+def local_build_memory(
+    meminfo: Path = Path("/proc/meminfo"),
+    swaps: Path = Path("/proc/swaps"),
+) -> dict[str, Any]:
+    """RAM+swap сервера: risky=True, когда локальная сборка vite может упасть по памяти."""
+    try:
+        mem_total = 0
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total = int(line.split()[1])
+                break
+    except (OSError, ValueError, IndexError):
+        return {"risky": False, "mem_total_kb": None, "swap_total_kb": None}
+    swap_total = 0
+    try:
+        for line in swaps.read_text(encoding="utf-8").splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 3:
+                swap_total += int(parts[2])
+    except (OSError, ValueError):
+        swap_total = 0
+    return {
+        "risky": (mem_total + swap_total) < FRONTEND_MIN_TOTAL_KB,
+        "mem_total_kb": mem_total,
+        "swap_total_kb": swap_total,
+    }
+
+
+def update_frontend_preflight(
+    repo_root: Path,
+    *,
+    allow_local_build: bool = False,
+    fetch: bool = True,
+) -> dict[str, Any]:
+    """Проверка до git pull: есть ли готовый интерфейс для целевого коммита.
+
+    blocked=True — обновление начинать нельзя: на диске ещё ничего не изменено.
+    unmanaged (origin не на GitHub) сам по себе не блокирует: там сборка на сервере — единственный путь.
+    """
+    frontend = repo_root / "frontend"
+    if not (frontend / "package.json").is_file() or not (frontend / "dist").is_dir():
+        return {"blocked": False, "reason": "интерфейс здесь не собирается"}
+
+    from app.services.node_update import fetch_remote, resolve_update_ref, rev_parse
+
+    if not _origin_url(repo_root):
+        return {
+            "blocked": False,
+            "reason": "origin не настроен — проверка канала пропущена",
+            "artifact": {"status": "unmanaged", "ready": False, "reason": "origin не настроен"},
+        }
+    if fetch and not fetch_remote(repo_root):
+        return {"blocked": True, "reason": "git fetch не удался — обновление не начато"}
+    ref, ref_error = resolve_update_ref(repo_root)
+    if ref is None:
+        return {"blocked": True, "reason": ref_error or "не удалось определить ветку обновления"}
+    target = rev_parse(repo_root, ref)
+    if not target:
+        return {"blocked": True, "reason": f"не удалось определить коммит {ref}"}
+    if target == _git_head(repo_root):
+        reused = frontend_build_reused(repo_root)
+        if reused:
+            return {"blocked": False, "ready": True, "reason": reused, "commit": target}
+
+    artifact = frontend_artifact_status(repo_root, target)
+    memory = local_build_memory()
+    result: dict[str, Any] = {
+        "blocked": False,
+        "commit": target,
+        "artifact": artifact,
+        "local_build_risky": memory["risky"],
+        "memory": memory,
+        "reason": artifact["reason"],
+    }
+    if artifact["ready"]:
+        return result
+    if artifact["status"] == "unmanaged" or allow_local_build:
+        # Собирать придётся здесь: без Node.js панель осталась бы на новом коде со старым интерфейсом.
+        node_error = local_build_node_error()
+        if node_error:
+            result["blocked"] = True
+            result["reason"] = node_error
+        return result
+    result["blocked"] = True
+    if memory["risky"]:
+        result["reason"] = f"{artifact['reason']}; на сервере мало RAM/swap — сборка может упасть"
+    return result
+
+
+def _pending_update_path(repo_root: Path) -> Path:
+    # The console update clears the same file: panel_update_mark_finished in scripts/adminpanel-menu.sh.
+    return repo_root / ".runtime" / "update-pending"
+
+
+def update_incomplete(repo_root: Path) -> bool:
+    """The code was switched to a new commit, but dependencies or the interface were not updated."""
+    return _pending_update_path(repo_root).is_file()
+
+
+def _mark_update_pending(repo_root: Path) -> None:
+    marker = _pending_update_path(repo_root)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"{_git_head(repo_root)}\n", encoding="utf-8")
 
 
 def _restart_log_path(repo_root: Path) -> Path:
@@ -112,72 +417,17 @@ def _restart_log_path(repo_root: Path) -> Path:
     return repo_root / ".runtime" / "logs" / "update-restart.log"
 
 
-def _append_restart_log(log_path: Path, message: str) -> None:
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"[{stamp}] {message}\n")
-    except OSError:
-        pass
-
-
 def _systemd_unit_installed(unit: str = SYSTEMD_UNIT) -> bool:
-    try:
-        result = subprocess.run(
-            ["systemctl", "cat", unit],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-        )
-        return result.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
-        return False
+    return systemd_unit_installed(unit)
 
 
 def restart_controller(repo_root: Path) -> dict[str, Any]:
     """Restart controller after update via systemd."""
-    log_path = _restart_log_path(repo_root)
-
-    if not _systemd_unit_installed():
-        message = f"Unit {SYSTEMD_UNIT} не установлен — systemctl restart недоступен"
-        _append_restart_log(log_path, message)
-        return {"method": "none", "success": False, "output": "", "error": message}
-
-    try:
-        result = subprocess.run(
-            ["systemctl", "restart", SYSTEMD_UNIT],
-            capture_output=True,
-            text=True,
-            timeout=180.0,
-            check=False,
-        )
-        output = ((result.stdout or "") + (result.stderr or "")).strip()
-        success = result.returncode == 0
-        _append_restart_log(
-            log_path,
-            f"systemctl restart {SYSTEMD_UNIT}: rc={result.returncode}"
-            + (f" — {output}" if output else ""),
-        )
-        return {
-            "method": "systemd",
-            "success": success,
-            "output": output,
-            "error": None if success else output or f"systemctl restart {SYSTEMD_UNIT} failed",
-        }
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        _append_restart_log(log_path, f"systemctl restart {SYSTEMD_UNIT}: {exc}")
-        return {"method": "systemd", "success": False, "output": "", "error": str(exc)}
+    return systemd_restart(SYSTEMD_UNIT, _restart_log_path(repo_root))
 
 
 def schedule_controller_restart(repo_root: Path, *, delay_seconds: float = RESTART_DELAY_SECONDS) -> None:
-    def _restart() -> None:
-        restart_controller(repo_root)
-
-    timer = threading.Timer(delay_seconds, _restart)
-    timer.daemon = True
-    timer.start()
+    schedule_restart(SYSTEMD_UNIT, _restart_log_path(repo_root), delay_seconds)
 
 
 def _require_step(
@@ -203,8 +453,12 @@ def apply_controller_update(
     *,
     repo_root: Path | None = None,
     progress: ProgressCallback = None,
+    allow_local_build: bool = False,
 ) -> dict[str, Any]:
-    """Pull main, refresh deps, rebuild frontend, schedule panel restart."""
+    """Pull main, refresh deps, rebuild frontend, schedule panel restart.
+
+    allow_local_build=False — без готового интерфейса обновление не начинается (кроме зеркал без канала).
+    """
     repo_root = repo_root or resolve_repo_root()
     report = progress or _noop_progress
     output_parts: list[str] = []
@@ -222,6 +476,23 @@ def apply_controller_update(
             "detail": detail,
         }
 
+    report(5, "Обновление: проверка готового интерфейса…")
+    preflight = update_frontend_preflight(repo_root, allow_local_build=allow_local_build)
+    detail["preflight"] = preflight
+    if preflight.get("blocked"):
+        reason = str(preflight.get("reason") or "проверка сборки интерфейса не пройдена")
+        errors.append(reason)
+        output_parts.append(f"[preflight] {reason}")
+        return {
+            "success": False,
+            "message": "Обновление не начато",
+            "errors": errors,
+            "output": "\n\n".join(output_parts).strip(),
+            "restarting": False,
+            "detail": detail,
+        }
+    output_parts.append(f"[preflight] {preflight.get('reason') or 'проверка пройдена'}")
+
     report(10, "Обновление: git fetch / pull…")
     pull = git_pull(repo_root)
     detail["git_pull"] = pull
@@ -237,6 +508,7 @@ def apply_controller_update(
             "restarting": False,
             "detail": detail,
         }
+    _mark_update_pending(repo_root)
 
     report(25, "Обновление: каталоги данных…")
     ensure_backend_data_dirs(repo_root)
@@ -255,31 +527,53 @@ def apply_controller_update(
             "detail": detail,
         }
 
-    report(50, "Обновление: npm ci…")
-    npm_install = install_frontend_requirements(repo_root)
-    detail["npm_install"] = npm_install
-    if not _require_step(label="npm ci", result=npm_install, output_parts=output_parts, errors=errors):
-        return {
-            "success": False,
-            "message": "Обновление не выполнено",
-            "errors": errors,
-            "output": "\n\n".join(output_parts).strip(),
-            "restarting": False,
-            "detail": detail,
-        }
+    report(50, "Обновление: готовый интерфейс из GitHub…")
+    artifact = install_frontend_artifact(repo_root)
+    detail["frontend_artifact"] = artifact
+    if artifact.get("success"):
+        output_parts.append(f"[frontend] {artifact.get('output') or 'интерфейс уже собран'}")
+    else:
+        # Канала нет (нет сборки, не GitHub, нет сети) — прежняя сборка на сервере.
+        if artifact.get("output") or artifact.get("error"):
+            output_parts.append(f"[frontend] {artifact.get('output') or artifact.get('error')}")
+        if not allow_local_build and (preflight.get("artifact") or {}).get("status") != "unmanaged":
+            reason = str(artifact.get("error") or artifact.get("output") or "готового интерфейса нет")
+            errors.append(f"{reason}; сборка на сервере не разрешена")
+            return {
+                "success": False,
+                "message": "Обновление не выполнено",
+                "errors": errors,
+                "output": "\n\n".join(output_parts).strip(),
+                "restarting": False,
+                "detail": detail,
+            }
+        report(55, "Обновление: npm ci…")
+        npm_install = install_frontend_requirements(repo_root)
+        detail["npm_install"] = npm_install
+        if not _require_step(label="npm ci", result=npm_install, output_parts=output_parts, errors=errors):
+            return {
+                "success": False,
+                "message": "Обновление не выполнено",
+                "errors": errors,
+                "output": "\n\n".join(output_parts).strip(),
+                "restarting": False,
+                "detail": detail,
+            }
 
-    report(70, "Обновление: сборка frontend…")
-    npm_build = build_frontend(repo_root)
-    detail["npm_build"] = npm_build
-    if not _require_step(label="npm run build:all", result=npm_build, output_parts=output_parts, errors=errors):
-        return {
-            "success": False,
-            "message": "Обновление не выполнено",
-            "errors": errors,
-            "output": "\n\n".join(output_parts).strip(),
-            "restarting": False,
-            "detail": detail,
-        }
+        report(70, "Обновление: сборка frontend…")
+        npm_build = build_frontend(repo_root, allow_low_memory=allow_local_build)
+        detail["npm_build"] = npm_build
+        if not _require_step(label="npm run build:all", result=npm_build, output_parts=output_parts, errors=errors):
+            return {
+                "success": False,
+                "message": "Обновление не выполнено",
+                "errors": errors,
+                "output": "\n\n".join(output_parts).strip(),
+                "restarting": False,
+                "detail": detail,
+            }
+
+    _pending_update_path(repo_root).unlink(missing_ok=True)
 
     # Rewrite units before restart: a unit with legacy ExecStart=…/start.sh no longer boots.
     # Soft-fail: pull/build already succeeded; units on systemd-exec-*.sh restart fine without refresh.
@@ -315,8 +609,13 @@ def apply_controller_rebuild(
     *,
     repo_root: Path | None = None,
     progress: ProgressCallback = None,
+    allow_local_build: bool = False,
 ) -> dict[str, Any]:
-    """Rebuild frontend (npm run build:all) and schedule panel restart."""
+    """Переустановить интерфейс (готовый архив из GitHub, иначе npm run build:all) и перезапустить панель.
+
+    allow_local_build=False — на сервере с малым RAM/swap сборка не начинается: понятный отказ
+    вместо падения vite по памяти.
+    """
     repo_root = repo_root or resolve_repo_root()
     report = progress or _noop_progress
     output_parts: list[str] = []
@@ -334,28 +633,36 @@ def apply_controller_rebuild(
             "detail": detail,
         }
 
-    report(15, "Пересборка: сборка frontend…")
-    npm_build = build_frontend(repo_root)
-    detail["npm_build"] = npm_build
-    if not _require_step(label="npm run build:all", result=npm_build, output_parts=output_parts, errors=errors):
-        return {
-            "success": False,
-            "message": "Пересборка не выполнена",
-            "errors": errors,
-            "output": "\n\n".join(output_parts).strip(),
-            "restarting": False,
-            "detail": detail,
-        }
+    report(15, "Переустановка: готовый интерфейс из GitHub…")
+    artifact = install_frontend_artifact(repo_root, reuse_local=False)
+    detail["frontend_artifact"] = artifact
+    if artifact.get("success"):
+        output_parts.append(f"[frontend] {artifact.get('output') or 'интерфейс переустановлен из GitHub'}")
+    else:
+        if artifact.get("output") or artifact.get("error"):
+            output_parts.append(f"[frontend] {artifact.get('output') or artifact.get('error')} — сборка на сервере")
+        report(30, "Переустановка: сборка frontend…")
+        npm_build = build_frontend(repo_root, force=True, allow_low_memory=allow_local_build)
+        detail["npm_build"] = npm_build
+        if not _require_step(label="npm run build:all", result=npm_build, output_parts=output_parts, errors=errors):
+            return {
+                "success": False,
+                "message": "Пересборка не выполнена",
+                "errors": errors,
+                "output": "\n\n".join(output_parts).strip(),
+                "restarting": False,
+                "detail": detail,
+            }
 
     report(90, "Пересборка: перезапуск панели…")
     schedule_controller_restart(repo_root)
     restarting = True
     output_parts.append("[restart] Перезапуск adminpanelaz запланирован через несколько секунд")
 
-    report(100, "Пересборка завершена")
+    report(100, "Переустановка завершена")
     return {
         "success": True,
-        "message": "Frontend пересобран, панель перезапускается",
+        "message": "Интерфейс переустановлен, панель перезапускается",
         "errors": [],
         "output": "\n\n".join(output_parts).strip(),
         "restarting": restarting,

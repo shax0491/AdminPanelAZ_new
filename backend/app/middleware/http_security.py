@@ -12,42 +12,39 @@ from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
 from app.config import get_settings
-from app.services.panel_paths import expand_paths_for_access
+from app.services.panel_paths import strip_access_path
 
 settings = get_settings()
 
-NOINDEX_PATH_PREFIXES = expand_paths_for_access(
-    settings,
-    (
-        "/",
-        "/login",
-        "/settings",
-        "/routing",
-        "/antizapret",
-        "/server-monitor",
-        "/logs",
-        "/edit-files",
-        "/feature-disabled",
-        "/tg-mini",
-        "/api/public/qr-download/",
-        "/api/public/route-download/",
-        "/api/auth/",
-        "/api/ip-blocked",
-        "/ip-blocked",
-        "/api/",
-    ),
+# Portal pages and its assets/API live at the domain root regardless of ACCESS_PATH.
+_ROOT_NOINDEX_EXACT = frozenset({"/p", "/assets", "/robots.txt"})
+_ROOT_NOINDEX_PREFIXES = ("/p/", "/assets/", "/api/public/")
+# Panel paths in canonical form; matched after ACCESS_PATH is stripped.
+_PANEL_NOINDEX_PREFIXES = (
+    "/login",
+    "/settings",
+    "/routing",
+    "/antizapret",
+    "/server-monitor",
+    "/logs",
+    "/edit-files",
+    "/feature-disabled",
+    "/tg-mini",
+    "/ip-blocked",
+    "/api/",
 )
 
 
-def should_noindex_path(path: str) -> bool:
+def should_noindex_path(path: str, settings_override=None) -> bool:
     if not path:
         return False
-    normalized = path.rstrip("/") or "/"
-    for prefix in NOINDEX_PATH_PREFIXES:
-        p = prefix.rstrip("/") or "/"
-        if normalized == p or path.startswith(prefix):
-            return True
-    return False
+    if path in _ROOT_NOINDEX_EXACT or any(path.startswith(prefix) for prefix in _ROOT_NOINDEX_PREFIXES):
+        return True
+    canonical = strip_access_path(path, settings_override if settings_override is not None else settings)
+    normalized = canonical.rstrip("/") or "/"
+    if normalized == "/":
+        return True
+    return any(normalized == prefix.rstrip("/") or canonical.startswith(prefix) for prefix in _PANEL_NOINDEX_PREFIXES)
 
 
 def build_robots_txt() -> str:
@@ -81,15 +78,12 @@ def get_panel_branding(environ: Mapping[str, str] | None = None) -> dict[str, An
     from app.services.panel_publish_info import public_https_origin_url
 
     getter = environ if environ is not None else os.environ
-    domain = (getter.get("DOMAIN", "") or "").strip()
+    panel = get_settings()
+    domain = (panel.domain or "").strip()
     brand = (getter.get("PANEL_BRAND_NAME", "") or "").strip() or "Admin Panel"
     panel_base_url = None
     if domain:
-        try:
-            https_public_port = int((getter.get("HTTPS_PUBLIC_PORT", "") or "443").strip() or "443")
-        except ValueError:
-            https_public_port = 443
-        panel_base_url = public_https_origin_url(domain, https_public_port) or None
+        panel_base_url = public_https_origin_url(domain, panel.https_public_port) or None
     return {
         "panel_brand_name": brand,
         "panel_host": domain or None,
@@ -100,12 +94,7 @@ def get_panel_branding(environ: Mapping[str, str] | None = None) -> dict[str, An
 def build_security_txt(branding: Mapping[str, Any] | None = None) -> str:
     info = dict(branding or get_panel_branding())
     panel_url = info.get("panel_base_url") or "https://localhost"
-    return (
-        f"Contact: {panel_url}\n"
-        "Preferred-Languages: ru, en\n"
-        f"Canonical: {panel_url}\n"
-        "Policy: Private administration panel. Authorized access only. Not a bank or email login.\n"
-    )
+    return f"Contact: {panel_url}\n"
 
 
 def is_tg_mini_path(path: str) -> bool:
@@ -192,10 +181,9 @@ class HttpSecurityMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def _is_secure(request: Request) -> bool:
-        if request.url.scheme == "https":
-            return True
-        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        return proto == "https"
+        from app.services.ip_restriction import request_is_https
+
+        return request_is_https(request)
 
     @staticmethod
     def _apply_headers(response: Response, settings, path: str, request: Request) -> None:

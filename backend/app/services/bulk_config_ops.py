@@ -11,22 +11,21 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import SessionLocal
-from app.models import User, VpnConfig, VpnType
-from app.services.access_policy import AccessPolicyService, forget_deleted_openvpn_client
+from app.models import Node, User, VpnConfig, VpnType
+from app.services.access_policy import policy_service_for_node, reapply_wireguard_blocks
 from app.services.admin_notify import admin_notify_service
 from app.services.background_tasks import background_task_service
-from app.services.client_portal import cleanup_deleted_client_records, revoke_client_portal_links
+from app.services.client_portal import revoke_client_portal_links
+from app.services.config_provisioning import deprovision_config
 from app.services.config_tags import resolve_config_ids_by_tags
-from app.services.node_manager import get_active_adapter, get_active_node, get_node_antizapret_path
+from app.services.node_manager import get_active_node, get_adapter_for_node
 from app.services.node_sync.client_sync import (
     enqueue_maybe_replicate_cert_renew,
-    enqueue_maybe_replicate_delete,
     maybe_replicate_config_metadata,
-    purge_ha_shadow_configs,
 )
 from app.services.node_sync.policy_sync import maybe_replicate_policy_op
-from app.services.node_sync.groups import find_sync_group_for_primary, require_ha_primary_for_client_ops
-from app.services.openvpn_cert import refresh_config_cert_expiry
+from app.services.node_sync.groups import require_ha_primary_for_client_ops
+from app.services.openvpn_cert import refresh_config_cert_expiry, revoke_superseded_client_certs
 from app.services.openvpn_profile_repair import finalize_openvpn_profiles_after_add
 from app.services.profile_delivery import load_node_remote_hosts
 
@@ -64,6 +63,33 @@ def _maybe_replicate_bulk_policy(
     )
 
 
+_BULK_DELETE_NAMES_SHOWN = 10
+
+
+def _notify_bulk_delete(node_id: int, names: list[str], *, actor_username: str) -> None:
+    """Одно уведомление на всю операцию вместо сообщения о каждом клиенте."""
+    target = ", ".join(names[:_BULK_DELETE_NAMES_SHOWN])
+    if len(names) > _BULK_DELETE_NAMES_SHOWN:
+        target += f" и ещё {len(names) - _BULK_DELETE_NAMES_SHOWN}"
+    if len(names) > 1:
+        target = f"{len(names)} шт.: {target}"
+    db = SessionLocal()
+    try:
+        node = db.get(Node, node_id)
+        admin_notify_service.send_config_delete(
+            db,
+            actor_username=actor_username,
+            target_name=target,
+            target_type="",
+            node_id=node_id,
+            node_name=node.name if node is not None else None,
+        )
+    except Exception as exc:  # noqa: BLE001 - клиенты уже удалены, сбой уведомления не меняет итог
+        logger.warning("bulk delete notification failed: %s", exc)
+    finally:
+        db.close()
+
+
 def _run_single_op(
     *,
     operation: str,
@@ -83,37 +109,59 @@ def _run_single_op(
         )
         if not config:
             return {"config_id": config_id, "ok": False, "error": "not found"}
+        node = db.get(Node, node_id)
+        if node is None:
+            return {"config_id": config_id, "ok": False, "error": "узел конфигурации не найден"}
 
-        adapter = get_active_adapter(db)
-        svc = AccessPolicyService(
-            db,
-            antizapret_path=get_node_antizapret_path(db),
-            node_id=node_id,
-            adapter=adapter,
-        )
         name = config.client_name
 
-        if operation == "block_temp":
-            if config.vpn_type == VpnType.openvpn:
-                svc.openvpn_temp_block(name, block_days, actor=actor_username)
-            elif config.vpn_type == VpnType.amneziawg2:
-                svc.awg2_temp_block(name, block_days, actor=actor_username)
+        if operation == "change_owner":
+            if owner_id is None:
+                return {"config_id": config_id, "ok": False, "error": "owner_id required"}
+            owner = db.query(User).filter(User.id == owner_id).first()
+            if not owner:
+                return {"config_id": config_id, "ok": False, "error": "владелец не найден"}
+            previous_owner_id = config.owner_id
+            config.owner_id = owner_id
+            if previous_owner_id != owner_id:
+                revoke_client_portal_links(db, node_id=config.node_id, client_name=config.client_name)
+            db.commit()
+            maybe_replicate_config_metadata(db, node_id=node_id, primary_config=config)
+            return {"config_id": config_id, "client_name": name, "ok": True}
+
+        adapter = get_adapter_for_node(node)
+
+        if operation in _BULK_POLICY_OPS:
+            svc = policy_service_for_node(db, node, adapter=adapter)
+            if operation == "block_temp":
+                if config.vpn_type == VpnType.openvpn:
+                    svc.openvpn_temp_block(name, block_days, actor=actor_username)
+                elif config.vpn_type == VpnType.amneziawg2:
+                    svc.awg2_temp_block(name, block_days, actor=actor_username)
+                else:
+                    svc.wg_temp_block(name, block_days, actor=actor_username)
+            elif operation == "block_perm":
+                if config.vpn_type == VpnType.openvpn:
+                    svc.openvpn_permanent_block(name, actor=actor_username)
+                elif config.vpn_type == VpnType.amneziawg2:
+                    svc.awg2_permanent_block(name, actor=actor_username)
+                else:
+                    svc.wg_permanent_block(name, actor=actor_username)
             else:
-                svc.wg_temp_block(name, block_days, actor=actor_username)
-        elif operation == "block_perm":
-            if config.vpn_type == VpnType.openvpn:
-                svc.openvpn_permanent_block(name, actor=actor_username)
-            elif config.vpn_type == VpnType.amneziawg2:
-                svc.awg2_permanent_block(name, actor=actor_username)
-            else:
-                svc.wg_permanent_block(name, actor=actor_username)
-        elif operation == "unblock":
-            if config.vpn_type == VpnType.openvpn:
-                svc.openvpn_unblock(name, actor=actor_username)
-            elif config.vpn_type == VpnType.amneziawg2:
-                svc.awg2_unblock(name, actor=actor_username)
-            else:
-                svc.wg_unblock(name, actor=actor_username)
+                if config.vpn_type == VpnType.openvpn:
+                    svc.openvpn_unblock(name, actor=actor_username)
+                elif config.vpn_type == VpnType.amneziawg2:
+                    svc.awg2_unblock(name, actor=actor_username)
+                else:
+                    svc.wg_unblock(name, actor=actor_username)
+            _maybe_replicate_bulk_policy(
+                db,
+                node_id=node_id,
+                config=config,
+                operation=operation,
+                block_days=block_days,
+                actor_username=actor_username,
+            )
         elif operation == "renew_cert":
             if config.vpn_type != VpnType.openvpn:
                 return {"config_id": config_id, "ok": False, "error": "not openvpn"}
@@ -126,6 +174,8 @@ def _run_single_op(
             config.cert_expire_days = renew_cert_days
             refresh_config_cert_expiry(config, adapter)
             db.commit()
+            # Before replication: HA replicas copy the primary PKI, CRL included.
+            renew_warning = revoke_superseded_client_certs(adapter, name)
             enqueue_maybe_replicate_cert_renew(
                 db,
                 node_id=node_id,
@@ -133,59 +183,18 @@ def _run_single_op(
                 cert_expire_days=renew_cert_days,
                 created_by_username=actor_username,
             )
-        elif operation == "change_owner":
-            if owner_id is None:
-                return {"config_id": config_id, "ok": False, "error": "owner_id required"}
-            owner = db.query(User).filter(User.id == owner_id).first()
-            if not owner:
-                return {"config_id": config_id, "ok": False, "error": "владелец не найден"}
-            previous_owner_id = config.owner_id
-            config.owner_id = owner_id
-            if previous_owner_id != owner_id:
-                revoke_client_portal_links(db, node_id=config.node_id, client_name=config.client_name)
-            db.commit()
-            maybe_replicate_config_metadata(db, node_id=node_id, primary_config=config)
+            if renew_warning:
+                return {"config_id": config_id, "client_name": name, "ok": True, "warning": renew_warning}
         elif operation == "delete":
-            if config.vpn_type == VpnType.openvpn:
-                adapter.delete_openvpn_client(name)
-                forget_deleted_openvpn_client(db, adapter, node_id=node_id, client_name=name)
-            elif config.vpn_type == VpnType.amneziawg2:
-                adapter.awg2_delete_client(name)
-            else:
-                adapter.delete_wireguard_client(name)
-            node = get_active_node(db)
-            sync_group = find_sync_group_for_primary(db, node.id)
-            if sync_group:
-                enqueue_maybe_replicate_delete(
-                    db,
-                    node_id=node.id,
-                    primary_config=config,
-                    created_by_username=actor_username,
-                )
-            purge_ha_shadow_configs(db, config.id)
-            admin_notify_service.send_config_delete(
+            deprovision_config(
                 db,
+                config=config,
                 actor_username=actor_username,
-                target_name=name,
-                target_type=config.vpn_type.value,
-                node_id=node.id,
-                node_name=node.name,
+                notify=False,
+                reapply_blocks=False,
             )
-            db.query(VpnConfig).filter(VpnConfig.id == config.id).delete(synchronize_session=False)
-            cleanup_deleted_client_records(db, config)
-            db.commit()
         else:
             return {"config_id": config_id, "ok": False, "error": f"unknown op {operation}"}
-
-        if operation in _BULK_POLICY_OPS:
-            _maybe_replicate_bulk_policy(
-                db,
-                node_id=node_id,
-                config=config,
-                operation=operation,
-                block_days=block_days,
-                actor_username=actor_username,
-            )
 
         return {"config_id": config_id, "client_name": name, "ok": True}
     except Exception as exc:
@@ -196,11 +205,25 @@ def _run_single_op(
         db.close()
 
 
+def _reapply_blocks_after_bulk(node_id: int) -> None:
+    """One re-block per operation: deleting WireGuard clients returns blocked peers to the interface."""
+    db = SessionLocal()
+    try:
+        node = db.get(Node, node_id)
+        if node is not None:
+            reapply_wireguard_blocks(db, node, get_adapter_for_node(node))
+    except Exception as exc:  # noqa: BLE001 - the operation itself is done; the periodic policy sync retries
+        logger.warning("WireGuard blocks were not re-applied on node %s: %s", node_id, exc)
+    finally:
+        db.close()
+
+
 def run_bulk_config_op(
     *,
     operation: str,
     config_ids: list[int],
     tag_ids: list[int],
+    node_id: int,
     block_days: int,
     renew_cert_days: int,
     owner_id: int | None,
@@ -209,8 +232,7 @@ def run_bulk_config_op(
 ) -> dict[str, Any]:
     db = SessionLocal()
     try:
-        node = get_active_node(db)
-        targets = resolve_config_ids_by_tags(db, node.id, tag_ids, base_config_ids=config_ids)
+        targets = resolve_config_ids_by_tags(db, node_id, tag_ids, base_config_ids=config_ids)
     finally:
         db.close()
 
@@ -232,7 +254,7 @@ def run_bulk_config_op(
                 _run_single_op,
                 operation=operation,
                 config_id=cid,
-                node_id=node.id,
+                node_id=node_id,
                 block_days=block_days,
                 renew_cert_days=renew_cert_days,
                 owner_id=owner_id,
@@ -256,6 +278,12 @@ def run_bulk_config_op(
                 pct = int(done * 100 / total)
                 progress_updater(pct, f"{label} ({done}/{total})")
 
+    if operation == "delete":
+        _reapply_blocks_after_bulk(node_id)
+        deleted = sorted(str(item["client_name"]) for item in succeeded)
+        if deleted:
+            _notify_bulk_delete(node_id, deleted, actor_username=actor_username)
+
     summary = {
         "operation": operation,
         "total": total,
@@ -263,6 +291,9 @@ def run_bulk_config_op(
         "failed": failed,
     }
     msg = f"Обработано {len(succeeded)}/{total}, ошибок: {len(failed)}"
+    warnings = [result["warning"] for result in succeeded if result.get("warning")]
+    if warnings:
+        msg += f"; предупреждений: {len(warnings)} ({warnings[0]})"
     return {
         "message": msg,
         "output": json.dumps(summary, ensure_ascii=False),
@@ -298,22 +329,27 @@ def enqueue_bulk_config_op(
         "change_owner": "Массовая смена владельца",
     }
 
+    # The task outlives the request session, so it must not touch ORM objects.
+    node_id = node.id
+    actor_username = actor.username
+
     def task_callable(progress_updater=None):
         return run_bulk_config_op(
             operation=operation,
             config_ids=config_ids,
             tag_ids=tag_ids,
+            node_id=node_id,
             block_days=block_days,
             renew_cert_days=renew_cert_days,
             owner_id=owner_id,
-            actor_username=actor.username,
+            actor_username=actor_username,
             progress_updater=progress_updater,
         )
 
     task = background_task_service.enqueue_background_task(
         "config_bulk_op",
         task_callable,
-        created_by_username=actor.username,
+        created_by_username=actor_username,
         queued_message=f"{op_labels.get(operation, operation)}: {len(targets)} конфиг.",
     )
     return task.id

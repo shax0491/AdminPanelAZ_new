@@ -62,6 +62,9 @@ def _enqueue_ha_awg2_from_active(db: Session, *, username: str | None = None) ->
 
 
 def _map_awg2_exc(exc: Exception) -> HTTPException:
+    # Ошибки узла уже типизированы node_link_errors (502/503/504/401 + {code,message,hint}).
+    if isinstance(exc, HTTPException):
+        return exc
     if isinstance(exc, Awg2NotInstalledError):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     if isinstance(exc, Awg2ClientNotFoundError):

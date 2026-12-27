@@ -1,7 +1,5 @@
-import asyncio
 import json
 import logging
-import math
 import secrets
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -10,15 +8,16 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, true
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, get_password_hash, require_admin, tg_mini_token_allowed
 from app.config import get_settings
-from app.database import SessionLocal, get_db
+from app.database import get_db
 from app.models import (
     BackgroundTask,
     Node,
+    NodeStatus,
     TrafficSessionState,
     User,
     UserAccessRequest,
@@ -27,7 +26,6 @@ from app.models import (
     UserRole,
     VpnConfig,
     VpnType,
-    UserTrafficSample,
     UserTrafficStatProtocol,
 )
 from app.schemas import (
@@ -44,6 +42,7 @@ from app.schemas import (
     BulkUsersRequest,
     BulkUsersResult,
     ConfigAccessOpRequest,
+    DeleteUserResponse,
     GraceHoldView,
     MessageResponse,
     PresetCreate,
@@ -53,6 +52,7 @@ from app.schemas import (
     ProvisionPlanResponse,
     ProvisioningConfig,
     RejectRequest,
+    TelegramLinkedUser,
     TelegramLinkCodeResponse,
     UserConfigAccessResponse,
     UserConfigAccessUpdate,
@@ -62,7 +62,6 @@ from app.schemas import (
     UserFromExistingResponse,
     UserProvisionedCreate,
     UserProvisionedResponse,
-    UserProvisioningApply,
     UserProvisioningCard,
     UserProvisioningDesired,
     UserProvisioningSuggested,
@@ -73,8 +72,6 @@ from app.schemas import (
     UserResponse,
     UserStatsResponse,
     UserSuspendRequest,
-    UserTrafficStatRow,
-    UserTrafficTotals,
     UserUpdate,
 )
 from app.services.action_log import log_action
@@ -90,6 +87,7 @@ from app.services.bulk_user_nodes import (
     build_bulk_nodes_preview,
     enqueue_bulk_user_nodes,
 )
+from app.services.user_provisioning import USER_DELETE_CLEANUP_TASK_TYPE
 from app.services.client_names import (
     assert_client_base_name_valid,
     assert_name_not_reserved_by_other_user,
@@ -97,7 +95,7 @@ from app.services.client_names import (
     parse_plan_indexes,
 )
 from app.services.client_portal import revoke_creator_portal_links
-from app.services.config_access import get_user_config_grants, set_user_config_access
+from app.services.config_access import get_user_config_grants, is_config_owner, set_user_config_access
 from app.services.feature_guards import get_feature_service, module_disabled_message
 from app.services.user_access_requests import (
     cooldown_hours,
@@ -106,37 +104,41 @@ from app.services.user_access_requests import (
     set_cooldown_hours,
     AlreadyDecided,
     TelegramAlreadyBound,
-    approve_request,
-    backfill_missing_request_profiles,
+    decide_access_request,
     delete_user_write_archive,
-    reject_request,
-    sync_admin_request_messages,
+    expire_stale_pending_requests,
+    refresh_expired_request_cards,
+    schedule_request_profile_backfill,
 )
-from app.services import telegram_api
 from app.services.telegram import send_tg_message
 from app.services.request_receipt_preview import ReceiptDecodeError, get_cached_or_build_preview
 from app.services.ip_restriction import ip_restriction_service
-from app.services.notify_time import get_client_timezone_from_request
+from app.services.notify_time import effective_user_timezone, get_client_timezone_from_request
 from app.services.node_manager import get_adapter_for_node, node_metadata_dict
 from app.services.node_sync.groups import require_ha_primary_for_client_ops
 from app.services.config_provisioning import deprovision_config
-from app.services.traffic.ha_aggregate import resolve_traffic_scope
-from app.services.user_blocks import apply_user_block, lift_user_block
+from app.services.traffic.user_stats import collect_user_traffic
+from app.services.node_sync.policy_sync import maybe_replicate_policy_op
+from app.services.user_blocks import apply_user_block, format_user_block_warning, lift_user_block
 from app.services.user_config_summary import owned_configs_summaries, summarize_owned_configs
-from app.services.profile_delivery import load_node_remote_hosts, read_profile_file_for_delivery
+from app.services.profile_delivery import load_node_remote_hosts, read_profile_files_for_delivery
 from app.services.profile_download_name import build_profile_download_filename, enrich_profile_files
 from app.services.file_download import attachment_response
 from app.services.provisioning_presets import create_preset, delete_preset, list_presets, update_preset
-from app.services.qr_generator import generate_qr_png, prefers_download_link_qr
 from app.services.telegram_link import create_link_code
-from app.services.user_identity_conflict import pending_deletion_conflict as _pending_deletion_conflict
+from app.services.user_identity_conflict import (
+    assert_telegram_id_available,
+    pending_deletion_conflict as _pending_deletion_conflict,
+)
 from app.services.user_provisioning import (
     TASK_TYPE,
+    _protocol_feature_enabled,
     apply_users_list_filters,
     compute_plan,
     enqueue_user_delete_cleanup,
     enqueue_user_provision,
     is_in_plan_config,
+    plan_name_count,
     prefill_for_unmanaged,
     purge_user_before_delete,
     recompute_provision_state,
@@ -144,6 +146,7 @@ from app.services.user_provisioning import (
     validate_plan_nodes,
 )
 from app.routers.configs import _qr_download_service, _require_profile_path_allowed
+from app.services.qr_generator import generate_qr_png, prefers_download_link_qr
 from app.services.admin_bootstrap import (
     scrub_admin_bootstrap_secret_from_env,
     should_scrub_env_after_password_change,
@@ -157,6 +160,7 @@ from app.services.unlock_codes import revoke_user_bound_unlock_codes
 from app.services.user_subscription import (
     get_user_access_until,
     normalize_access_until,
+    resolve_access_until_input,
     set_user_access_until,
 )
 from app.services.vpn_profile_visibility import (
@@ -188,6 +192,13 @@ def _validate_protocols(protocols: list[str]) -> list[str]:
     for proto in protocols:
         if proto not in allowed:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Протокол «{proto}» не поддерживается")
+    feature = get_feature_service()
+    disabled = [proto for proto in protocols if not _protocol_feature_enabled(feature, proto)]
+    if disabled:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"Протокол «{disabled[0]}» отключён администратором",
+        )
     return list(protocols)
 
 
@@ -325,7 +336,7 @@ def _resolve_op_config_and_node(db: Session, config: VpnConfig) -> tuple[VpnConf
     return config, node
 
 
-def _antizapret_path_for_node(db: Session, node: Node) -> Path:
+def _antizapret_path_for_node(node: Node) -> Path:
     meta = node_metadata_dict(node)
     raw = meta.get("antizapret_path")
     if raw:
@@ -338,10 +349,11 @@ def _set_user_traffic_limit(
 ) -> None:
     """Задать/снять лимит трафика пользователя.
 
-    ``None`` — снять лимит и поднять sticky-блок ``user_traffic_limit``.
+    ``None`` и ``0`` — снять лимит и поднять sticky-блок ``user_traffic_limit``.
     Первое назначение лимита стартует новое окно отсчёта (``traffic_counter_reset_at``).
     """
-    if value is None:
+    normalized = None if value is None or int(value) <= 0 else int(value)
+    if normalized is None:
         user.traffic_limit_bytes = None
         user.traffic_limit_blocked = False
         db.add(user)
@@ -351,7 +363,7 @@ def _set_user_traffic_limit(
         return
     if user.traffic_limit_bytes is None:
         user.traffic_counter_reset_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    user.traffic_limit_bytes = int(value)
+    user.traffic_limit_bytes = normalized
     db.add(user)
     db.commit()
 
@@ -431,13 +443,36 @@ def list_users(
     return users
 
 
+@router.get("/telegram-linked", response_model=list[TelegramLinkedUser])
+def list_telegram_linked_users(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Лёгкий список пользователей с Telegram ID: странице Telegram не нужен полный UserResponse."""
+    rows = (
+        db.query(User)
+        .filter(
+            User.is_active.is_(True),
+            User.telegram_id.isnot(None),
+            User.telegram_id != "",
+        )
+        .order_by(User.id)
+        .all()
+    )
+    return [
+        TelegramLinkedUser(id=row.id, username=row.username, role=row.role, telegram_id=row.telegram_id or "")
+        for row in rows
+        if (row.telegram_id or "").strip()
+    ]
+
+
 def _user_list_traffic(
     db: Session, users: list[User]
 ) -> tuple[dict[int, int], dict[int, datetime | None]]:
     """Потреблённый трафик и последняя активность для списка (только при traffic_sync)."""
     from sqlalchemy import func
 
-    from app.services.user_traffic_limit import user_consumed_bytes
+    from app.services.user_traffic_limit import users_consumed_bytes
 
     consumed: dict[int, int] = {}
     last_seen: dict[int, datetime | None] = {}
@@ -465,12 +500,11 @@ def _user_list_traffic(
             .all()
         )
         name_seen = {r[0]: r[1] for r in rows}
+    consumed = users_consumed_bytes(db, users, names_by_user)
     for u in users:
         names = names_by_user.get(u.id, set())
         if not names:
             continue
-        if u.traffic_limit_bytes and u.traffic_counter_reset_at:
-            consumed[u.id] = user_consumed_bytes(db, u)
         seen = [name_seen[n] for n in names if name_seen.get(n)]
         last_seen[u.id] = max(seen) if seen else None
     return consumed, last_seen
@@ -497,18 +531,15 @@ def _user_list_online(db: Session, users: list[User]) -> dict[int, bool]:
     if not all_names:
         return {}
     threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=5)
-    rows = (
-        db.query(TrafficSessionState.common_name)
-        .filter(
-            TrafficSessionState.common_name.in_(all_names),
-            TrafficSessionState.is_active.is_(True),
-            TrafficSessionState.last_seen_at.isnot(None),
-            TrafficSessionState.last_seen_at >= threshold,
+    # Few sessions are active but the history is long: read the active ones through the partial index
+    # (needs ``= 1`` and no filter by name) and match names here.
+    active_names = {
+        name
+        for name, last_seen_at in db.query(TrafficSessionState.common_name, TrafficSessionState.last_seen_at).filter(
+            TrafficSessionState.is_active == true()
         )
-        .distinct()
-        .all()
-    )
-    active_names = {row[0] for row in rows}
+        if last_seen_at is not None and last_seen_at >= threshold
+    }
     return {u.id: bool(names_by_user.get(u.id, set()) & active_names) for u in users}
 
 
@@ -522,7 +553,7 @@ def create_user(
     existing = db.query(User).filter(User.username == payload.username).first()
     if existing is not None:
         if existing.provision_state == "pending_deletion":
-            raise _pending_deletion_conflict(db, existing, admin, what="Имя пользователя")
+            raise _pending_deletion_conflict(existing, admin, what="Имя пользователя")
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Пользователь уже существует")
     validate_password(payload.password, username=payload.username)
     user = User(
@@ -568,10 +599,11 @@ def create_provisioned_user(
     admin: User = Depends(require_admin),
 ):
     """Создать абонента (role=user) с планом конфигов и сразу поставить задачу применения."""
+    _resolve_access_until_input(payload, admin)
     existing = db.query(User).filter(User.username == payload.username).first()
     if existing is not None:
         if existing.provision_state == "pending_deletion":
-            raise _pending_deletion_conflict(db, existing, admin, what="Имя пользователя")
+            raise _pending_deletion_conflict(existing, admin, what="Имя пользователя")
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Пользователь уже существует")
     if not payload.client_base_name:
         raise HTTPException(
@@ -584,7 +616,7 @@ def create_provisioned_user(
     taken = db.query(User).filter(func.lower(User.client_base_name) == base.lower()).first()
     if taken is not None:
         if taken.provision_state == "pending_deletion":
-            raise _pending_deletion_conflict(db, taken, admin, what="Базовое имя")
+            raise _pending_deletion_conflict(taken, admin, what="Базовое имя")
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             detail=f"Базовое имя уже используется пользователем {taken.username}",
@@ -597,6 +629,7 @@ def create_provisioned_user(
     nodes = validate_plan_nodes(db, payload.node_ids)
     protocols = _validate_protocols(payload.protocols)
     indexes = list(range(1, payload.config_count + 1))
+    _validate_config_quota_floor(payload.config_quota, len(indexes))
 
     if "amneziawg2" in protocols:
         from app.services.awg2 import assert_awg2_available_on_nodes
@@ -612,7 +645,10 @@ def create_provisioned_user(
                 detail="Пароль обязателен, когда вход в панель включён",
             )
         password = payload.password
-    validate_password(password, username=payload.username)
+    # A generated password is strong enough, but it may contain no digits at all.
+    if payload.password:
+        validate_password(password, username=payload.username)
+    assert_telegram_id_available(db, payload.telegram_id)
 
     user = User(
         username=payload.username,
@@ -625,6 +661,7 @@ def create_provisioned_user(
         access_until=payload.access_until,
         config_quota=payload.config_quota,
         telegram_id=(payload.telegram_id or "").strip() or None,
+        must_change_password=password_change_required_on_admin_set(db),
         provision_state="unmanaged",
     )
     db.add(user)
@@ -669,6 +706,7 @@ def create_user_from_existing_endpoint(
     """Создать абонента без VPN-провижининга, опционально привязав существующие primary-конфиги."""
     from app.services.config_ownership import create_user_from_existing as _create
 
+    _resolve_access_until_input(payload, admin)
     assigned_ids = list(dict.fromkeys(payload.config_ids))
     user = _create(db, payload=payload, actor=admin)
     if settings.audit_log_enabled:
@@ -719,7 +757,7 @@ def list_presets_endpoint(
 def create_preset_endpoint(
     payload: PresetCreate,
     db: Session = Depends(get_db),
-    _admin: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
     """Создать шаблон. При is_default флаг снимается со всех остальных."""
     if not get_feature_service().is_enabled("user_provisioning"):
@@ -727,7 +765,7 @@ def create_preset_endpoint(
             status.HTTP_403_FORBIDDEN,
             detail="Раздел «Предоставление доступа» отключён администратором.",
         )
-    return create_preset(
+    preset = create_preset(
         db,
         name=payload.name,
         node_ids=payload.node_ids,
@@ -738,6 +776,10 @@ def create_preset_endpoint(
         access_days=payload.access_days,
         is_default=payload.is_default,
     )
+    _audit_admin_action(
+        db, admin, "provisioning_preset_create", f"preset_id={preset.id}, name={preset.name}"
+    )
+    return preset
 
 
 @router.put("/presets/{preset_id}", response_model=PresetResponse)
@@ -745,7 +787,7 @@ def update_preset_endpoint(
     preset_id: int,
     payload: PresetUpdate,
     db: Session = Depends(get_db),
-    _admin: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
     """Обновить шаблон."""
     if not get_feature_service().is_enabled("user_provisioning"):
@@ -764,9 +806,13 @@ def update_preset_endpoint(
         traffic_limit_bytes=payload.traffic_limit_bytes,
         access_days=payload.access_days,
         is_default=payload.is_default,
+        fields_set=set(payload.model_fields_set),
     )
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Шаблон не найден")
+    _audit_admin_action(
+        db, admin, "provisioning_preset_update", f"preset_id={row.id}, name={row.name}"
+    )
     return row
 
 
@@ -774,7 +820,7 @@ def update_preset_endpoint(
 def delete_preset_endpoint(
     preset_id: int,
     db: Session = Depends(get_db),
-    _admin: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
     """Удалить шаблон."""
     if not get_feature_service().is_enabled("user_provisioning"):
@@ -784,6 +830,7 @@ def delete_preset_endpoint(
         )
     if not delete_preset(db, preset_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Шаблон не найден")
+    _audit_admin_action(db, admin, "provisioning_preset_delete", f"preset_id={preset_id}")
     return MessageResponse(message="Шаблон удалён")
 
 
@@ -793,52 +840,6 @@ def _require_provisioning() -> None:
             status.HTTP_403_FORBIDDEN,
             detail="Раздел «Предоставление доступа» отключён администратором.",
         )
-
-
-def _sync_request_messages_after_decide(
-    request: UserAccessRequest, *, admin_username: str, approved: bool
-) -> None:
-    """Task 11: после решения в веб-панели обновить карточки заявки в чатах админов.
-
-    В фоне: решение не должно ждать релей. Мёртвый узел в цепочке держал бы
-    HTTP-ответ и соединение с БД десятками секунд, а панель выглядела бы зависшей.
-    """
-    text = (
-        f"✅ Одобрено в веб-панели: {admin_username}"
-        if approved
-        else f"❌ Отклонено в веб-панели: {admin_username}"
-    )
-    request_id = request.id
-    try:
-        background_task_service.enqueue_background_task(
-            "access_request_card_sync",
-            lambda: _run_request_card_sync(request_id, text),
-            queued_message="Обновление карточки заявки…",
-        )
-    except Exception as exc:  # never fail a panel decision because of Telegram
-        logging.warning("telegram request cards sync enqueue failed: %s", exc)
-
-
-def _run_request_card_sync(request_id: int, text: str) -> dict[str, Any]:
-    """Фоновое обновление карточек заявки: своя сессия, свой event loop."""
-    db = SessionLocal()
-    try:
-        request = db.get(UserAccessRequest, request_id)
-        if request is None:
-            return {"skipped": "request_not_found"}
-        telegram_api.reset_bot_api_client_for_tests()
-        try:
-            asyncio.run(sync_admin_request_messages(db, request, text=text))
-        finally:
-            # Клиент httpx остался в уже закрытом цикле — без сброса следующий
-            # вызов Telegram падает с «Event loop is closed».
-            telegram_api.reset_bot_api_client_for_tests()
-        return {"ok": True}
-    except Exception as exc:  # never fail a panel decision because of Telegram
-        logging.warning("telegram request cards sync failed: %s", exc)
-        return {"error": str(exc)}
-    finally:
-        db.close()
 
 
 @router.get("/requests", response_model=list[AccessRequestResponse])
@@ -854,6 +855,8 @@ def list_access_requests(
 ):
     """Список заявок на предоставление доступа: фильтры, поиск и страницы."""
     _require_provisioning()
+    # Просроченные pending не должны выглядеть активными — сначала помечаем expired.
+    refresh_expired_request_cards(expire_stale_pending_requests(db))
     query = db.query(UserAccessRequest)
     if status:
         query = query.filter(UserAccessRequest.status == status)
@@ -873,11 +876,10 @@ def list_access_requests(
         query.order_by(UserAccessRequest.id.desc()).offset(offset).limit(limit).all()
     )
     # Старые заявки создавались без имени/@ника — дозаполняем из Telegram
-    # (best-effort, не чаще одного getChat на telegram_id в 10 минут).
-    backfill_missing_request_profiles(
-        db,
-        [row for row in rows if not row.telegram_name and not row.telegram_username],
-    )
+    # в фоновой задаче: GET не ждёт сеть и не держит сессию запроса.
+    missing = [row.id for row in rows if not row.telegram_name and not row.telegram_username]
+    if missing:
+        schedule_request_profile_backfill(missing)
     return [AccessRequestResponse.model_validate(row) for row in rows]
 
 
@@ -889,6 +891,7 @@ def count_access_requests(
     _admin: User = Depends(require_admin),
 ):
     """Сколько заявок с таким статусом — для бейджа и подписи кнопки."""
+    refresh_expired_request_cards(expire_stale_pending_requests(db))
     query = db.query(func.count(UserAccessRequest.id))
     if status:
         query = query.filter(UserAccessRequest.status == status)
@@ -912,9 +915,10 @@ def get_requests_cooldown(
 def put_requests_cooldown(
     body: CooldownSettingsUpdate,
     db: Session = Depends(get_db),
-    _: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
-    set_cooldown_hours(db, body.hours)
+    hours = set_cooldown_hours(db, body.hours)
+    _audit_admin_action(db, admin, "access_request_cooldown_update", f"hours={hours}")
     blocked, total = list_cooldown_blocked(db, limit=50, offset=0)
     return {"hours": cooldown_hours(db), "total": total, "blocked": blocked}
 
@@ -953,27 +957,54 @@ def approve_access_request(
 ):
     """Одобрить заявку (с шаблоном или ad-hoc планом). Условие pending→approved."""
     _require_provisioning()
+    _resolve_access_until_input(payload, admin)
     row = db.get(UserAccessRequest, request_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
     ad_hoc: dict[str, Any] | None = None
     if row.request_type == "new_user":
         if payload.preset_id is None:
+            if payload.config_ids is not None and not payload.config_ids:
+                # Явно выбран режим «без новых конфигов», но привязывать нечего.
+                # Иначе сервис уйдёт в проверку плана и ответит про узлы и протоколы.
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    detail="Выберите хотя бы один конфиг: абонент без конфигов не создаётся",
+                )
             ad_hoc = {
+                # Привязка готовых конфигов вместо выпуска новых: сервис по этому
+                # ключу пропускает требования узлов и протоколов (Fider #47).
+                "config_ids": payload.config_ids,
                 "node_ids": payload.node_ids or [],
                 "protocols": payload.protocols or [],
                 "config_count": payload.config_count,
                 "access_until": payload.access_until,
                 "traffic_limit_bytes": payload.traffic_limit_bytes,
                 "username": payload.username,
+                "client_base_name": payload.client_base_name,
+                "config_quota": payload.config_quota,
+                "panel_login_enabled": payload.panel_login_enabled,
+                "password": payload.password,
             }
-        elif payload.username or payload.access_until is not None:
-            # Поверх шаблона: логин и/или срок из формы одобрения.
-            ad_hoc = {}
+        else:
+            # Поверх шаблона: параметры из формы одобрения.
+            overrides: dict[str, Any] = {}
             if payload.username:
-                ad_hoc["username"] = payload.username
+                overrides["username"] = payload.username
             if payload.access_until is not None:
-                ad_hoc["access_until"] = payload.access_until
+                overrides["access_until"] = payload.access_until
+            for field in (
+                "client_base_name",
+                "config_quota",
+                "traffic_limit_bytes",
+                "panel_login_enabled",
+                "password",
+            ):
+                value = getattr(payload, field)
+                if value is not None:
+                    overrides[field] = value
+            if overrides:
+                ad_hoc = overrides
     elif row.request_type == "add_config":
         ad_hoc = {"count": payload.count}
     elif row.request_type == "extend_access":
@@ -995,13 +1026,19 @@ def approve_access_request(
                     status.HTTP_400_BAD_REQUEST,
                     detail="Дата продления должна быть позже текущего срока доступа",
                 )
-            # Сервис продлевает на целое число дней от max(сейчас, текущий срок).
-            ad_hoc = {"days": max(1, math.ceil(delta / 86400))}
+            # Явная дата из календаря — точный срок, без округления до суток.
+            ad_hoc = {"access_until": target}
         else:
             ad_hoc = {"days": payload.days}
     try:
-        decided = approve_request(
-            db, request_id=request_id, admin=admin, preset_id=payload.preset_id, ad_hoc=ad_hoc
+        decided = decide_access_request(
+            db,
+            request_id=request_id,
+            admin=admin,
+            approve=True,
+            preset_id=payload.preset_id,
+            ad_hoc=ad_hoc,
+            remote_addr=ip_restriction_service.get_client_ip(request),
         )
     except AlreadyDecided:
         raise HTTPException(
@@ -1023,16 +1060,6 @@ def approve_access_request(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc))
     if decided is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
-    if settings.audit_log_enabled:
-        log_action(
-            db,
-            action="access_request_approve",
-            user_id=admin.id,
-            username=admin.username,
-            remote_addr=ip_restriction_service.get_client_ip(request),
-            details=f"request_id={request_id}, type={row.request_type}",
-        )
-    _sync_request_messages_after_decide(decided, admin_username=admin.username, approved=True)
     return AccessRequestResponse.model_validate(decided)
 
 
@@ -1051,8 +1078,14 @@ def reject_access_request(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
     try:
-        decided = reject_request(
-            db, request_id=request_id, admin=admin, reason=payload.reason, ban=payload.ban
+        decided = decide_access_request(
+            db,
+            request_id=request_id,
+            admin=admin,
+            approve=False,
+            reason=payload.reason,
+            ban=payload.ban,
+            remote_addr=ip_restriction_service.get_client_ip(request),
         )
     except AlreadyDecided:
         raise HTTPException(
@@ -1063,16 +1096,6 @@ def reject_access_request(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc))
     if decided is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
-    if settings.audit_log_enabled:
-        log_action(
-            db,
-            action="access_request_reject",
-            user_id=admin.id,
-            username=admin.username,
-            remote_addr=ip_restriction_service.get_client_ip(request),
-            details=f"request_id={request_id}, ban={payload.ban}",
-        )
-    _sync_request_messages_after_decide(decided, admin_username=admin.username, approved=False)
     return AccessRequestResponse.model_validate(decided)
 
 
@@ -1269,6 +1292,12 @@ def _client_ip(request):
     return ip if isinstance(ip, str) else None
 
 
+def _audit_admin_action(db, admin: User, action: str, details: str) -> None:
+    """Запись в общий журнал по действию без целевого абонента (учитывает audit_log_enabled)."""
+    if settings.audit_log_enabled:
+        log_action(db, action=action, user_id=admin.id, username=admin.username, details=details)
+
+
 def _record_user_history(db, *, action, current_user, user, request, details=None):
     """Безусловная запись действия по абоненту (не зависит от audit_log_enabled)."""
     log_action(
@@ -1280,6 +1309,22 @@ def _record_user_history(db, *, action, current_user, user, request, details=Non
         details=details or f"target={user.username}",
         target_user_id=user.id,
     )
+
+
+_USER_HISTORY_FIELDS = (
+    "password",
+    "role",
+    "is_active",
+    "access_until",
+    "note",
+    "traffic_limit_bytes",
+    "config_quota",
+    "panel_login_enabled",
+    "telegram_id",
+    "can_create_configs",
+    "can_manage_configs",
+    "visible_vpn_profiles",
+)
 
 
 @router.get("/{user_id}/history", response_model=list[UserHistoryEntry])
@@ -1311,6 +1356,53 @@ def user_history(
     ]
 
 
+_ADMIN_ONLY_FIELD_RULES: tuple[tuple[str, bool, str], ...] = (
+    ("traffic_limit_bytes", True, "лимит трафика"),
+    ("role", False, "роль"),
+    ("is_active", False, "статус"),
+    ("panel_login_enabled", True, "вход в панель"),
+    ("access_until", True, "срок доступа"),
+    ("config_quota", True, "квоту"),
+    ("can_create_configs", False, "право создания конфигов"),
+    ("can_manage_configs", False, "право управления конфигами"),
+    ("visible_vpn_profiles", True, "видимость VPN-профилей"),
+    ("note", True, "заметку"),
+)
+
+
+def _resolve_access_until_input(payload: Any, actor: User) -> None:
+    """Bare `YYYY-MM-DD` from old clients → end of that day in the actor's panel timezone."""
+    payload.access_until = resolve_access_until_input(
+        payload.access_until, effective_user_timezone(actor)
+    )
+
+
+def _validate_config_quota_floor(config_quota: int | None, plan_names: int) -> None:
+    """A positive quota never goes below the plan size.
+
+    ``_migrate_config_quota_floor`` raises such values on every startup, so accepting
+    them here only meant the admin's setting was rewritten behind their back.
+    """
+    if config_quota is not None and 0 < config_quota < plan_names:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Квота конфигов не может быть меньше числа имён в плане ({plan_names})",
+        )
+
+
+def _reject_non_admin_field_changes(payload: UserUpdate, *, is_admin: bool) -> None:
+    """403 on admin-only fields; predicates match how each block below decides it was sent."""
+    if is_admin:
+        return
+    for field, by_presence, label in _ADMIN_ONLY_FIELD_RULES:
+        changed = field in payload.model_fields_set if by_presence else getattr(payload, field) is not None
+        if changed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Только администратор может менять {label}",
+            )
+
+
 @router.patch("/{user_id}", response_model=UserResponse)
 @tg_mini_token_allowed
 def update_user(
@@ -1324,6 +1416,7 @@ def update_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
 
+    requested_fields = set(payload.model_fields_set)
     is_admin = current_user.role == UserRole.admin
     if not is_admin and current_user.id != user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недостаточно прав")
@@ -1333,19 +1426,20 @@ def update_user(
             detail="Свой пароль меняется в настройках профиля с вводом текущего пароля",
         )
 
+    _reject_non_admin_field_changes(payload, is_admin=is_admin)
+    _resolve_access_until_input(payload, current_user)
+    if payload.config_quota is not None:
+        _validate_config_quota_floor(payload.config_quota, plan_name_count(user))
     old_telegram_id = user.telegram_id
     access_until_updated = False
     pending_access_until = None
     traffic_limit_requested = "traffic_limit_bytes" in payload.model_fields_set
 
     if traffic_limit_requested:
-        if not is_admin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Только администратор может менять лимит трафика",
-            )
-        if payload.traffic_limit_bytes is not None and not get_feature_service().is_enabled(
-            "traffic_sync"
+        if (
+            payload.traffic_limit_bytes is not None
+            and payload.traffic_limit_bytes > 0
+            and not get_feature_service().is_enabled("traffic_sync")
         ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1356,8 +1450,6 @@ def update_user(
             )
 
     if payload.role is not None:
-        if not is_admin:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Только администратор может менять роль")
         if user.role == UserRole.admin and payload.role != UserRole.admin:
             other_admins = (
                 db.query(User)
@@ -1381,30 +1473,30 @@ def update_user(
     if payload.theme is not None:
         user.theme = payload.theme
     if payload.is_active is not None:
-        if not is_admin:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Только администратор может менять статус")
+        if not payload.is_active and current_user.id == user.id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Нельзя отключить собственную учётную запись — попросите другого администратора",
+            )
         if user.is_active and not payload.is_active:
             invalidate_user_sessions(db, user, reason="disabled", commit=False)
             active_web_session_service.revoke_user_sessions(db, user.username, commit=False)
         user.is_active = payload.is_active
     if "panel_login_enabled" in payload.model_fields_set:
-        if not is_admin:
+        if (
+            payload.panel_login_enabled is False
+            and user.panel_login_enabled
+            and current_user.id == user.id
+        ):
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Только администратор может менять вход в панель",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Нельзя выключить собственный вход в панель — попросите другого администратора",
             )
         if payload.panel_login_enabled is False and user.panel_login_enabled:
-            # Existing access/refresh sessions stop working: token_version bumps all JWTs,
-            # revoke_user_sessions ends the active web sessions.
-            user.token_version = (user.token_version or 0) + 1
+            invalidate_user_sessions(db, user, reason="panel_login_disabled", commit=False)
             active_web_session_service.revoke_user_sessions(db, user.username, commit=False)
         user.panel_login_enabled = payload.panel_login_enabled
     if "access_until" in payload.model_fields_set:
-        if not is_admin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Только администратор может менять срок доступа",
-            )
         access_until_updated = True
         pending_access_until = payload.access_until
     if payload.password:
@@ -1450,41 +1542,19 @@ def update_user(
                 remote_addr=ip_restriction_service.get_client_ip(request),
                 details=f"target={user.username}",
             )
-    if payload.config_quota is not None:
-        if not is_admin:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Только администратор может менять квоту")
+    if "config_quota" in payload.model_fields_set:
         user.config_quota = payload.config_quota
     if payload.can_create_configs is not None:
-        if not is_admin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Только администратор может менять право создания конфигов",
-            )
         user.can_create_configs = payload.can_create_configs
     if payload.can_manage_configs is not None:
-        if not is_admin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Только администратор может менять право управления конфигами",
-            )
         user.can_manage_configs = payload.can_manage_configs
     if "visible_vpn_profiles" in payload.model_fields_set:
-        if not is_admin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Только администратор может менять видимость VPN-профилей",
-            )
         if payload.visible_vpn_profiles is None:
             user.visible_vpn_profiles = None
         else:
             normalized = normalize_policy(payload.visible_vpn_profiles, strict=True)
             user.visible_vpn_profiles = policy_to_json(normalized)
     if "note" in payload.model_fields_set:
-        if not is_admin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Только администратор может менять заметку",
-            )
         user.note = (payload.note or "").strip() or None
 
     cascade_warning: str | None = None
@@ -1517,17 +1587,25 @@ def update_user(
             new_telegram_id=user.telegram_id,
             username=user.username,
         )
-    if payload.password and should_scrub_env_after_password_change(user.username):
-        scrub_admin_bootstrap_secret_from_env()
     if (
-        payload.password
+        payload.telegram_id is not None
         or payload.role is not None
         or payload.is_active is not None
-        or access_until_updated
-        or "note" in payload.model_fields_set
-    ):
+    ) and user.telegram_id:
+        from app.services.telegram_bot_commands import resync_user_chat_commands_sync
+
+        resync_user_chat_commands_sync(db, user)
+    if payload.password and should_scrub_env_after_password_change(user.username):
+        scrub_admin_bootstrap_secret_from_env()
+    history_fields = [name for name in _USER_HISTORY_FIELDS if name in requested_fields]
+    if history_fields:
         _record_user_history(
-            db, action="user_update", current_user=current_user, user=user, request=request
+            db,
+            action="user_update",
+            current_user=current_user,
+            user=user,
+            request=request,
+            details=f"target={user.username}, fields={','.join(history_fields)}",
         )
     response = UserResponse.model_validate(user)
     if cascade_warning:
@@ -1560,7 +1638,7 @@ def suspend_user(
     user.suspend_reason = (payload.reason or "").strip() or None
     user.suspend_reason_visible = bool(payload.show_reason)
     db.commit()
-    apply_user_block(db, user, "user_suspended", actor=current_user.username)
+    block_result = apply_user_block(db, user, "user_suspended", actor=current_user.username)
     if payload.notify_telegram and user.telegram_id:
         bot_token = _get_setting(db, "telegram_bot_token")
         if bot_token:
@@ -1568,7 +1646,9 @@ def suspend_user(
     _record_user_history(
         db, action="user_suspend", current_user=current_user, user=user, request=request
     )
-    return UserResponse.model_validate(user)
+    response = UserResponse.model_validate(user)
+    response.access_cascade_warning = format_user_block_warning(block_result, action="block")
+    return response
 
 
 @router.post("/{user_id}/resume")
@@ -1592,7 +1672,7 @@ def resume_user(
     user.suspend_reason = None
     user.suspend_reason_visible = False
     db.commit()
-    lift_user_block(db, user, "user_suspended", actor=current_user.username)
+    block_result = lift_user_block(db, user, "user_suspended", actor=current_user.username)
     if payload.notify_telegram and user.telegram_id:
         bot_token = _get_setting(db, "telegram_bot_token")
         if bot_token:
@@ -1600,7 +1680,9 @@ def resume_user(
     _record_user_history(
         db, action="user_resume", current_user=current_user, user=user, request=request
     )
-    return UserResponse.model_validate(user)
+    response = UserResponse.model_validate(user)
+    response.access_cascade_warning = format_user_block_warning(block_result, action="lift")
+    return response
 
 
 @router.post("/{user_id}/extend")
@@ -1621,11 +1703,13 @@ def extend_user_access(
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
     new_until = compute_extended_access_until(get_user_access_until(user), payload.days)
-    set_user_access_until(db, user, new_until, actor=current_user.username)
+    _, cascade = set_user_access_until(db, user, new_until, actor=current_user.username)
     _record_user_history(
         db, action="user_extend", current_user=current_user, user=user, request=request
     )
-    return UserResponse.model_validate(user)
+    response = UserResponse.model_validate(user)
+    response.access_cascade_warning = (cascade or {}).get("warning")
+    return response
 
 
 @router.post("/{user_id}/traffic-counter/reset")
@@ -1656,29 +1740,6 @@ def reset_user_traffic_counter_endpoint(
         request=request,
     )
     return UserResponse.model_validate(user)
-
-
-@router.post("/{user_id}/grace-cleanup")
-def grace_cleanup_user(
-    user_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
-):
-    """Удалить все конфиги пользователя после grace; план (base/indexes) сохранить → pending."""
-    if not get_feature_service().is_enabled("user_provisioning"):
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, detail=module_disabled_message("user_provisioning")
-        )
-    from app.services.user_grace import run_grace_cleanup
-
-    user = db.get(User, user_id)
-    if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
-    result = run_grace_cleanup(db, user, actor=current_user)
-    _record_user_history(
-        db, action="user_grace_cleanup", current_user=current_user, user=user, request=None
-    )
-    return {"ok": True, **result}
 
 
 def _last_provision_task(db: Session, user_id: int) -> dict | None:
@@ -1883,25 +1944,10 @@ def update_provisioning(
     return UserProvisionedResponse(user=_user_summary(user, [n.id for n in nodes]), task_id=task.id)
 
 
-@router.post("/{user_id}/provisioning/apply", status_code=status.HTTP_202_ACCEPTED)
-def apply_provisioning(
-    user_id: int,
-    payload: UserProvisioningApply,
-    db: Session = Depends(get_db),
-    admin: User = Depends(require_admin),
-):
-    user = db.get(User, user_id)
-    if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
-    task = enqueue_user_provision(
-        db, user_id=user.id, actor_username=admin.username, confirm_deletions=payload.confirm_deletions
-    )
-    return {"task_id": task.id}
-
-
 @router.post("/{user_id}/provisioning/configs")
 def add_provisioning_config(
     user_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
@@ -1926,6 +1972,14 @@ def add_provisioning_config(
         db, user_id=user.id, actor_username=admin.username, confirm_deletions=False
     )
     db.refresh(user)
+    _record_user_history(
+        db,
+        action="user_provision_config_add",
+        current_user=admin,
+        user=user,
+        request=request,
+        details=f"target={user.username}, index={free}",
+    )
     assignments = db.query(UserNodeAssignment).filter_by(user_id=user.id).all()
     return {
         "index": free,
@@ -1938,6 +1992,7 @@ def add_provisioning_config(
 def remove_provisioning_config(
     user_id: int,
     index: int,
+    request: Request,
     confirm_deletions: bool = False,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
@@ -2000,6 +2055,14 @@ def remove_provisioning_config(
         confirm_deletions=confirm_deletions,
     )
     db.refresh(user)
+    _record_user_history(
+        db,
+        action="user_provision_config_remove",
+        current_user=admin,
+        user=user,
+        request=request,
+        details=f"target={user.username}, index={index}",
+    )
     assignments = db.query(UserNodeAssignment).filter_by(user_id=user.id).all()
     return UserProvisionedResponse(
         user=_user_summary(user, [row.node_id for row in assignments]), task_id=task.id
@@ -2028,16 +2091,25 @@ def config_download(
     config_id: int,
     path: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(get_current_user),
 ):
     """D2: скачать файл профиля с узла конфига."""
+    if not get_feature_service().is_enabled("qr_downloads"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=module_disabled_message("qr_downloads"),
+        )
     config = _get_owned_config(db, user_id, config_id)
+    if not is_config_owner(current_user, config):
+        # Тот же 404, что у соседнего маршрута «Ссылка» (client_portal: _assert_can_manage_client):
+        # не палим существование чужого id.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Конфигурация не найдена")
     op_config, node = _resolve_op_config_and_node(db, config)
     require_ha_primary_for_client_ops(db, node=node)
     adapter = get_adapter_for_node(node)
     _require_profile_path_allowed(db, current_user, op_config, path, adapter=adapter)
     hosts = load_node_remote_hosts(db, node.id)
-    content = read_profile_file_for_delivery(adapter, path, hosts)
+    content = read_profile_files_for_delivery(adapter, [path], hosts)[0]
     filename = build_profile_download_filename(op_config.client_name, path=path)
     return attachment_response(content, filename)
 
@@ -2058,7 +2130,7 @@ def config_qr(
     adapter = get_adapter_for_node(node)
     _require_profile_path_allowed(db, current_user, op_config, path, adapter=adapter)
     hosts = load_node_remote_hosts(db, node.id)
-    content = read_profile_file_for_delivery(adapter, path, hosts)
+    content = read_profile_files_for_delivery(adapter, [path], hosts)[0]
     if prefers_download_link_qr(path=path, content=content):
         link = _qr_download_service(db, request).create_token(
             file_path=path,
@@ -2084,6 +2156,9 @@ def config_qr(
     return Response(content=png, media_type="image/png", headers=headers)
 
 
+_CONFIG_ACCESS_POLICY_OPS = {"block_temp": "block_temp", "block_perm": "block_permanent", "unblock": "unblock"}
+
+
 @router.post("/{user_id}/configs/{config_id}/access")
 def config_access(
     user_id: int,
@@ -2100,7 +2175,7 @@ def config_access(
     adapter = get_adapter_for_node(node)
     service = AccessPolicyService(
         db,
-        antizapret_path=_antizapret_path_for_node(db, node),
+        antizapret_path=_antizapret_path_for_node(node),
         node_id=node.id,
         node_name=node.name,
         adapter=adapter,
@@ -2132,6 +2207,15 @@ def config_access(
             result = service.awg2_unblock(client_name, actor=actor)
     else:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Неизвестная операция доступа")
+    maybe_replicate_policy_op(
+        db,
+        node_id=node.id,
+        client_name=client_name,
+        vpn_type=op_config.vpn_type,
+        op=_CONFIG_ACCESS_POLICY_OPS[payload.op],  # type: ignore[arg-type]
+        actor=actor,
+        **({"days": payload.days} if payload.op == "block_temp" else {}),
+    )
     log_action(
         db,
         action=f"config_access_{payload.op}",
@@ -2151,16 +2235,22 @@ def config_delete(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
-    """D2: deprovision конфига; если в плане — provision_state = pending."""
+    """D2: deprovision конфига; если он в плане — ставим задачу провижининга."""
     config = _get_owned_config(db, user_id, config_id)
     op_config, node = _resolve_op_config_and_node(db, config)
     require_ha_primary_for_client_ops(db, node=node)
     user = db.get(User, user_id)
     plan_delete = is_in_plan_config(db, user, op_config)
-    deprovision_config(db, config=op_config, actor=current_user, notify=True, request=request)
+    deprovision_config(db, config=op_config, actor_username=current_user.username, notify=True, request=request)
     if plan_delete:
-        user.provision_state = "pending"
+        user.provision_state = recompute_provision_state(db, user)
         db.commit()
+        enqueue_user_provision(
+            db,
+            user_id=user.id,
+            actor_username=current_user.username,
+            confirm_deletions=False,
+        )
     return MessageResponse(message=f"Клиент '{op_config.client_name}' удалён")
 
 
@@ -2181,84 +2271,7 @@ def user_stats(
     until_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     since_utc = until_utc - timedelta(days=days)
 
-    totals = UserTrafficTotals()
-    rows: list[UserTrafficStatRow] = []
-    configs = (
-        db.query(VpnConfig)
-        .filter(VpnConfig.owner_id == user_id, VpnConfig.ha_primary_config_id.is_(None))
-        .order_by(VpnConfig.client_name, VpnConfig.node_id)
-        .all()
-    )
-    for config in configs:
-        scope = resolve_traffic_scope(db, config.node_id)
-        scope_ids = scope.node_ids
-        stats = (
-            db.query(UserTrafficStatProtocol)
-            .filter(
-                UserTrafficStatProtocol.node_id.in_(scope_ids),
-                UserTrafficStatProtocol.common_name == config.client_name,
-            )
-            .all()
-        )
-        rx = tx = rx_vpn = tx_vpn = rx_az = tx_az = sessions = 0
-        first_seen: datetime | None = None
-        last_seen: datetime | None = None
-        for row in stats:
-            rx += int(row.total_received or 0)
-            tx += int(row.total_sent or 0)
-            rx_vpn += int(row.total_received_vpn or 0)
-            tx_vpn += int(row.total_sent_vpn or 0)
-            rx_az += int(row.total_received_antizapret or 0)
-            tx_az += int(row.total_sent_antizapret or 0)
-            sessions += int(row.total_sessions or 0)
-            if row.first_seen_at is not None and (first_seen is None or row.first_seen_at < first_seen):
-                first_seen = row.first_seen_at
-            if row.last_seen_at is not None and (last_seen is None or row.last_seen_at > last_seen):
-                last_seen = row.last_seen_at
-        samples = (
-            db.query(UserTrafficSample)
-            .filter(
-                UserTrafficSample.node_id.in_(scope_ids),
-                UserTrafficSample.common_name == config.client_name,
-                UserTrafficSample.created_at >= since_utc,
-                UserTrafficSample.created_at < until_utc,
-            )
-            .all()
-        )
-        period_bytes = 0
-        daily: dict[str, int] = {}
-        for sample in samples:
-            period_bytes += int(sample.delta_received or 0) + int(sample.delta_sent or 0)
-            day = sample.created_at.date().isoformat()
-            daily[day] = daily.get(day, 0) + int(sample.delta_received or 0) + int(sample.delta_sent or 0)
-        rows.append(
-            UserTrafficStatRow(
-                node_id=config.node_id,
-                client_name=config.client_name,
-                vpn_type=config.vpn_type.value,
-                total_received=rx,
-                total_sent=tx,
-                total_bytes=rx + tx,
-                total_received_vpn=rx_vpn,
-                total_sent_vpn=tx_vpn,
-                total_received_antizapret=rx_az,
-                total_sent_antizapret=tx_az,
-                total_sessions=sessions,
-                period_bytes=period_bytes,
-                first_seen_at=first_seen,
-                last_seen_at=last_seen,
-                daily=[{"date": d, "bytes": b} for d, b in sorted(daily.items())],
-            )
-        )
-        totals.received += rx
-        totals.sent += tx
-        totals.received_vpn += rx_vpn
-        totals.sent_vpn += tx_vpn
-        totals.received_antizapret += rx_az
-        totals.sent_antizapret += tx_az
-        totals.sessions += sessions
-        totals.period_bytes += period_bytes
-    totals.bytes = totals.received + totals.sent
+    rows, totals = collect_user_traffic(db, user_id, since_utc=since_utc, until_utc=until_utc)
     return UserStatsResponse(user_id=user_id, period_days=days, rows=rows, totals=totals)
 
 
@@ -2292,8 +2305,9 @@ def get_user_config_access_endpoint(
 def put_user_config_access_endpoint(
     user_id: int,
     payload: UserConfigAccessUpdate,
+    request: Request,
     db: Session = Depends(get_db),
-    _: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -2304,13 +2318,83 @@ def put_user_config_access_endpoint(
             detail="Доп. доступ к клиентам доступен только для роли «Пользователь»",
         )
     set_user_config_access(db, user_id, payload.config_groups)
+    _record_user_history(
+        db,
+        action="user_config_access_update",
+        current_user=admin,
+        user=user,
+        request=request,
+        details=f"target={user.username}, groups={len(payload.config_groups)}",
+    )
     return MessageResponse(message="Доступ к клиентам обновлён")
 
 
-def _delete_user_core(db, user, current_user, request) -> tuple[str, bool]:
+def _delete_config_targets(db: Session, user: User) -> list[tuple[VpnConfig, Node]]:
+    """Owned primary-конфиги абонента и их узлы; отказ до изменений, если узел не готов."""
+    configs = (
+        db.query(VpnConfig)
+        .filter(VpnConfig.owner_id == user.id, VpnConfig.ha_primary_config_id.is_(None))
+        .order_by(VpnConfig.id)
+        .all()
+    )
+    targets: list[tuple[VpnConfig, Node]] = []
+    offline: list[str] = []
+    seen: set[int] = set()
+    for config in configs:
+        node = db.get(Node, config.node_id)
+        if node is None:
+            if config.node_id not in seen:
+                seen.add(config.node_id)
+                offline.append(f"#{config.node_id}")
+            continue
+        require_ha_primary_for_client_ops(db, node=node)
+        # Локальный узел — это сам хост панели: сетевой доступности у него нет.
+        if not node.is_local and node.status != NodeStatus.online:
+            if node.id not in seen:
+                seen.add(node.id)
+                offline.append(node.name)
+            continue
+        targets.append((config, node))
+    if offline:
+        names = "», «".join(offline)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "user_delete_nodes_offline",
+                "message": (
+                    f"Не удалось удалить конфиги: серверы недоступны — «{names}». "
+                    "Удаление отменено, ничего не изменено. Повторите, когда серверы будут "
+                    "доступны, или передайте конфиги администратору."
+                ),
+                "nodes": offline,
+            },
+        )
+    return targets
+
+
+def _deprovision_configs_before_delete(
+    db: Session, user: User, current_user: User, request: Request
+) -> int:
+    """Удалить клиентов абонента без плана на их узлах (как config_delete).
+
+    Сначала проверяются все узлы: офлайн или replica → отказ до любых изменений.
+    Возвращает число удалённых конфигов.
+    """
+    targets = _delete_config_targets(db, user)
+    for config, node in targets:
+        require_ha_primary_for_client_ops(db, node=node)
+        deprovision_config(db, config=config, actor_username=current_user.username, notify=False, request=request)
+    return len(targets)
+
+
+def _delete_user_core(db, user, current_user, request, *, delete_configs: bool = True) -> tuple[str, bool, int]:
     """Удалить абонента (без плана) или запустить фоновую очистку (с планом).
 
-    Возвращает (username, pending). История пишется с target_user_id.
+    ``delete_configs`` действует только для абонента без плана: True — удалить
+    owned primary-конфиги на их узлах, False — передать их удаляющему админу.
+    Семантику фоновой очистки (абонент с планом) флаг не меняет.
+
+    Возвращает (username, pending, removed_configs). История пишется с target_user_id.
     """
     if current_user.id == user.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя удалить себя")
@@ -2327,8 +2411,6 @@ def _delete_user_core(db, user, current_user, request) -> tuple[str, bool]:
             )
     deleted_username = user.username
     target_id = user.id
-    delete_user_write_archive(db, user)
-    revoke_user_bound_unlock_codes(db, user.id)
     active_provision = (
         db.query(BackgroundTask)
         .filter(
@@ -2347,6 +2429,12 @@ def _delete_user_core(db, user, current_user, request) -> tuple[str, bool]:
             },
         )
     has_plan = user_has_plan(user)
+    removed_configs = 0
+    # Сетевые вызовы до любых записей: отказ по offline/replica оставляет всё как было.
+    if not has_plan and delete_configs:
+        removed_configs = _deprovision_configs_before_delete(db, user, current_user, request)
+    delete_user_write_archive(db, user)
+    revoke_user_bound_unlock_codes(db, user.id)
     if user.role != UserRole.admin:
         revoke_creator_portal_links(db, user.id, keep_accessible=False)
         db.flush()
@@ -2362,7 +2450,8 @@ def _delete_user_core(db, user, current_user, request) -> tuple[str, bool]:
             username=current_user.username,
             remote_addr=remote_addr,
             details=f"deleted={deleted_username}",
-            # Пользователь уже удалён: FK users.id (PRAGMA foreign_keys=ON) не даст сослаться на него.
+            # target_user_id не пишем: абонента уже нет в users, а FK без ON DELETE
+            # отбил бы вставку и вернул 500 после фактического удаления (Fider #48).
             target_user_id=None,
         )
         admin_notify_service.send_user_delete(
@@ -2371,7 +2460,7 @@ def _delete_user_core(db, user, current_user, request) -> tuple[str, bool]:
             target_name=deleted_username,
             client_timezone=get_client_timezone_from_request(request),
         )
-        return deleted_username, False
+        return deleted_username, False, removed_configs
     user.provision_state = "pending_deletion"
     user.panel_login_enabled = False
     user.is_active = False
@@ -2380,7 +2469,7 @@ def _delete_user_core(db, user, current_user, request) -> tuple[str, bool]:
     invalidate_user_sessions(db, user, reason="deleted", commit=False)
     active_web_session_service.revoke_user_sessions(db, user.username, commit=False)
     db.commit()
-    enqueue_user_delete_cleanup(db, user_id=user.id, actor_username=current_user.username)
+    enqueue_user_delete_cleanup(user_id=user.id, actor_username=current_user.username)
     log_action(
         db,
         action="user_delete",
@@ -2396,23 +2485,52 @@ def _delete_user_core(db, user, current_user, request) -> tuple[str, bool]:
         target_name=deleted_username,
         client_timezone=get_client_timezone_from_request(request),
     )
-    return deleted_username, True
+    return deleted_username, True, 0
 
 
 def _suspend_notify_text(user: User) -> str:
     """Уведомление абоненту о приостановке: причина (если её можно показывать) и что делать."""
+    return _suspend_notify_text_for(user.suspend_reason, user.suspend_reason_visible)
+
+
+def _suspend_notify_text_for(reason: str | None, show_reason: bool) -> str:
     lines = ["Доступ приостановлен администратором."]
-    if user.suspend_reason_visible and user.suspend_reason:
-        lines.append(f"Причина: {user.suspend_reason}")
+    if show_reason and reason:
+        lines.append(f"Причина: {reason}")
     lines.append("Если это ошибка — напишите администратору.")
     return "\n".join(lines)
 
 
-def _apply_bulk_action(db, user, payload, current_user, request) -> None:
+def _bulk_action_notify_text(payload: BulkUsersRequest) -> str:
+    """Текст рассылки один на всю выборку: причина и флаг показа общие для операции."""
+    if payload.action == "suspend":
+        return _suspend_notify_text_for((payload.reason or "").strip() or None, payload.show_reason)
+    return "Доступ возобновлён."
+
+
+_BULK_DELETE_PHRASE = "УДАЛИТЬ"
+
+
+def _require_bulk_delete_confirmation(payload: BulkUsersRequest) -> None:
+    if (payload.confirm_phrase or "").strip() != _BULK_DELETE_PHRASE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Подтвердите удаление: введите слово «{_BULK_DELETE_PHRASE}». Обновите страницу, если поля нет.",
+        )
+    if payload.confirm_count != len(set(payload.user_ids)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Число абонентов в подтверждении не совпадает с выборкой — откройте окно удаления заново",
+        )
+
+
+def _apply_bulk_action(db, user, payload, current_user, request) -> str | None:
     action = payload.action
+    warning: str | None = None
     if action == "extend":
         new_until = compute_extended_access_until(get_user_access_until(user), payload.days or 0)
-        set_user_access_until(db, user, new_until, actor=current_user.username)
+        _, cascade = set_user_access_until(db, user, new_until, actor=current_user.username)
+        warning = (cascade or {}).get("warning")
     elif action == "suspend":
         if user.role == UserRole.admin:
             raise HTTPException(
@@ -2422,21 +2540,15 @@ def _apply_bulk_action(db, user, payload, current_user, request) -> None:
         user.suspend_reason = (payload.reason or "").strip() or None
         user.suspend_reason_visible = bool(payload.show_reason)
         db.commit()
-        apply_user_block(db, user, "user_suspended", actor=current_user.username)
-        if payload.notify_telegram and user.telegram_id:
-            bot_token = _get_setting(db, "telegram_bot_token")
-            if bot_token:
-                send_tg_message(bot_token, user.telegram_id, _suspend_notify_text(user))
+        block_result = apply_user_block(db, user, "user_suspended", actor=current_user.username)
+        warning = format_user_block_warning(block_result, action="block")
     elif action == "resume":
         user.suspended_at = None
         user.suspend_reason = None
         user.suspend_reason_visible = False
         db.commit()
-        lift_user_block(db, user, "user_suspended", actor=current_user.username)
-        if payload.notify_telegram and user.telegram_id:
-            bot_token = _get_setting(db, "telegram_bot_token")
-            if bot_token:
-                send_tg_message(bot_token, user.telegram_id, "Доступ возобновлён.")
+        block_result = lift_user_block(db, user, "user_suspended", actor=current_user.username)
+        warning = format_user_block_warning(block_result, action="lift")
     elif action == "set_traffic_limit":
         if not get_feature_service().is_enabled("traffic_sync"):
             raise HTTPException(
@@ -2454,10 +2566,11 @@ def _apply_bulk_action(db, user, payload, current_user, request) -> None:
         _set_user_traffic_limit(db, user, payload.traffic_limit_bytes, actor=current_user.username)
     elif action == "delete":
         _delete_user_core(db, user, current_user, request)
-        return  # удаление само пишет историю с target_user_id
+        return None  # удаление само пишет историю с target_user_id
     _record_user_history(
         db, action=f"user_bulk_{action}", current_user=current_user, user=user, request=request
     )
+    return warning
 
 
 @router.post("/bulk", response_model=BulkUsersResult)
@@ -2473,7 +2586,11 @@ def bulk_users(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, detail=module_disabled_message("user_provisioning")
         )
+    if payload.action == "delete":
+        _require_bulk_delete_confirmation(payload)
     failed: list[BulkUsersFailure] = []
+    warnings: list[str] = []
+    notify_ids: list[int] = []
     succeeded = 0
     for uid in payload.user_ids:
         user = db.get(User, uid)
@@ -2481,32 +2598,77 @@ def bulk_users(
             failed.append(BulkUsersFailure(user_id=uid, username="", error="Пользователь не найден"))
             continue
         try:
-            _apply_bulk_action(db, user, payload, current_user, request)
+            warning = _apply_bulk_action(db, user, payload, current_user, request)
             succeeded += 1
+            if (
+                payload.notify_telegram
+                and payload.action in ("suspend", "resume")
+                and (user.telegram_id or "").strip()
+            ):
+                notify_ids.append(user.id)
+            if warning:
+                warnings.append(f"{user.username}: {warning}")
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
             failed.append(BulkUsersFailure(user_id=uid, username=user.username, error=detail))
         except Exception as exc:  # noqa: BLE001 — не прерывать остальных
             logger.exception("bulk users action=%s user=%s failed", payload.action, user.id)
             failed.append(BulkUsersFailure(user_id=uid, username=user.username, error=str(exc)))
-    return BulkUsersResult(total=len(payload.user_ids), succeeded=succeeded, failed=failed)
+    # Одна фоновая рассылка на всю операцию: раньше на каждого абонента создавался
+    # отдельный демон-поток send_tg_message, а токен читался из БД в цикле.
+    notified = 0
+    notify_task_id: str | None = None
+    if notify_ids and get_feature_service().is_enabled("telegram"):
+        bot_token = _get_setting(db, "telegram_bot_token")
+        if bot_token:
+            notify_task_id = start_bulk_user_notify(
+                user_ids=notify_ids,
+                text=_bulk_action_notify_text(payload),
+                bot_token=bot_token,
+                actor_username=current_user.username,
+                add_signature=False,
+            )
+            notified = len(notify_ids)
+    return BulkUsersResult(
+        total=len(payload.user_ids),
+        succeeded=succeeded,
+        failed=failed,
+        warnings=warnings,
+        notified=notified,
+        notify_task_id=notify_task_id,
+    )
 
 
-@router.delete("/{user_id}", response_model=MessageResponse)
+@router.delete("/{user_id}", response_model=DeleteUserResponse)
 @tg_mini_token_allowed
 def delete_user(
     user_id: int,
     request: Request,
+    delete_configs: bool = Query(
+        default=True,
+        description="true — удалить VPN-конфиги абонента на их серверах (по умолчанию), false — передать их администратору",
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
-    _name, pending = _delete_user_core(db, user, current_user, request)
+    _name, pending, removed_configs = _delete_user_core(
+        db, user, current_user, request, delete_configs=delete_configs
+    )
     if pending:
+        task = background_task_service.find_active_task(
+            USER_DELETE_CLEANUP_TASK_TYPE, subject_key=f"user:{user_id}"
+        )
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
-            content={"message": "Удаление запущено"},
+            content={"message": "Удаление запущено", "task_id": task.id if task else None},
         )
-    return MessageResponse(message="Пользователь удалён")
+    if not delete_configs:
+        message = "Пользователь удалён, конфиги переданы вам"
+    elif removed_configs:
+        message = "Пользователь и его конфиги на серверах удалены"
+    else:
+        message = "Пользователь удалён"
+    return DeleteUserResponse(message=message)

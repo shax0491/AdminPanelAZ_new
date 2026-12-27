@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.models import BackgroundTask, Node, NodeSyncGroup
-from app.services.antizapret_params import ANTIZAPRET_PARAMS, filter_ha_replicable_settings, needs_antizapret_restart
+from app.services.antizapret_params import ANTIZAPRET_PARAMS, needs_antizapret_restart
 from app.services.antizapret_settings import VERIFIED_WRITE_TYPES, setting_write_mismatch_warnings
 from app.services.background_tasks import background_task_service
 from app.services.node_manager import get_adapter_for_node
@@ -22,36 +22,78 @@ def replicate_antizapret_settings(
     db: Session,
     group: NodeSyncGroup,
     updates: dict[str, Any],
+    *,
+    replica_ids: set[int] | None = None,
 ) -> ReplicateResult:
     """Replicate setup settings from primary to all HA group replicas."""
-    filtered = filter_ha_replicable_settings(updates)
     result = ReplicateResult(operation=ReplicateOperation.ANTIZAPRET_SETTINGS_PATCH)
 
     if not is_auto_sync_enabled(group):
         result.skipped = True
         return result
 
-    if not filtered:
+    if not updates:
         finalize_replicate_outcome(
             db,
             group,
             result,
-            payload={"updates": updates, "filtered_updates": filtered},
+            payload={"updates": updates, "filtered_updates": updates},
             set_synced_on_success=True,
         )
         return result
 
-    has_verified_keys = any(p["type"] in VERIFIED_WRITE_TYPES and p["key"] in filtered for p in ANTIZAPRET_PARAMS)
-    restart_replica = needs_antizapret_restart(filtered)
-    for replica_node in get_replica_nodes(db, group):
+    has_verified_keys = any(
+        (p["type"] in VERIFIED_WRITE_TYPES or p.get("verify_write")) and p["key"] in updates
+        for p in ANTIZAPRET_PARAMS
+    )
+    restart_replica = needs_antizapret_restart(updates)
+    subnets_changed = bool({"alternative_client_ip", "alternative_fake_ip"} & set(updates))
+    replica_nodes = get_replica_nodes(db, group)
+    if replica_ids is not None:
+        replica_nodes = [node for node in replica_nodes if node.id in replica_ids]
+    for replica_node in replica_nodes:
         try:
             adapter = get_adapter_for_node(replica_node)
-            written = adapter.update_antizapret_settings(filtered)
-            if restart_replica and written.get("changes"):
+            previous_subnets: dict[str, str] = {}
+            if subnets_changed:
+                try:
+                    before = adapter.get_antizapret_settings()
+                except Exception as exc:  # noqa: BLE001 — откат подсетей best-effort
+                    logger.warning("HA antizapret sync: cannot read subnets on %s: %s", replica_node.name, exc)
+                    before = {}
+                previous_subnets = {
+                    key: before[key]
+                    for key in ("alternative_client_ip", "alternative_fake_ip")
+                    if key in before
+                }
+            written = adapter.update_antizapret_settings(updates)
+            changed = bool(written.get("changes"))
+            if subnets_changed:
+                # kresd.conf/proxy.py/services.env setup.sh и update.sh не переписывают:
+                # сначала патчим файлы, иначе рестарт поднимет proxy.py со старым fake-пулом.
+                try:
+                    current = adapter.get_antizapret_settings()
+                    outcome = adapter.apply_client_subnets(
+                        alternative_client_ip=current.get("alternative_client_ip", "y") == "y",
+                        alternative_fake_ip=current.get("alternative_fake_ip", "y") == "y",
+                    )
+                except Exception:
+                    if previous_subnets:
+                        try:
+                            adapter.update_antizapret_settings(previous_subnets)
+                        except Exception as exc:  # noqa: BLE001 — откат best-effort
+                            logger.warning(
+                                "HA antizapret sync: subnet rollback failed on %s: %s",
+                                replica_node.name,
+                                exc,
+                            )
+                    raise
+                changed = changed or bool(outcome.get("changed"))
+            if restart_replica and changed:
                 # up.sh применяет firewall/WARP-ключи только при старте службы antizapret.
                 adapter.restart_service("antizapret")
             if has_verified_keys:
-                mismatch = setting_write_mismatch_warnings(filtered, adapter.get_antizapret_settings())
+                mismatch = setting_write_mismatch_warnings(updates, adapter.get_antizapret_settings())
                 if mismatch:
                     raise RuntimeError(" ".join(mismatch))
         except Exception as exc:
@@ -70,14 +112,19 @@ def replicate_antizapret_settings(
         db,
         group,
         result,
-        payload={"updates": updates, "filtered_updates": filtered},
+        payload={"updates": updates, "filtered_updates": updates},
         set_synced_on_success=True,
         audit_on_partial_failure=True,
     )
     return result
 
 
-def heal_antizapret_drift(db: Session, group: NodeSyncGroup) -> dict[str, Any]:
+def heal_antizapret_drift(
+    db: Session,
+    group: NodeSyncGroup,
+    *,
+    replica_ids: set[int] | None = None,
+) -> dict[str, Any]:
     """Incremental reconcile heal: replicate primary setup settings and enqueue apply on replicas."""
     if not is_auto_sync_enabled(group):
         return {"success": False, "skipped": True, "errors": [], "applied": []}
@@ -102,7 +149,9 @@ def heal_antizapret_drift(db: Session, group: NodeSyncGroup) -> dict[str, Any]:
             "applied": [],
         }
 
-    replicate_result = replicate_antizapret_settings(db, group, primary_settings)
+    replicate_result = replicate_antizapret_settings(
+        db, group, primary_settings, replica_ids=replica_ids
+    )
     if replicate_result.errors:
         return {
             "success": False,
@@ -111,7 +160,7 @@ def heal_antizapret_drift(db: Session, group: NodeSyncGroup) -> dict[str, Any]:
             "applied": replicate_result.successes,
         }
 
-    enqueue_ha_routing_apply_replicas(db, group, created_by_username="system")
+    enqueue_ha_routing_apply_replicas(db, group, created_by_username="system", replica_ids=replica_ids)
     return {
         "success": True,
         "skipped": False,
@@ -125,13 +174,18 @@ def enqueue_ha_routing_apply_replicas(
     group: NodeSyncGroup,
     *,
     created_by_username: str | None = None,
+    replica_ids: set[int] | None = None,
+    entries: list[dict[str, Any]] | None = None,
 ) -> list[BackgroundTask]:
     """Enqueue independent routing apply tasks for each HA replica (non-blocking)."""
     if not is_auto_sync_enabled(group):
         return []
 
+    replica_nodes = get_replica_nodes(db, group)
+    if replica_ids is not None:
+        replica_nodes = [node for node in replica_nodes if node.id in replica_ids]
     tasks = []
-    for replica_node in get_replica_nodes(db, group):
+    for replica_node in replica_nodes:
         task = background_task_service.enqueue_background_task(
             "routing_apply_replica",
             # recreate_profiles=False: client.sh 7 on a replica would rebuild
@@ -144,4 +198,12 @@ def enqueue_ha_routing_apply_replicas(
             queued_message=f"Применение маршрутизации на replica «{replica_node.name}»…",
         )
         tasks.append(task)
+        if entries is not None:
+            entries.append(
+                {
+                    "task_id": task.id,
+                    "node_id": replica_node.id,
+                    "node_name": replica_node.name,
+                }
+            )
     return tasks

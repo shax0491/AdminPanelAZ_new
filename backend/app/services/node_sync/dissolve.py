@@ -6,12 +6,14 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.models import NodeSyncGroup, VpnConfig
-from app.services.node_sync.groups import parse_replica_node_ids
+from app.models import NodeSyncGroup, ReplicaPendingChange, VpnConfig
+from app.services.node_sync.groups import parse_replica_node_ids, reset_sync_group_verify_state
 
 
 def dissolve_sync_group(db: Session, group: NodeSyncGroup) -> dict[str, Any]:
     """Detach HA links in DB; VPN configs and files on each node are kept as-is."""
+    reset_sync_group_verify_state(group)
+    db.query(ReplicaPendingChange).filter(ReplicaPendingChange.group_id == group.id).delete(synchronize_session=False)
     replica_ids = set(parse_replica_node_ids(group.replica_node_ids))
 
     primary_configs = (
@@ -60,7 +62,9 @@ def dissolve_sync_group(db: Session, group: NodeSyncGroup) -> dict[str, Any]:
 
 
 def clear_shadow_links_for_group(db: Session, group: NodeSyncGroup) -> int:
-    """Clear ha_primary_config_id on replica rows when switching auto → manual_full."""
+    """Switch auto → manual_full: replica rows stop pointing at the group, primary rows keep it."""
+    # Manual mode records no new changes, so a kept one would later overwrite a newer choice.
+    db.query(ReplicaPendingChange).filter(ReplicaPendingChange.group_id == group.id).delete(synchronize_session=False)
     shadows = (
         db.query(VpnConfig)
         .filter(
@@ -71,4 +75,6 @@ def clear_shadow_links_for_group(db: Session, group: NodeSyncGroup) -> int:
     )
     for shadow in shadows:
         shadow.ha_primary_config_id = None
+        if shadow.node_id != group.primary_node_id:
+            shadow.sync_group_id = None
     return len(shadows)

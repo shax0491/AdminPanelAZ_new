@@ -1,8 +1,10 @@
+import functools
 import io
 import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -18,14 +20,19 @@ from app.config import get_settings
 from app.models import VpnType
 from app.schemas import MonitoringService, OpenVpnClient, WireGuardPeer
 from app.services.antizapret_backup import AntizapretBackupService
+from app.services.client_names import CLIENT_NAME_RE
 from app.services.file_editor import EDITABLE_FILES, KRESD_CUSTOM_UNITS
 from app.services.openvpn_management import openvpn_management_service
 from app.services.path_stash import stashed
-from app.services.profile_files import iter_client_profile_paths, profile_filename_matches_client
+from app.services.profile_files import ProfileDirIndex, profile_files_batch_key, script_profile_name
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
-CLIENT_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+# doall.sh budget: full run downloads ~100 MB of host lists, ``ips`` mode only re-parses CIDR.
+APPLY_TIMEOUT_ENV = "ANTIZAPRET_APPLY_TIMEOUT_SECONDS"
+DEFAULT_APPLY_TIMEOUT_SECONDS = 300
+# The panel must outlive the agent request, otherwise it reports a timeout while the agent still works.
+APPLY_AGENT_TIMEOUT_MARGIN_SECONDS = 30
 WIREGUARD_SERVER_INTERFACES = frozenset({"antizapret", "vpn"})
 WIREGUARD_SERVER_CONFIG_DIR = Path("/etc/wireguard")
 WIREGUARD_TEMPLATES_DIR = Path("/etc/wireguard/templates")
@@ -50,6 +57,7 @@ OPENVPN_CCD_DIR = Path("/etc/openvpn/ccd")
 PROFILE_FILE_SUFFIXES = frozenset({".ovpn", ".conf"})
 EASYRSA3_ROOT = Path("/etc/openvpn/easyrsa3")
 EASYRSA_INDEX_PATH = EASYRSA3_ROOT / "pki" / "index.txt"
+EASYRSA_BIN = "/usr/share/easy-rsa/easyrsa"
 
 # EasyRSA refuses to revoke a certificate that is already revoked. Such a client is already dead,
 # so deleting it must clean the leftover files instead of failing the whole operation.
@@ -103,9 +111,86 @@ def _parse_client_names_section(output: str, header: str | tuple[str, ...]) -> l
     return names
 
 
+def apply_timeout_seconds() -> int:
+    """doall.sh budget from ``ANTIZAPRET_APPLY_TIMEOUT_SECONDS`` (default 300)."""
+    try:
+        value = int(os.environ.get(APPLY_TIMEOUT_ENV, ""))
+    except (TypeError, ValueError):
+        return DEFAULT_APPLY_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_APPLY_TIMEOUT_SECONDS
+
+
+def apply_agent_timeout_seconds() -> float:
+    """Panel-side HTTP timeout: the agent must time out first, not the panel."""
+    return float(apply_timeout_seconds() + APPLY_AGENT_TIMEOUT_MARGIN_SECONDS)
+
+# Agent subprocess budgets mirrored here so panel HTTP timeouts outlive the worst case.
+SERVICE_RESTART_TIMEOUT_SECONDS = 60
+AWG_QUICK_RESTART_TIMEOUT_SECONDS = 120
+OPENVPN_PATCH_BUILD_TIMEOUT_SECONDS = 1800
+RECREATE_PROFILES_TIMEOUT_SECONDS = 300
+AGENT_BUDGET_MARGIN_SECONDS = 30
+
+
+def _panel_timeout_for_budget(budget_seconds: int) -> float:
+    return float(budget_seconds + AGENT_BUDGET_MARGIN_SECONDS)
+
+
+def recreate_profiles_agent_timeout_seconds() -> float:
+    return _panel_timeout_for_budget(RECREATE_PROFILES_TIMEOUT_SECONDS)
+
+
+def dns_servers_agent_timeout_seconds() -> float:
+    # Up to 2 kresd restarts + rollback restarts + antizapret restart.
+    budget = 2 * SERVICE_RESTART_TIMEOUT_SECONDS * 2 + AWG_QUICK_RESTART_TIMEOUT_SECONDS
+    return _panel_timeout_for_budget(budget)
+
+
+def client_subnets_agent_timeout_seconds() -> float:
+    # 3 kresd restarts + rollback + 2 awg-quick restarts.
+    budget = 3 * SERVICE_RESTART_TIMEOUT_SECONDS * 2 + 2 * AWG_QUICK_RESTART_TIMEOUT_SECONDS
+    return _panel_timeout_for_budget(budget)
+
+
+def openvpn_conf_patch_agent_timeout_seconds(*, units: int) -> float:
+    # Every patched/rolled-back unit may take its own restart timeout.
+    return _panel_timeout_for_budget(max(0, units) * SERVICE_RESTART_TIMEOUT_SECONDS * 2)
+
+
+def openvpn_protocols_agent_timeout_seconds() -> float:
+    return _panel_timeout_for_budget(len(OPENVPN_PROTOCOL_UNITS) * AWG_QUICK_RESTART_TIMEOUT_SECONDS)
+
+
+def openvpn_multihome_agent_timeout_seconds() -> float:
+    return _panel_timeout_for_budget(len(OPENVPN_TUNING_UNITS) * SERVICE_RESTART_TIMEOUT_SECONDS)
+
+
+def openvpn_patch_build_agent_timeout_seconds() -> float:
+    return _panel_timeout_for_budget(OPENVPN_PATCH_BUILD_TIMEOUT_SECONDS)
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Kill the whole doall.sh tree: update.sh/parse.sh/curl keep writing config/ after a timeout."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except OSError:
+        logger.warning("doall.sh: cannot kill process group of pid %s", proc.pid, exc_info=True)
+        try:
+            proc.kill()
+        except OSError:
+            logger.warning("doall.sh: cannot kill pid %s", proc.pid, exc_info=True)
+
 
 def _install_staged(src: Path, dst: Path) -> None:
     os.rename(src, dst)
+
+
+def _archive_has_any_file(data: bytes) -> bool:
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            return any(member.isfile() for member in archive.getmembers())
+    except (tarfile.TarError, EOFError, zlib.error, OSError):
+        return True
 
 
 def _extract_to_staging(data: bytes, parent: Path, select: Callable[[str], bool], what: str) -> Path:
@@ -128,6 +213,16 @@ def _extract_to_staging(data: bytes, parent: Path, select: Callable[[str], bool]
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return staging
+
+
+_WG_ADDRESS_RE = re.compile(r"^Address\s*=\s*(\S+)", re.M)
+
+
+def _openvpn_profile_owner(content: str) -> str | None:
+    from app.services.openvpn_cert import cert_common_name, extract_pem_from_ovpn
+
+    pem = extract_pem_from_ovpn(content)
+    return cert_common_name(pem) if pem else None
 
 
 class AntiZapretService:
@@ -225,6 +320,76 @@ class AntiZapretService:
         if not force and self._client_already_provisioned(client_name):
             return f"Клиент '{client_name}' уже существует на сервере — профиль OpenVPN уже создан"
         return self._run_client_script("1", client_name, str(cert_expire_days))
+
+    def revoke_superseded_openvpn_certs(self, client_name: str) -> int:
+        """Revoke every still-valid certificate of the client except the one now served.
+
+        ``client.sh`` re-signs an existing CN on renewal and leaves the previous certificate valid in
+        ``index.txt``. Each old certificate is revoked by serial through a throwaway ``issued/`` copy
+        of its archived PEM, so ``easyrsa revoke`` never moves the live certificate, key or request.
+        """
+        self.validate_client_name(client_name)
+        from app.services.openvpn_pki import cert_serial_hex_from_pem, parse_easyrsa_index, superseded_valid_serials
+
+        pki_dir = EASYRSA_INDEX_PATH.parent
+        try:
+            served = cert_serial_hex_from_pem((pki_dir / "issued" / f"{client_name}.crt").read_text(encoding="utf-8"))
+        except OSError:
+            served = None
+        serials = superseded_valid_serials(
+            parse_easyrsa_index(self.read_easyrsa_index()), client_name, keep_serial=served
+        )
+        revoked = 0
+        try:
+            for serial in serials:
+                archived = pki_dir / "certs_by_serial" / f"{serial}.pem"
+                if not archived.is_file():
+                    logger.warning("Cannot revoke superseded OpenVPN cert %s of %s: %s is missing", serial, client_name, archived)
+                    continue
+                base = f"{client_name}.superseded-{serial}"
+                temp = pki_dir / "issued" / f"{base}.crt"
+                shutil.copyfile(archived, temp)
+                try:
+                    self._run_easyrsa("--batch", "revoke", base)
+                finally:
+                    temp.unlink(missing_ok=True)
+                revoked += 1
+        finally:
+            if revoked:
+                self._run_easyrsa("gen-crl")
+                os.chmod(pki_dir, 0o755)  # nosec B103 -- OpenVPN (nobody) должен читать crl.pem в каталоге PKI
+                os.chmod(pki_dir / "crl.pem", 0o644)
+        return revoked
+
+    def _run_easyrsa(self, *args: str, timeout: int = 120) -> str:
+        env = {**os.environ, "LC_ALL": "C", "EASYRSA_PKI": str(EASYRSA_INDEX_PATH.parent), "EASYRSA_CRL_DAYS": "3650"}
+        try:
+            result = subprocess.run(
+                [EASYRSA_BIN, *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                env=env,
+                cwd=str(EASYRSA3_ROOT),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Таймаут выполнения easyrsa",
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Ошибка запуска easyrsa: {exc}",
+            ) from exc
+        output = (result.stdout or "") + (result.stderr or "")
+        if result.returncode != 0:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Ошибка easyrsa: {output.strip() or 'неизвестная ошибка'}",
+            )
+        return output.strip()
 
     def delete_openvpn_client(self, client_name: str) -> str:
         # Option 7 = OpenVPN-only delete (revokes cert, removes profile files) — does not
@@ -748,6 +913,24 @@ class AntiZapretService:
         return AntizapretBackupService(install_dir=self.base_path).get_config_file_fingerprints()
 
     def get_profile_files(self, client_name: str, vpn_type: VpnType) -> list[dict[str, str]]:
+        return self._profile_files(client_name, vpn_type, ProfileDirIndex(), self._wg_clients_by_address)
+
+    def get_profile_files_batch(self, clients: list[tuple[str, VpnType]]) -> dict[str, list[dict[str, str]]]:
+        """Same answers as ``get_profile_files``, with each directory and server config read once."""
+        index = ProfileDirIndex()
+        wg_clients = functools.cache(self._wg_clients_by_address)
+        return {
+            profile_files_batch_key(name, vpn_type): self._profile_files(name, vpn_type, index, wg_clients)
+            for name, vpn_type in clients
+        }
+
+    def _profile_files(
+        self,
+        client_name: str,
+        vpn_type: VpnType,
+        index: ProfileDirIndex,
+        wg_clients: Callable[[str], dict[str, list[str]]],
+    ) -> list[dict[str, str]]:
         files: list[dict[str, str]] = []
         if vpn_type == VpnType.openvpn:
             search_dirs = [
@@ -758,37 +941,23 @@ class AntiZapretService:
                 ("openvpn", "vpn-udp", "vpn-udp", "-udp.ovpn"),
                 ("openvpn", "vpn-tcp", "vpn-tcp", "-tcp.ovpn"),
             ]
-            prefix = "antizapret" if client_name.startswith("antizapret") else "vpn"
             for proto, variant, label, suffix in search_dirs:
                 directory = self.client_dir / proto / variant
-                if not directory.exists():
-                    continue
-                for path in directory.glob(f"*{client_name}*{suffix}"):
-                    if not profile_filename_matches_client(path.name, client_name, suffix=suffix):
-                        continue
+                for path in self._client_profile_paths(index, directory, client_name, suffix, _openvpn_profile_owner):
                     files.append({
                         "protocol": "openvpn",
                         "variant": label,
                         "filename": path.name,
                         "path": str(path),
                     })
-                for path in directory.glob(f"{prefix}-*{suffix}"):
-                    if profile_filename_matches_client(path.name, client_name, suffix=suffix) and not any(
-                        f["path"] == str(path) for f in files
-                    ):
-                        files.append({
-                            "protocol": "openvpn",
-                            "variant": label,
-                            "filename": path.name,
-                            "path": str(path),
-                        })
         elif vpn_type == VpnType.amneziawg2:
-            for variant, suffix in [
-                ("antizapret", "-am2.conf"),
-                ("vpn", "-am2.conf"),
-            ]:
+            for variant in ("antizapret", "vpn"):
                 directory = self.client_dir / "amneziawg2" / variant
-                for path in iter_client_profile_paths(directory, client_name, suffix):
+                # Native client.sh shortens antizapret-client to client, as for the other protocols.
+                paths = index.paths(directory, client_name, "-am2.conf") or (
+                    index.paths(directory, "client", "-am2.conf") if client_name == "antizapret-client" else []
+                )
+                for path in paths:
                     files.append({
                         "protocol": "amneziawg2",
                         "variant": variant,
@@ -803,7 +972,13 @@ class AntiZapretService:
                 ("amneziawg", "vpn", "-am.conf"),
             ]:
                 directory = self.client_dir / proto / variant
-                for path in iter_client_profile_paths(directory, client_name, suffix):
+                for path in self._client_profile_paths(
+                    index,
+                    directory,
+                    client_name,
+                    suffix,
+                    lambda content, iface=variant: self._wg_profile_owner(content, wg_clients(iface)),
+                ):
                     files.append({
                         "protocol": proto,
                         "variant": variant,
@@ -811,6 +986,54 @@ class AntiZapretService:
                         "path": str(path),
                     })
         return files
+
+    @staticmethod
+    def _client_profile_paths(
+        index: ProfileDirIndex,
+        directory: Path,
+        client_name: str,
+        suffix: str,
+        owner_of: Callable[[str], str | None],
+    ) -> list[Path]:
+        """Profiles of one client, including those whose name ``client.sh`` shortened.
+
+        ``antizapret-client`` and ``client`` share one file, so a shortened name is accepted only when
+        the profile itself proves whose it is.
+        """
+        paths = index.paths(directory, client_name, suffix)
+        short_name = script_profile_name(client_name)
+        if paths or not short_name or short_name == client_name:
+            return paths
+        owned: list[Path] = []
+        for path in index.paths(directory, short_name, suffix):
+            try:
+                owner = owner_of(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError as exc:
+                logger.warning("Cannot read profile %s to find its owner: %s", path, exc)
+                continue
+            if owner is not None and owner.lower() == client_name.lower():
+                owned.append(path)
+        return owned
+
+    def _wg_clients_by_address(self, interface: str) -> dict[str, list[str]]:
+        """Clients of the server config of ``interface`` by tunnel address."""
+        from app.services.client_local_ip import parse_wireguard_allowed_ips_by_client
+
+        clients: dict[str, list[str]] = {}
+        for name, ips in parse_wireguard_allowed_ips_by_client(self.read_wireguard_server_config(interface)).items():
+            for address in set(ips):
+                clients.setdefault(address, []).append(name)
+        return clients
+
+    @staticmethod
+    def _wg_profile_owner(content: str, clients_by_address: dict[str, list[str]]) -> str | None:
+        """Client whose tunnel address is the profile's ``Address``; shared addresses prove nothing."""
+        from app.services.client_local_ip import normalize_tunnel_ip
+
+        match = _WG_ADDRESS_RE.search(content)
+        address = normalize_tunnel_ip(match.group(1)) if match else None
+        owners = clients_by_address.get(address, []) if address else []
+        return owners[0] if len(owners) == 1 else None
 
     def read_profile_file(self, path: str) -> str:
         file_path = self._resolve_profile_file_path(path)
@@ -886,7 +1109,13 @@ class AntiZapretService:
         )
         try:
             extracted = staging / "client"
-            if not any(path.is_file() for sub in subdirs for path in (extracted / sub).rglob("*")):
+            has_profile_files = any(
+                path.is_file() for sub in subdirs for path in (extracted / sub).rglob("*")
+            )
+            # An archive with no file members at all is the valid "zero profiles" export
+            # (last client deleted): clear the target dirs. An archive carrying only
+            # unrelated members is still rejected so a wrong upload cannot wipe profiles.
+            if not has_profile_files and _archive_has_any_file(data):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=missing_detail)
             with stashed([self.client_dir / sub for sub in subdirs]):
                 for sub in subdirs:
@@ -977,8 +1206,10 @@ class AntiZapretService:
         """Выбор DNS-резолверов: kresd.conf — что применено, setup — что выбрано в установщике."""
         from app.services.antizapret_settings import read_setup_env_value
         from app.services.kresd_dns_choice import (
-            ANTIZAPRET_DNS_OPTIONS,
             VPN_DNS_OPTIONS,
+            allowed_antizapret_dns,
+            allowed_dns_hint,
+            antizapret_dns_options,
             read_dns_choice,
             vpn_option_for_choice,
             with_dns_choice,
@@ -987,6 +1218,8 @@ class AntiZapretService:
         conf_path = self._kresd_conf_path()
         content = conf_path.read_text(encoding="utf-8", errors="replace") if conf_path.is_file() else ""
         applied = read_dns_choice(content)
+        options = antizapret_dns_options(content)
+        allowed = allowed_antizapret_dns(content)
         warnings: list[str] = []
         if applied is not None:
             antizapret, vpn = applied[0], vpn_option_for_choice(applied[0], applied[1])
@@ -996,11 +1229,17 @@ class AntiZapretService:
         setup_path = self.base_path / "setup"
         raw_antizapret = read_setup_env_value(setup_path, "ANTIZAPRET_DNS", "")
         raw_vpn = read_setup_env_value(setup_path, "VPN_DNS", "")
-        if raw_antizapret.isdigit() and raw_vpn.isdigit() and 1 <= int(raw_antizapret) <= 7 and int(raw_vpn) in (1, 2):
-            antizapret, vpn = int(raw_antizapret), int(raw_vpn)
-            if applied is not None and with_dns_choice(content, antizapret=antizapret, vpn=vpn) != content:
+        if raw_antizapret.isdigit() and raw_vpn.isdigit() and int(raw_vpn) in (1, 2):
+            if int(raw_antizapret) in allowed:
+                antizapret, vpn = int(raw_antizapret), int(raw_vpn)
+                if applied is not None and with_dns_choice(content, antizapret=antizapret, vpn=vpn) != content:
+                    warnings.append(
+                        "В setup выбрано другое значение, чем применяет резолвер — нажмите «Применить», чтобы совпало"
+                    )
+            elif applied is not None:
                 warnings.append(
-                    "В setup выбрано другое значение, чем применяет резолвер — нажмите «Применить», чтобы совпало"
+                    f"В setup ANTIZAPRET_DNS={raw_antizapret}, но установленный AntiZapret-VPN "
+                    f"поддерживает {allowed_dns_hint(allowed)} — выберите DNS заново"
                 )
 
         return {
@@ -1009,14 +1248,15 @@ class AntiZapretService:
             "vpn": str(vpn),
             "applied_antizapret": None if applied is None else str(applied[0]),
             "applied_vpn_dns": None if applied is None else str(applied[1]),
-            "antizapret_options": [{"value": value, "label": label} for value, label in ANTIZAPRET_DNS_OPTIONS],
+            "antizapret_options": [{"value": value, "label": label} for value, label in options],
             "vpn_options": [{"value": value, "label": label} for value, label in VPN_DNS_OPTIONS],
             "warnings": warnings,
         }
 
     def apply_dns_servers(self, *, antizapret: int, vpn: int) -> dict[str, Any]:
         """Пропатчить kresd.conf, перезапустить резолверы и записать выбор в setup."""
-        from app.services.antizapret_settings import read_setup_env_value
+        from app.services.antizapret_settings import read_setup_env_value, setup_file_lock
+        from app.services.atomic_file import atomic_write_text
         from app.services.kresd_dns_choice import (
             KresdDnsChoiceError,
             read_dns_choice,
@@ -1065,10 +1305,11 @@ class AntiZapretService:
         setup_path = self.base_path / "setup"
         vpn_option_before = read_setup_env_value(setup_path, "VPN_DNS", "")
         try:
-            setup_path.write_text(
-                with_setup_dns_keys(setup_path.read_text(encoding="utf-8"), antizapret=antizapret, vpn=vpn),
-                encoding="utf-8",
-            )
+            with setup_file_lock(setup_path):
+                updated_setup = with_setup_dns_keys(
+                    setup_path.read_text(encoding="utf-8"), antizapret=antizapret, vpn=vpn
+                )
+                atomic_write_text(setup_path, updated_setup)
         except OSError as exc:
             warnings.append(f"setup не обновлён ({exc}): следующий setup.sh спросит DNS заново")
 
@@ -1101,17 +1342,29 @@ class AntiZapretService:
 
         warnings: list[str] = []
         restarted: list[str] = []
+        changed = False
         units = ("kresd@1", "kresd@2", "kresd@3")
         conf_path = self.knot_resolver_dir / "kresd.conf"
         if conf_path.is_file():
             previous = conf_path.read_text(encoding="utf-8")
             updated = with_client_subnets(previous, alternative=alternative_client_ip)
             if updated != previous:
+                changed = True
                 conf_path.write_text(updated, encoding="utf-8")
                 failed: str | None = None
                 for unit in units:
                     failed = self._restart_kresd(unit)
                     if failed is not None:
+                        lower = failed.lower()
+                        if unit == "kresd@3" and any(
+                            marker in lower
+                            for marker in ("not found", "not loaded", "could not be found")
+                        ):
+                            warnings.append(
+                                "kresd@3 отсутствует (Proxy DNS есть только в AntiZapret-VPN с 19.10.2026) — пропущен"
+                            )
+                            failed = None
+                            continue
                         break
                     restarted.append(unit)
                 if failed is not None:
@@ -1131,6 +1384,7 @@ class AntiZapretService:
             before = proxy_path.read_text(encoding="utf-8")
             after = with_fake_cidr(before, alternative=alternative_fake_ip)
             if after != before:
+                changed = True
                 proxy_path.write_text(after, encoding="utf-8")
                 warnings.append(
                     "proxy.py: --fake-cidr обновлён под новый fake-пул. Обновление AntiZapret "
@@ -1143,6 +1397,7 @@ class AntiZapretService:
             before = awg_env.read_text(encoding="utf-8")
             after = with_awg_services_env(before, alternative=alternative_client_ip)
             if after != before:
+                changed = True
                 awg_env.write_text(after, encoding="utf-8")
                 for iface in ("antizapret-awg", "vpn-awg"):
                     error = self._systemctl_restart(f"awg-quick@{iface}")
@@ -1159,7 +1414,7 @@ class AntiZapretService:
             "Если в /root/antizapret/custom-up.sh есть правила для 172.29/198.18 — поправьте их под новый режим"
         )
         warnings.append("В AZ-WARP после смены подсетей нажмите «Запустить resync»")
-        return {"warnings": warnings, "restarted": restarted}
+        return {"warnings": warnings, "restarted": restarted, "changed": changed}
 
     @staticmethod
     def _systemctl_restart(unit: str) -> str | None:
@@ -1426,16 +1681,21 @@ class AntiZapretService:
                 self.write_openvpn_server_conf(name, old)
             for path, (old, _new) in wg_patches.items():
                 path.write_text(old, encoding="utf-8")
-            for unit in restarted:
+            rollback_errors: list[str] = []
+            # Упавшая служба тоже: с прежним конфигом она должна подняться.
+            for unit in units[: len(restarted) + 1]:
                 try:
                     self.restart_service(unit)
-                except HTTPException:
-                    logger.warning("openvpn tuning: rollback restart failed for %s", unit)
+                except HTTPException as rollback_exc:
+                    logger.error(
+                        "openvpn tuning: rollback restart failed for %s: %s", unit, rollback_exc.detail
+                    )
+                    rollback_errors.append(f"{unit}: {rollback_exc.detail}")
             failed = units[len(restarted)] if len(restarted) < len(units) else "openvpn"
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"{failed} не перезапустился, прежние конфиги восстановлены. Ошибка: {exc.detail}",
-            ) from exc
+            detail = f"{failed} не перезапустился, прежние конфиги восстановлены. Ошибка: {exc.detail}"
+            if rollback_errors:
+                detail += ". После отката службы не поднялись: " + "; ".join(rollback_errors)
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
         return restarted
 
     def _restart_units_for(self, conf_names: list[str]) -> list[str]:
@@ -1571,6 +1831,27 @@ class AntiZapretService:
         state = self.get_openvpn_tuning()
         state["applied"] = applied
         state["warnings"] = [*(state.get("warnings") or []), *warnings]
+
+        # Мониторинг и авто-перезапуск читают протоколы из setup, а не из systemd:
+        # выключенный протокол иначе считался бы упавшим, включённый — отсутствующим.
+        from app.services.antizapret_settings import write_protocol_enable_flags
+
+        groups = {
+            "OPENVPN_UDP_ENABLE": ("openvpn-server@antizapret-udp", "openvpn-server@vpn-udp"),
+            "OPENVPN_TCP_ENABLE": ("openvpn-server@antizapret-tcp", "openvpn-server@vpn-tcp"),
+            "WIREGUARD_ENABLE": ("wg-quick@antizapret", "wg-quick@vpn"),
+        }
+        flags: dict[str, str] = {}
+        for env_name, units in groups.items():
+            states = [self._unit_enabled(unit) for unit in units]
+            if any(value is True for value in states):
+                flags[env_name] = "y"
+            elif all(value is False for value in states):
+                flags[env_name] = "n"
+        try:
+            write_protocol_enable_flags(self.base_path / "setup", flags)
+        except OSError as exc:
+            state["warnings"].append(f"setup: не удалось сохранить флаги протоколов: {exc}")
         return state
 
     def apply_openvpn_patch(self, algorithm: int) -> dict[str, Any]:
@@ -1676,23 +1957,40 @@ class AntiZapretService:
             "missing": status.get("missing") or [],
         }
 
-    def apply_config_changes(self) -> str:
+    def apply_config_changes(self, *, ips_only: bool = False) -> str:
+        """Run doall.sh; ``ips_only`` skips the hosts download that CIDR-only routes never read."""
         doall = self.base_path / "doall.sh"
         if not doall.exists():
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="doall.sh не найден")
+        args = [str(doall), "ips"] if ips_only else [str(doall)]
+        timeout = apply_timeout_seconds()
+        # Own session: on timeout the whole tree (update.sh, parse.sh, curl, ipset) must die,
+        # otherwise it keeps rewriting config/ and result/ after the panel reported 504.
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(self.base_path),
+            start_new_session=True,
+        )
         try:
-            result = subprocess.run(
-                [str(doall)],
-                capture_output=True,
-                text=True,
-                timeout=300,
-                check=False,
-                cwd=str(self.base_path),
-            )
+            stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail="Таймаут обновления списков") from exc
-        output = (result.stdout or "") + (result.stderr or "")
-        if result.returncode != 0:
+            _kill_process_group(proc)
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                logger.warning("doall.sh: outputs were not closed after SIGKILL (pid %s)", proc.pid)
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail=(
+                    f"Таймаут обновления списков ({timeout} с): операция прервана, "
+                    "процессы doall.sh остановлены"
+                ),
+            ) from exc
+        output = (stdout or "") + (stderr or "")
+        if proc.returncode != 0:
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=output.strip())
         return output.strip()
 
@@ -1852,4 +2150,3 @@ class AntiZapretService:
         return mapping
 
 
-antizapret_service = AntiZapretService()

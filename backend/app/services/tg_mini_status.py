@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.services.cidr.cidr_tasks import find_any_active_pipeline_task
 from app.services.cidr.pipeline.deploy import list_compile_artifacts
+from app.services.cidr.task_summary import summarize_last_compile, summarize_last_deploy
+from app.services.node_adapter import node_quick_read
 from app.services.node_manager import get_active_adapter, get_active_node
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,7 @@ def _awg2_top_traffic(clients: list[Any], *, limit: int = 3) -> list[dict[str, A
     return [row for _, row in ranked[:limit]]
 
 
+@node_quick_read()
 def build_awg2_status_payload(db: Session) -> dict:
     """Health + short monitoring overview for bot `/awg2` and Mini App."""
     node = get_active_node(db)
@@ -211,6 +214,7 @@ def _warper_status_text(raw_status: dict[str, Any]) -> str:
     return "—"
 
 
+@node_quick_read()
 def build_warper_status_payload(db: Session) -> dict:
     node = get_active_node(db)
     adapter = get_active_adapter(db)
@@ -291,22 +295,11 @@ def build_warper_status_payload(db: Session) -> dict:
     }
 
 
-def _summarize_last_compile() -> dict | None:
-    from app.routers.cidr_db import _summarize_last_compile
-
-    return _summarize_last_compile()
-
-
-def _summarize_last_deploy() -> dict | None:
-    from app.routers.cidr_db import _summarize_last_deploy
-
-    return _summarize_last_deploy()
-
-
 def _cidr_task_type_label(task_type: str) -> str:
     labels = {
         "cidr_db_refresh": "Загрузка провайдеров",
         "cidr_db_refresh_dry_run": "Пробная загрузка",
+        "cidr_db_snapshot": "Готовая база с GitHub",
         "antifilter_refresh": "Обновление AntiFilter",
         "cidr_generate_from_db": "Сборка из SQLite",
         "cidr_estimate_from_db": "Оценка сборки",
@@ -356,8 +349,9 @@ def build_cidr_status_payload(db: Session) -> dict:
     )
     alerts = status_data.get("alerts") if isinstance(status_data.get("alerts"), list) else []
 
-    compile_row = _summarize_last_compile() if list_compile_artifacts() else None
-    deploy_row = _summarize_last_deploy()
+    artifacts = list_compile_artifacts()
+    compile_row = summarize_last_compile() if artifacts else None
+    deploy_row = summarize_last_deploy()
 
     return {
         "total_cidrs": total_cidrs,
@@ -369,7 +363,7 @@ def build_cidr_status_payload(db: Session) -> dict:
         "providers_loaded": providers_loaded,
         "providers_total": len(providers),
         "alerts_count": len(alerts),
-        "has_compile_artifacts": bool(list_compile_artifacts()),
+        "has_compile_artifacts": bool(artifacts),
         "last_compile": compile_row,
         "last_deploy": deploy_row,
     }

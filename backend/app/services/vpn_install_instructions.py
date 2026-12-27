@@ -2,36 +2,13 @@
 
 from __future__ import annotations
 
+import html
 from typing import Callable, Literal
+
+from app.services.protocols import normalize_protocol
 
 InstallPlatform = Literal["ios", "mac", "windows", "android", "linux"]
 
-PLATFORM_LABELS: dict[str, str] = {
-    "ios": "iOS",
-    "mac": "macOS",
-    "windows": "Windows",
-    "android": "Android",
-    "linux": "Linux",
-}
-
-_PROTOCOL_ALIASES = {
-    "openvpn": "openvpn",
-    "ovpn": "openvpn",
-    "wireguard": "wireguard",
-    "wg": "wireguard",
-    "amneziawg": "amneziawg",
-    "awg": "amneziawg",
-    "amneziawg2": "amneziawg2",
-    "awg2": "amneziawg2",
-    "awg 2.0": "amneziawg2",
-    "amneziawg3": "amneziawg3",
-    "awg3": "amneziawg3",
-}
-
-
-def normalize_protocol(protocol: str) -> str:
-    key = (protocol or "").strip().lower()
-    return _PROTOCOL_ALIASES.get(key, key)
 
 
 def _openvpn_ios(client_name: str) -> str:
@@ -102,7 +79,7 @@ def _wireguard_ios(client_name: str) -> str:
         f"<b>📱 Установка WireGuard на iOS</b>\n"
         f"Профиль: <code>{client_name}</code>\n\n"
         "1. Установите <b>WireGuard</b> из App Store.\n"
-        "2. Откройте файл конфига из чата или отсканируйте QR (если есть).\n"
+        "2. Откройте файл конфига из чата.\n"
         "3. Нажмите «Добавить туннель» / «Import from file».\n"
         "4. Разрешите добавление VPN (Face ID / пароль).\n"
         "5. Включите туннель переключателем."
@@ -114,7 +91,7 @@ def _wireguard_android(client_name: str) -> str:
         f"<b>📱 Установка WireGuard на Android</b>\n"
         f"Профиль: <code>{client_name}</code>\n\n"
         "1. Установите <b>WireGuard</b> из Google Play.\n"
-        "2. «+» → «Сканировать QR» или «Импорт из файла».\n"
+        "2. «+» → «Импорт из файла».\n"
         "3. Выберите конфиг из загрузок / из Telegram.\n"
         "4. Сохраните туннель.\n"
         "5. Включите переключатель для подключения."
@@ -424,6 +401,16 @@ _BUILDERS: dict[tuple[str, str], Callable[[str], str]] = {
 }
 
 
+def _with_download_link(message: str, app_url: str | None) -> str:
+    """Вставить «Скачать: …» сразу под шапкой (заголовок + имя профиля)."""
+    if not app_url:
+        return message
+    head, sep, tail = message.partition("\n\n")
+    if not sep:
+        return message
+    return f"{head}\nСкачать: {html.escape(app_url)}{sep}{tail}"
+
+
 def build_install_instruction_message(
     *,
     protocol: str,
@@ -431,6 +418,7 @@ def build_install_instruction_message(
     client_name: str,
     filename: str | None = None,
     path: str | None = None,
+    app_url: str | None = None,
 ) -> str | None:
     proto = normalize_protocol(protocol)
     fmt = _detect_profile_format(filename, path)
@@ -442,12 +430,13 @@ def build_install_instruction_message(
             is_awg2=proto == "amneziawg2",
         )
         tip = _profile_format_tip(protocol=proto, filename=filename, path=path)
+        message = _with_download_link(message, app_url)
         return f"{message}\n\n{tip}" if tip else message
 
     builder = _BUILDERS.get((proto, platform))
     if not builder:
         return None
-    message = builder(client_name)
+    message = _with_download_link(builder(client_name), app_url)
     tip = _profile_format_tip(protocol=proto, filename=filename, path=path)
     if tip:
         return f"{message}\n\n{tip}"

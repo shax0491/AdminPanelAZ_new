@@ -20,8 +20,10 @@ from fastapi import HTTPException
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.config import DEFAULT_BACKEND_PORT
 from app.database import SessionLocal
 from app.models import BackgroundTask
+from app.services.cidr.apply_pipeline import apply_routing_changes, format_apply_output
 from app.services.expected_node import forget_confirmed_node
 from app.services.process_identity import current_process_owner, is_owner_alive
 
@@ -45,14 +47,18 @@ _PIPELINE_TASK_TYPES = {
     "server_config",
     "cidr_db_refresh",
     "cidr_db_refresh_dry_run",
+    "cidr_db_snapshot",
     "cidr_estimate_from_db",
     "cidr_generate_from_db",
     "cidr_deploy",
+    "cidr_rollback",
+    "routing_sync",
     "antifilter_refresh",
     "config_bulk_op",
     "config_csv_import",
     "node_sync_push_full",
     "node_sync_shared_domain",
+    "node_sync_retry_settings",
     "node_update_roll",
     "user_provision",
     "user_delete_cleanup",
@@ -63,25 +69,38 @@ _PIPELINE_TASK_TYPES = {
     "ha_awg2_sync",
 }
 
+# Tasks that rewrite config/, result/ and iptables on a node: two of them on one
+# host race each other, so only one may be queued/running at a time.
+HEAVY_APPLY_TASK_TYPES = frozenset(
+    {
+        "run_doall",
+        "routing_apply",
+        "routing_apply_replica",
+        "config_apply",
+        "recreate_profiles",
+    }
+)
+
 _TASK_START_PROGRESS: dict[str, tuple[str, str, int]] = {
     "run_doall": ("AntiZapret: применение изменений…", "AntiZapret: запуск doall.sh…", 5),
     "routing_apply": ("Применение маршрутизации…", "Синхронизация провайдеров…", 5),
     "routing_apply_replica": ("Применение маршрутизации на replica…", "Синхронизация провайдеров…", 5),
+    "routing_sync": ("Синхронизация провайдеров…", "Чтение списков с активного узла…", 5),
     "restart_service": ("Перезапуск службы…", "Перезапуск службы…", 10),
     "update_system": ("Обновление кода и зависимостей…", "Обновление: проверка репозитория…", 5),
     "rebuild_frontend": ("Пересборка интерфейса…", "npm run build:all…", 10),
     "cidr_db_refresh": ("Обновление CIDR БД…", "Подготовка обновления провайдеров…", 3),
     "cidr_db_refresh_dry_run": ("Пробный прогон CIDR БД…", "Подготовка обновления провайдеров…", 3),
+    "cidr_db_snapshot": ("Загрузка готовой CIDR БД…", "Скачивание снимка с GitHub…", 3),
     "cidr_estimate_from_db": ("Оценка CIDR из БД…", "Подготовка оценки…", 3),
     "cidr_generate_from_db": ("Генерация CIDR из БД…", "Подготовка генерации…", 3),
     "cidr_deploy": ("Развёртывание CIDR на узел…", "Подготовка развёртывания…", 3),
     "antifilter_refresh": ("Обновление Antifilter…", "Подготовка Antifilter…", 3),
     "vpn_network_publish": ("Публикация панели…", "Запуск nginx-setup.sh…", 5),
-    "portal_readiness_check": ("Проверка готовности портала…", "Подготовка проверки…", 5),
-    "portal_readiness_prepare": ("Подготовка портала…", "Подготовка…", 5),
     "config_bulk_op": ("Массовая операция с клиентами…", "Подготовка…", 3),
     "config_csv_import": ("Импорт CSV клиентов…", "Подготовка импорта…", 3),
     "node_sync_push_full": ("Синхронизация HA…", "Подготовка push-full…", 5),
+    "node_sync_retry_settings": ("Повтор настроек на репликах…", "Подготовка…", 5),
     "node_sync_shared_domain": ("Применение shared domain…", "Запись хостов в setup…", 5),
     "node_update_roll": ("Rolling update узлов…", "Подготовка очереди…", 3),
     "user_provision": ("Применение плана конфигов…", "Подготовка плана…", 5),
@@ -90,28 +109,29 @@ _TASK_START_PROGRESS: dict[str, tuple[str, str, int]] = {
     "ha_client_sync": ("Синхронизация HA клиентов…", "Подготовка…", 5),
     "config_apply": ("Применение конфигурации…", "Подготовка…", 5),
     "recreate_profiles": ("Пересоздание профилей…", "client.sh 7…", 5),
-    "ha_awg2_sync": ("HA-синхронизация AZ-AWG2…", "Подготовка…", 5),
+    "ha_awg2_sync": ("HA-синхронизация AWG 2.0…", "Подготовка…", 5),
 }
 
 _TASK_DONE_PROGRESS: dict[str, str] = {
     "run_doall": "AntiZapret: изменения применены",
     "routing_apply": "Маршрутизация применена",
     "routing_apply_replica": "Маршрутизация на replica применена",
+    "routing_sync": "Провайдеры синхронизированы",
     "restart_service": "Служба перезапущена",
     "update_system": "Обновление завершено",
     "rebuild_frontend": "Пересборка завершена",
     "cidr_db_refresh": "CIDR БД обновлена",
     "cidr_db_refresh_dry_run": "Пробный прогон завершён",
+    "cidr_db_snapshot": "Готовая CIDR БД загружена",
     "cidr_estimate_from_db": "Оценка завершена",
     "cidr_generate_from_db": "Генерация завершена",
     "cidr_deploy": "Развёртывание завершено",
     "antifilter_refresh": "Antifilter обновлён",
     "vpn_network_publish": "Публикация панели завершена",
-    "portal_readiness_check": "Проверка готовности завершена",
-    "portal_readiness_prepare": "Подготовка портала завершена",
     "config_bulk_op": "Массовая операция завершена",
     "config_csv_import": "Импорт CSV завершён",
     "node_sync_push_full": "Синхронизация HA завершена",
+    "node_sync_retry_settings": "Настройки отправлены на реплики",
     "node_sync_shared_domain": "Shared domain применён на узлах",
     "node_update_roll": "Rolling update завершён",
     "user_provision": "План конфигов применён",
@@ -120,7 +140,7 @@ _TASK_DONE_PROGRESS: dict[str, str] = {
     "ha_client_sync": "Синхронизация HA клиентов завершена",
     "config_apply": "Конфигурация применена",
     "recreate_profiles": "Профили пересозданы",
-    "ha_awg2_sync": "HA-синхронизация AZ-AWG2 завершена",
+    "ha_awg2_sync": "HA-синхронизация AWG 2.0 завершена",
 }
 
 
@@ -157,10 +177,6 @@ class BackgroundTaskService:
             except (TypeError, ValueError, json.JSONDecodeError):
                 return None
             return parsed if isinstance(parsed, dict) else None
-        if task_type in {"portal_readiness_check", "portal_readiness_prepare"} and output:
-            from app.services.portal_readiness import parse_portal_readiness_trailer
-
-            return parse_portal_readiness_trailer(output)
         if task_type not in _PIPELINE_TASK_TYPES or not output:
             return None
         try:
@@ -233,7 +249,30 @@ class BackgroundTaskService:
             )
             if subject_key is not None:
                 q = q.filter(BackgroundTask.subject_key == subject_key)
-            return q.order_by(BackgroundTask.created_at.desc()).first()
+            for task in q.order_by(BackgroundTask.created_at.desc()).all():
+                if is_owner_alive(task.owner):
+                    return task
+            return None
+        finally:
+            db.close()
+
+    def find_active_subject_keys(self, task_type: str, subject_keys: list[str]) -> set[str]:
+        """Active (queued/running) subject keys of one task type — batch form of ``find_active_task``."""
+        keys = {str(key) for key in subject_keys if key}
+        if not keys:
+            return set()
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(BackgroundTask.subject_key)
+                .filter(
+                    BackgroundTask.task_type == task_type,
+                    BackgroundTask.status.in_(["queued", "running"]),
+                    BackgroundTask.subject_key.in_(keys),
+                )
+                .all()
+            )
+            return {str(row[0]) for row in rows if row[0]}
         finally:
             db.close()
 
@@ -357,6 +396,29 @@ class BackgroundTaskService:
                 return detail["message"]
         return str(exc)
 
+    @staticmethod
+    def _task_failure_text(result: dict[str, Any]) -> str:
+        for key in ("error", "message"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        errors = result.get("errors")
+        if isinstance(errors, list):
+            parts: list[str] = []
+            for item in errors:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+                elif isinstance(item, dict):
+                    text = item.get("error") or item.get("message")
+                    if isinstance(text, str) and text.strip():
+                        parts.append(text.strip())
+            if parts:
+                return "; ".join(parts)
+        block_reason = result.get("block_reason")
+        if isinstance(block_reason, str) and block_reason.strip():
+            return block_reason.strip()
+        return "Задача завершилась с ошибкой"
+
     def run_background_task(self, task_id: str, task_callable: BackgroundTaskCallable) -> None:
         db = SessionLocal()
         try:
@@ -397,14 +459,57 @@ class BackgroundTaskService:
                     },
                     ensure_ascii=False,
                 )
+            serialized_output = self.trim_background_task_text(
+                output_value if isinstance(output_value, str) else str(output_value or "")
+            )
+
+            current_task = self.get_task(task_id)
+            already_failed = current_task is not None and current_task.status == "failed"
+            result_failed = result.get("success") is False
+            if already_failed or result_failed:
+                failure_text = self._task_failure_text(result)
+                now = datetime.now(timezone.utc)
+                if already_failed:
+                    existing_message = (current_task.message or "").strip()
+                    existing_error = (current_task.error or "").strip()
+                    existing_stage = (current_task.progress_stage or "").strip()
+                    failed_fields: dict[str, Any] = {
+                        "status": "failed",
+                        "finished_at": current_task.finished_at or now,
+                        "message": (
+                            existing_message
+                            if existing_message and existing_message != running_message
+                            else failure_text
+                        )[:255],
+                        "error": self.trim_background_task_text(existing_error or failure_text),
+                        "progress_percent": 100,
+                        "progress_stage": (
+                            existing_stage
+                            if existing_stage and existing_stage != starting_stage
+                            else "Ошибка выполнения"
+                        )[:255],
+                    }
+                    if not (current_task.output or "").strip():
+                        failed_fields["output"] = serialized_output
+                else:
+                    failed_fields = {
+                        "status": "failed",
+                        "finished_at": now,
+                        "message": str(result.get("message") or failure_text)[:255],
+                        "output": serialized_output,
+                        "error": self.trim_background_task_text(failure_text),
+                        "progress_percent": 100,
+                        "progress_stage": "Ошибка выполнения",
+                    }
+                self.update_background_task(task_id, **failed_fields)
+                return
+
             self.update_background_task(
                 task_id,
                 status="completed",
                 finished_at=datetime.now(timezone.utc),
                 message=str(result.get("message") or running_message)[:255],
-                output=self.trim_background_task_text(
-                    output_value if isinstance(output_value, str) else str(output_value or "")
-                ),
+                output=serialized_output,
                 error=None,
                 progress_percent=100,
                 progress_stage=done_stage,
@@ -474,8 +579,24 @@ class BackgroundTaskService:
             detail = exc.detail
             if isinstance(detail, list):
                 detail = "; ".join(str(item) for item in detail)
+            if isinstance(detail, dict):
+                return RuntimeError(self._detail_error_text(detail))
             return RuntimeError(str(detail or "Ошибка операции"))
         return RuntimeError(str(exc))
+
+    @staticmethod
+    def _detail_error_text(detail: dict[str, Any]) -> str:
+        # Link errors carry {"code", "message", "hint"}: show the message, not a Python dict repr.
+        message = str(detail.get("message") or "").strip()
+        if not message:
+            return json.dumps(detail, ensure_ascii=False)
+        hint = str(detail.get("hint") or "").strip()
+        if hint:
+            return f"{message} ({hint})"
+        code = str(detail.get("code") or "").strip()
+        if code:
+            return f"{message} [{code}]"
+        return message
 
     def task_run_doall(
         self,
@@ -485,50 +606,29 @@ class BackgroundTaskService:
         recreate_profiles: bool = True,
         hosts: list[str] | None = None,
         ensure_openvpn_multihome: bool = False,
+        ips_only: bool = False,
     ) -> dict[str, str]:
-        if progress_updater:
-            progress_updater(10, "AntiZapret: запуск doall.sh…")
         try:
-            doall_output = adapter.apply_config_changes()
+            result = apply_routing_changes(
+                adapter,
+                sync=False,
+                doall=True,
+                ips_only=ips_only,
+                recreate_profiles=recreate_profiles,
+                hosts=hosts,
+                ensure_multihome=ensure_openvpn_multihome,
+                run_config_queue=True,
+                progress=progress_updater,
+            )
         except Exception as exc:
             raise self._adapter_error(exc) from exc
-        recreate_output = ""
-        if recreate_profiles:
-            if progress_updater:
-                progress_updater(65, "AntiZapret: пересоздание профилей клиентов…")
-            try:
-                from app.services.openvpn_profile_repair import recreate_openvpn_profiles
-
-                result = recreate_openvpn_profiles(adapter, hosts=hosts)
-                if not result.success:
-                    raise RuntimeError(
-                        result.errors[0] if result.errors else "Ошибка пересоздания профилей"
-                    )
-                recreate_output = result.output
-            except Exception as exc:
-                raise self._adapter_error(exc) from exc
-        multihome_output = ""
-        if ensure_openvpn_multihome:
-            if progress_updater:
-                progress_updater(90, "AntiZapret: восстановление OpenVPN multihome…")
-            try:
-                mh = adapter.ensure_openvpn_multihome(True, restart_if_unchanged=False)
-                if isinstance(mh, dict):
-                    multihome_output = json.dumps(mh, ensure_ascii=False)
-                else:
-                    multihome_output = str(mh or "")
-            except Exception as exc:
-                raise self._adapter_error(exc) from exc
-        combined = "\n".join(
-            part for part in [doall_output, recreate_output, multihome_output] if part
-        ).strip()
         return {
             "message": (
                 "doall и пересоздание профилей клиентов выполнены успешно"
                 if recreate_profiles
                 else "doall выполнен успешно (профили не пересоздавались)"
             ),
-            "output": combined,
+            "output": format_apply_output(result),
         }
 
     def task_routing_apply(
@@ -540,24 +640,23 @@ class BackgroundTaskService:
         hosts: list[str] | None = None,
         ensure_openvpn_multihome: bool = False,
     ) -> dict[str, str]:
-        if progress_updater:
-            progress_updater(5, "Синхронизация провайдеров…")
         try:
-            sync_output = adapter.sync_cidr_providers()
+            # Routing apply only rewrites CIDR files: hosts/adblock lists are untouched, skip their download.
+            result = apply_routing_changes(
+                adapter,
+                sync=True,
+                doall=True,
+                ips_only=True,
+                recreate_profiles=recreate_profiles,
+                hosts=hosts,
+                ensure_multihome=ensure_openvpn_multihome,
+                progress=progress_updater,
+            )
         except Exception as exc:
             raise self._adapter_error(exc) from exc
-        sync_text = json.dumps(sync_output, ensure_ascii=False) if isinstance(sync_output, dict) else str(sync_output or "")
-        result = self.task_run_doall(
-            adapter,
-            progress_updater,
-            recreate_profiles=recreate_profiles,
-            hosts=hosts,
-            ensure_openvpn_multihome=ensure_openvpn_multihome,
-        )
-        combined = "\n".join(part for part in [sync_text, result.get("output", "")] if part).strip()
         return {
             "message": "Маршрутизация применена (doall.sh)",
-            "output": combined,
+            "output": format_apply_output(result),
         }
 
     def make_routing_apply_for_node_callable(
@@ -613,14 +712,23 @@ class BackgroundTaskService:
 
         return _callable
 
-    def task_update_system(self, progress_updater: Callable[[int, str, str | None], None] | None = None) -> dict[str, str]:
+    def task_update_system(
+        self,
+        progress_updater: Callable[[int, str, str | None], None] | None = None,
+        *,
+        allow_local_build: bool = False,
+    ) -> dict[str, str]:
         from app.services.system_update import apply_controller_update
 
         def _progress(percent: int, stage: str) -> None:
             if progress_updater:
                 progress_updater(percent, stage)
 
-        result = apply_controller_update(repo_root=PROJECT_ROOT, progress=_progress)
+        result = apply_controller_update(
+            repo_root=PROJECT_ROOT,
+            progress=_progress,
+            allow_local_build=allow_local_build,
+        )
         if not result.get("success"):
             error_text = "; ".join(result.get("errors") or []) or "Обновление не выполнено"
             raise RuntimeError(error_text)
@@ -629,14 +737,23 @@ class BackgroundTaskService:
             "output": str(result.get("output") or ""),
         }
 
-    def task_rebuild_frontend(self, progress_updater: Callable[[int, str, str | None], None] | None = None) -> dict[str, str]:
+    def task_rebuild_frontend(
+        self,
+        progress_updater: Callable[[int, str, str | None], None] | None = None,
+        *,
+        allow_local_build: bool = False,
+    ) -> dict[str, str]:
         from app.services.system_update import apply_controller_rebuild
 
         def _progress(percent: int, stage: str) -> None:
             if progress_updater:
                 progress_updater(percent, stage)
 
-        result = apply_controller_rebuild(repo_root=PROJECT_ROOT, progress=_progress)
+        result = apply_controller_rebuild(
+            repo_root=PROJECT_ROOT,
+            progress=_progress,
+            allow_local_build=allow_local_build,
+        )
         if not result.get("success"):
             error_text = "; ".join(result.get("errors") or []) or "Пересборка не выполнена"
             raise RuntimeError(error_text)
@@ -669,7 +786,7 @@ class BackgroundTaskService:
             raise RuntimeError(f"Неизвестный режим публикации: {mode}")
 
         uvicorn_modes = {"uvicorn_le", "uvicorn_selfsigned", "uvicorn_custom"}
-        backend_port = int(payload.get("backend_port") or 8000)
+        backend_port = int(payload.get("backend_port") or DEFAULT_BACKEND_PORT)
         domain = str(payload.get("domain") or "").strip()
         ssl_cert = str(payload.get("ssl_cert") or "").strip()
         ssl_key = str(payload.get("ssl_key") or "").strip()
@@ -823,7 +940,7 @@ class BackgroundTaskService:
         env_path = APP_ROOT / ".env"
         env = EnvFileService(env_path)
         mode = str(payload.get("publish_mode") or env.get_env_value("PUBLISH_MODE", "") or "").strip()
-        backend_port = str(payload.get("backend_port") or env.get_env_value("BACKEND_PORT", "8000") or "8000")
+        backend_port = str(payload.get("backend_port") or env.get_env_value("BACKEND_PORT", str(DEFAULT_BACKEND_PORT)) or DEFAULT_BACKEND_PORT)
         domain = str(payload.get("domain") or env.get_env_value("DOMAIN", "") or "").strip().split(":")[0]
         ssl_cert = str(payload.get("ssl_cert") or env.get_env_value("SSL_CERT", "") or "").strip()
         ssl_key = str(payload.get("ssl_key") or env.get_env_value("SSL_KEY", "") or "").strip()
@@ -903,64 +1020,6 @@ class BackgroundTaskService:
             "portal_domain": portal_domain,
             "access_url": access_url,
             "publish_mode": mode,
-        }
-
-    def task_portal_readiness(
-        self,
-        payload: dict[str, object],
-        progress_updater: Callable[[int, str, str | None], None] | None = None,
-        *,
-        mode: str,
-    ) -> dict[str, Any]:
-        """Run nginx portal readiness check/prepare and parse KEY=value trailer."""
-        from app.services.portal_readiness import parse_portal_readiness_trailer
-
-        captured_mode = str(mode or "").strip().lower()
-        if captured_mode not in {"check", "prepare"}:
-            raise RuntimeError(f"Неизвестный режим проверки портала: {mode}")
-
-        portal_domain = str(payload.get("portal_domain") or "").strip()
-        if not portal_domain:
-            raise RuntimeError("portal_domain обязателен")
-
-        script = PROJECT_ROOT / "scripts" / "nginx-portal-readiness.sh"
-        if not script.is_file():
-            raise RuntimeError(f"Скрипт не найден: {script}")
-
-        flag = "--check" if captured_mode == "check" else "--prepare"
-        cmd_env: dict[str, str] = {
-            "NON_INTERACTIVE": "true",
-            "PORTAL_DOMAIN": portal_domain,
-            "DOMAIN": str(payload.get("domain") or "").strip(),
-            "PUBLISH_MODE": str(payload.get("publish_mode") or "").strip(),
-        }
-
-        if progress_updater:
-            progress_updater(
-                30,
-                "Проверка готовности портала…"
-                if captured_mode == "check"
-                else "Подготовка портала…",
-            )
-
-        stdout, stderr = self.run_checked_command(
-            ["bash", str(script), flag],
-            cwd=PROJECT_ROOT,
-            timeout=120,
-            env=cmd_env,
-        )
-
-        log_output = "\n".join(part for part in [stdout, stderr] if part).strip()
-        parsed = parse_portal_readiness_trailer(log_output)
-
-        ready = bool(parsed.get("ready"))
-        message = str(parsed.get("message") or "").strip() or ("Готово" if ready else "Требуется внимание")
-
-        return {
-            "message": message,
-            "log": log_output,
-            "output": log_output,
-            **parsed,
         }
 
     def start_cidr_runner(self, task_id: str, runner: Callable) -> None:
@@ -1055,16 +1114,69 @@ class BackgroundTaskService:
         _submit_in_current_context(_worker)
 
     def build_accepted_payload(self, task: BackgroundTask, message: str) -> dict[str, Any]:
+        from app.config import get_settings
+        from app.services.panel_paths import api_prefix
+
         payload = self.serialize_background_task(task)
         payload.update(
             {
                 "success": True,
                 "queued": True,
                 "message": message,
-                "status_url": f"/api/tasks/{task.id}",
+                "status_url": f"{api_prefix(get_settings())}/tasks/{task.id}",
             }
         )
         return payload
+
+
+def _subject_node_id(subject_key: str | None) -> int | None:
+    """Node id from a ``node:<id>:<scope>`` subject key; None when not pinned."""
+    parts = (subject_key or "").split(":")
+    if len(parts) >= 2 and parts[0] == "node":
+        try:
+            return int(parts[1])
+        except ValueError:
+            return None
+    return None
+
+
+def find_active_heavy_apply_task(
+    db: Session,
+    *,
+    node_id: int | None = None,
+) -> BackgroundTask | None:
+    """Unfinished heavy apply task, newest first.
+
+    ``node_id`` only narrows node-pinned tasks (``config_apply``,
+    ``recreate_profiles``): a task without a node in its subject key may act on
+    any node and therefore conflicts with every node.
+    """
+    active = list(
+        db.query(BackgroundTask)
+        .filter(
+            BackgroundTask.task_type.in_(HEAVY_APPLY_TASK_TYPES),
+            BackgroundTask.status.in_(["queued", "running"]),
+        )
+        .order_by(BackgroundTask.created_at.desc())
+        .all()
+    )
+    for task in active:
+        if node_id is None:
+            return task
+        pinned = _subject_node_id(task.subject_key)
+        if pinned is None or pinned == node_id:
+            return task
+    return None
+
+
+def assert_heavy_apply_idle(db: Session, *, node_id: int | None = None) -> None:
+    """Reject a second heavy apply with 409 while another one is unfinished."""
+    active = find_active_heavy_apply_task(db, node_id=node_id)
+    if active is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Применение уже выполняется: {active.task_type}",
+        )
 
 
 background_task_service = BackgroundTaskService()

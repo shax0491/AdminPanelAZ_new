@@ -1,10 +1,16 @@
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_DEFAULT_SECRET_KEY = "change-me-in-production-use-long-random-string"
+DEFAULT_SECRET_KEY = "change-me-in-production-use-long-random-string"
+DEFAULT_NODE_AGENT_KEY = "change-me-node-agent-key"
+DEFAULT_ADMIN_PASSWORD = "admin"
+
+# Порт, который слушает uvicorn и на который смотрит nginx, если BACKEND_PORT не задан.
+DEFAULT_BACKEND_PORT = 8000
 
 
 class Settings(BaseSettings):
@@ -12,9 +18,10 @@ class Settings(BaseSettings):
 
     app_name: str = "AdminPanel AntiZapret"
     app_env: str = "development"
-    secret_key: str = _DEFAULT_SECRET_KEY
+    secret_key: str = DEFAULT_SECRET_KEY
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
+    sensitive_reauth_window_seconds: int = 300
     refresh_token_expire_days: int = 7
     refresh_token_cookie_name: str = "refresh_token"
     refresh_token_cookie_secure: bool = False
@@ -56,7 +63,7 @@ class Settings(BaseSettings):
     antizapret_path: Path = Path("/root/antizapret")
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
     default_admin_username: str = "admin"
-    default_admin_password: str = "admin"
+    default_admin_password: str = DEFAULT_ADMIN_PASSWORD
     default_admin_must_change_password: bool = True
     allow_internal_nodes: bool = False
     local_antizapret_enabled: bool = True
@@ -153,6 +160,7 @@ class Settings(BaseSettings):
     retention_enabled: bool = True
     retention_interval_hours: int = 24
     traffic_sample_retention_days: int = 90
+    traffic_sample_raw_days: int = 7
     traffic_session_retention_days: int = 30
     action_log_retention_days: int = 365
     user_messages_retention_days: int = 180
@@ -260,7 +268,26 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        origins: list[str] = []
+        for raw in self.cors_origins.split(","):
+            origin = raw.strip().rstrip("/")
+            if not origin or origin in {"*", "null"}:
+                continue
+            parsed = urlsplit(origin)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                continue
+            if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+                continue
+            if (
+                self.is_production
+                and parsed.scheme == "http"
+                and (parsed.hostname or "").lower() not in {"localhost", "127.0.0.1", "::1"}
+            ):
+                continue
+            normalized = f"{parsed.scheme}://{parsed.netloc}"
+            if normalized not in origins:
+                origins.append(normalized)
+        return origins
 
     @property
     def trusted_proxy_ip_list(self) -> list[str]:

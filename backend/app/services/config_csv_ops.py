@@ -13,13 +13,21 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import SessionLocal
-from app.models import AmneziaWg2AccessPolicy, OpenVpnAccessPolicy, User, VpnConfig, VpnType, WgAccessPolicy
-from app.services.access_policy import AccessPolicyService
+from app.models import (
+    AmneziaWg2AccessPolicy,
+    Node,
+    OpenVpnAccessPolicy,
+    User,
+    VpnConfig,
+    VpnType,
+    WgAccessPolicy,
+)
+from app.services.access_policy import policy_service_for_node, reapply_wireguard_blocks
 from app.services.awg2 import require_awg2_installed
 from app.services.background_tasks import background_task_service
 from app.services.client_names import validate_new_client_name
 from app.services.feature_guards import get_feature_service, require_vpn_type
-from app.services.node_manager import get_active_adapter, get_active_node, get_node_antizapret_path
+from app.services.node_manager import get_adapter_for_node
 from app.services.node_sync.groups import require_ha_primary_for_client_ops
 from app.services.node_sync.client_sync import enqueue_maybe_replicate_create
 from app.services.node_sync.policy_sync import maybe_replicate_policy_op
@@ -67,16 +75,24 @@ def _encode_block_mode(policy) -> str:
     return ""
 
 
-def _policy_row(db: Session, *, node_id: int, client_name: str, vpn_type: VpnType):
+def _policy_lookup_key(client_name: str, vpn_type: VpnType) -> tuple[str, VpnType]:
     if vpn_type == VpnType.openvpn:
-        return (
-            db.query(OpenVpnAccessPolicy)
-            .filter(OpenVpnAccessPolicy.node_id == node_id, OpenVpnAccessPolicy.client_name == client_name)
-            .first()
-        )
-    lookup_name = client_name.strip().lower()
-    model = AmneziaWg2AccessPolicy if vpn_type == VpnType.amneziawg2 else WgAccessPolicy
-    return db.query(model).filter(model.node_id == node_id, model.client_name == lookup_name).first()
+        return client_name, vpn_type
+    return client_name.strip().lower(), vpn_type
+
+
+def _policies_for_node(db: Session, *, node_id: int) -> dict[tuple[str, VpnType], Any]:
+    """Every access policy of the node, keyed like _policy_row used to look them up."""
+    policies: dict[tuple[str, VpnType], Any] = {}
+    for row in db.query(OpenVpnAccessPolicy).filter(OpenVpnAccessPolicy.node_id == node_id).all():
+        policies[_policy_lookup_key(row.client_name, VpnType.openvpn)] = row
+    for model, vpn_type in (
+        (WgAccessPolicy, VpnType.wireguard),
+        (AmneziaWg2AccessPolicy, VpnType.amneziawg2),
+    ):
+        for row in db.query(model).filter(model.node_id == node_id).all():
+            policies[_policy_lookup_key(row.client_name, vpn_type)] = row
+    return policies
 
 
 def _parse_block_mode(raw: str) -> tuple[str | None, int | None]:
@@ -127,7 +143,8 @@ def _parse_policy_fields(row: dict[str, str]) -> dict[str, Any]:
 def _apply_csv_policies_on_primary(
     db: Session,
     *,
-    node_id: int,
+    node: Node,
+    adapter,
     client_name: str,
     vpn_type: VpnType,
     actor_username: str,
@@ -141,13 +158,7 @@ def _apply_csv_policies_on_primary(
     if limit_bytes is None and block_op is None:
         return
 
-    adapter = get_active_adapter(db)
-    svc = AccessPolicyService(
-        db,
-        antizapret_path=get_node_antizapret_path(db),
-        node_id=node_id,
-        adapter=adapter,
-    )
+    svc = policy_service_for_node(db, node, adapter=adapter)
 
     if limit_bytes is not None:
         if vpn_type == VpnType.openvpn:
@@ -248,8 +259,9 @@ def iter_config_export_csv(db: Session, *, node_id: int):
         .order_by(VpnConfig.id)
         .all()
     )
+    policies = _policies_for_node(db, node_id=node_id)
     for config, owner_username in rows:
-        policy = _policy_row(db, node_id=node_id, client_name=config.client_name, vpn_type=config.vpn_type)
+        policy = policies.get(_policy_lookup_key(config.client_name, config.vpn_type))
         limit_bytes = policy.traffic_limit_bytes if policy and policy.traffic_limit_bytes is not None else ""
         limit_days = policy.traffic_limit_period_days if policy and policy.traffic_limit_period_days is not None else ""
         block_mode = _encode_block_mode(policy)
@@ -285,6 +297,11 @@ def parse_import_csv(content: bytes) -> list[dict[str, str]]:
 
     rows: list[dict[str, str]] = []
     for idx, row in enumerate(reader, start=2):
+        extras = row.pop(None, None) or []
+        if any((value or "").strip() for value in extras):
+            raise ValueError(
+                f"Строка {idx}: лишние значения без заголовка — проверьте кавычки и запятые в строке"
+            )
         if not any((v or "").strip() for v in row.values()):
             continue
         parsed: dict[str, str] = {}
@@ -330,6 +347,11 @@ def _import_single_row(
         if not 1 <= cert_expire_days <= 3650:
             return {"line": row.get("_line"), "ok": False, "error": "cert_expire_days должен быть от 1 до 3650"}
 
+    try:
+        policy_fields = _parse_policy_fields(row)
+    except ValueError as exc:
+        return {"line": row.get("_line"), "client_name": client_name, "ok": False, "error": str(exc)}
+
     existing = (
         db.query(VpnConfig)
         .filter(
@@ -342,7 +364,7 @@ def _import_single_row(
     if existing:
         return {"line": row.get("_line"), "client_name": client_name, "ok": False, "error": "уже существует"}
     try:
-        validate_new_client_name(db, node_id=node_id, client_name=client_name)
+        validate_new_client_name(db, node_id=node_id, client_name=client_name, owner_id=owner_id)
     except ValueError as exc:
         return {"line": row.get("_line"), "client_name": client_name, "ok": False, "error": str(exc)}
 
@@ -351,8 +373,12 @@ def _import_single_row(
     except Exception as exc:
         return {"line": row.get("_line"), "client_name": client_name, "ok": False, "error": str(exc)}
 
-    adapter = get_active_adapter(db)
+    node = db.get(Node, node_id)
+    if node is None:
+        return {"line": row.get("_line"), "client_name": client_name, "ok": False, "error": "узел конфигурации не найден"}
+
     try:
+        adapter = get_adapter_for_node(node)
         if vpn_type == VpnType.openvpn:
             adapter.add_openvpn_client(client_name, cert_expire_days or 3650)
         elif vpn_type == VpnType.amneziawg2:
@@ -380,6 +406,13 @@ def _import_single_row(
     db.commit()
     db.refresh(config)
 
+    enqueue_maybe_replicate_create(
+        db,
+        node_id=node_id,
+        primary_config=config,
+        created_by_username=actor_username,
+    )
+
     # I7: stamp owner subscription deadline onto the new profile policy.
     try:
         from app.services.user_subscription import apply_owner_access_until_to_config
@@ -399,20 +432,10 @@ def _import_single_row(
         )
 
     try:
-        policy_fields = _parse_policy_fields(row)
-    except ValueError as exc:
-        return {
-            "line": row.get("_line"),
-            "client_name": client_name,
-            "config_id": config.id,
-            "ok": False,
-            "error": str(exc),
-        }
-
-    try:
         _apply_csv_policies_on_primary(
             db,
-            node_id=node_id,
+            node=node,
+            adapter=adapter,
             client_name=client_name,
             vpn_type=vpn_type,
             actor_username=actor_username,
@@ -424,16 +447,8 @@ def _import_single_row(
             "client_name": client_name,
             "config_id": config.id,
             "ok": False,
-            "error": f"политика: {exc}",
+            "error": f"клиент создан, политика не применена: {exc}",
         }
-
-    enqueue_maybe_replicate_create(
-        db,
-        node_id=node_id,
-        primary_config=config,
-        created_by_username=actor_username,
-    )
-
 
     try:
         _replicate_csv_policies(
@@ -450,7 +465,7 @@ def _import_single_row(
             "client_name": client_name,
             "config_id": config.id,
             "ok": False,
-            "error": f"репликация политики: {exc}",
+            "error": f"клиент создан, политика не реплицирована: {exc}",
         }
 
     return {
@@ -462,18 +477,33 @@ def _import_single_row(
     }
 
 
+def _reapply_blocks_after_import(node_id: int) -> None:
+    """One re-block per import: creating WireGuard clients returns blocked peers to the interface."""
+    db = SessionLocal()
+    try:
+        node = db.get(Node, node_id)
+        if node is not None:
+            reapply_wireguard_blocks(db, node, get_adapter_for_node(node))
+    except Exception as exc:  # noqa: BLE001 - the operation itself is done; the periodic policy sync retries
+        logger.warning("WireGuard blocks were not re-applied on node %s: %s", node_id, exc)
+    finally:
+        db.close()
+
+
 def run_config_csv_import(
     *,
     rows: list[dict[str, str]],
     actor_username: str,
     default_owner_id: int,
+    node_id: int,
     progress_updater: Callable[[int, str, str | None], None] | None = None,
 ) -> dict[str, Any]:
     db = SessionLocal()
     try:
-        node = get_active_node(db)
+        node = db.get(Node, node_id)
+        if node is None:
+            raise ValueError("Узел конфигураций не найден")
         require_ha_primary_for_client_ops(db, node=node)
-        node_id = node.id
         users = db.query(User).filter(User.is_active.is_(True)).all()
         owner_by_username = {u.username: u.id for u in users}
     finally:
@@ -511,6 +541,7 @@ def run_config_csv_import(
             pct = int(idx * 100 / total)
             progress_updater(pct, f"{label} ({idx}/{total})")
 
+    _reapply_blocks_after_import(node_id)
     recreate_warnings = _recreate_ovpn_profiles_after_import(
         succeeded, node_id=node_id, progress_updater=progress_updater
     )
@@ -557,8 +588,11 @@ def _recreate_ovpn_profiles_after_import(
         hosts = load_node_remote_hosts(db, node_id)
         if not hosts:
             return []
-        adapter = get_active_adapter(db)
         try:
+            node = db.get(Node, node_id)
+            if node is None:
+                return [f"Узел {node_id} не найден"]
+            adapter = get_adapter_for_node(node)
             result = finalize_openvpn_profiles_after_add(
                 adapter,
                 client_names=ovpn_names,
@@ -573,23 +607,28 @@ def _recreate_ovpn_profiles_after_import(
 
 
 def enqueue_config_csv_import(
-    db: Session,
     *,
     rows: list[dict[str, str]],
+    node_id: int,
     actor: User,
 ) -> str:
+    # The task outlives the request session, so it must not touch ORM objects.
+    actor_username = actor.username
+    default_owner_id = actor.id
+
     def task_callable(progress_updater=None):
         return run_config_csv_import(
             rows=rows,
-            actor_username=actor.username,
-            default_owner_id=actor.id,
+            node_id=node_id,
+            actor_username=actor_username,
+            default_owner_id=default_owner_id,
             progress_updater=progress_updater,
         )
 
     task = background_task_service.enqueue_background_task(
         "config_csv_import",
         task_callable,
-        created_by_username=actor.username,
+        created_by_username=actor_username,
         queued_message=f"Импорт CSV: {len(rows)} клиент(ов)",
     )
     return task.id

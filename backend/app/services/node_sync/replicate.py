@@ -13,14 +13,12 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.models import Node, NodeSyncGroup, SyncStatus, VpnConfig, VpnType
 from app.services.action_log import log_action
-from app.services.access_policy import delete_client_access_policies, forget_deleted_openvpn_client
 from app.services.node_manager import get_adapter_for_node
 from app.services.node_sync.groups import get_replica_nodes, is_auto_sync_enabled
-from app.services.node_sync.group_status import group_is_pending, notify_replica_drift
+from app.services.node_sync.group_status import group_is_pending, has_open_problem, notify_replica_drift
 from app.services.node_sync.vpn_state_sync import (
     ReplicaRuntimeError,
     _error_detail,
-    sync_openvpn_pki_from_primary,
     sync_vpn_crypto_from_primary,
 )
 from app.services.policy_import import copy_single_client_policy
@@ -65,7 +63,7 @@ class ReplicateResult:
 
 @dataclass(frozen=True)
 class _OperationSpec:
-    handler: Callable[[Session, NodeSyncGroup, dict[str, Any]], ReplicateResult] | None
+    handler: Callable[[Session, NodeSyncGroup, dict[str, Any]], ReplicateResult]
     set_synced_on_success: bool = True
     audit_on_partial_failure: bool = False
 
@@ -93,6 +91,41 @@ def _primary_adapter(db: Session, group: NodeSyncGroup):
     return get_adapter_for_node(primary_node)
 
 
+def _classify_replica_failure(node: Node, exc: Exception, result: ReplicateResult) -> bool:
+    """Record a replica failure: ``ReplicaRuntimeError`` is drift, everything else is an error.
+
+    Returns True when the replica is merely in drift (files copied, runtime not applied),
+    so the caller keeps updating shadow rows; False when the replica must be skipped.
+    """
+    entry = {"node_id": node.id, "node_name": node.name, "error": _error_detail(exc)}
+    if isinstance(exc, ReplicaRuntimeError):
+        logger.warning(
+            "HA auto-sync %s: runtime not applied on replica %s: %s",
+            result.operation.value,
+            node.name,
+            exc,
+        )
+        result.drifts.append(entry)
+        return True
+    logger.warning(
+        "HA auto-sync %s failed on replica %s: %s",
+        result.operation.value,
+        node.name,
+        exc,
+    )
+    result.errors.append(entry)
+    return False
+
+
+def copy_primary_config_fields(shadow: VpnConfig, primary_config: VpnConfig) -> None:
+    """Mirror the primary config metadata onto its replica shadow row."""
+    shadow.owner_id = primary_config.owner_id
+    shadow.description = primary_config.description
+    shadow.cert_expire_days = primary_config.cert_expire_days
+    shadow.cert_expires_at = primary_config.cert_expires_at
+    shadow.expires_at = primary_config.expires_at
+
+
 def upsert_shadow_config(
     db: Session,
     group: NodeSyncGroup,
@@ -104,8 +137,7 @@ def upsert_shadow_config(
     if existing is not None:
         existing.sync_group_id = group.id
         existing.ha_primary_config_id = primary_config.id
-        existing.cert_expires_at = primary_config.cert_expires_at
-        existing.expires_at = primary_config.expires_at
+        copy_primary_config_fields(existing, primary_config)
         return existing
 
     shadow = VpnConfig(
@@ -143,22 +175,11 @@ def _handle_client_create(db: Session, group: NodeSyncGroup, payload: dict[str, 
                 db=db,
                 replica_node=replica_node,
                 client_name=primary_config.client_name,
-            )
-        except ReplicaRuntimeError as exc:
-            logger.warning("HA auto-sync create: runtime not applied on replica %s: %s", replica_node.name, exc)
-            result.drifts.append(
-                {"node_id": replica_node.id, "node_name": replica_node.name, "error": _error_detail(exc)}
+                openvpn_multihome=replica_node.openvpn_multihome,
             )
         except Exception as exc:
-            logger.warning(
-                "HA auto-sync create failed on replica %s: %s",
-                replica_node.name,
-                exc,
-            )
-            result.errors.append(
-                {"node_id": replica_node.id, "node_name": replica_node.name, "error": _error_detail(exc)}
-            )
-            continue
+            if not _classify_replica_failure(replica_node, exc, result):
+                continue
 
         existing = (
             db.query(VpnConfig)
@@ -170,8 +191,7 @@ def _handle_client_create(db: Session, group: NodeSyncGroup, payload: dict[str, 
             .first()
         )
         shadow = upsert_shadow_config(db, group, replica_node.id, primary_config, existing)
-        # Скопировать политику доступа (block/limit/access_until) на свежую shadow-строку —
-        # синхронный replicate_inherited_access_until в provision_config гонялся до её создания.
+        # Политика доступа (block/limit/access_until) копируется только после создания shadow-строки.
         if primary_node is not None:
             copy_single_client_policy(
                 db,
@@ -184,54 +204,6 @@ def _handle_client_create(db: Session, group: NodeSyncGroup, payload: dict[str, 
 
     primary_config.sync_group_id = group.id
     primary_config.ha_primary_config_id = None
-    return result
-
-
-def _handle_client_delete(db: Session, group: NodeSyncGroup, payload: dict[str, Any]) -> ReplicateResult:
-    primary_config: VpnConfig = payload["primary_config"]
-    result = ReplicateResult(operation=ReplicateOperation.CLIENT_DELETE)
-    primary_adapter = _primary_adapter(db, group)
-
-    for shadow in get_shadow_configs(db, group, primary_config):
-        # Коммит до сетевого вызова: удаление shadow на этой итерации не должно
-        # держать write-lock, пока идёт сеть к следующей реплике.
-        db.commit()
-        replica_node = db.get(Node, shadow.node_id)
-        if not replica_node:
-            db.delete(shadow)
-            continue
-        try:
-            replica_adapter = get_adapter_for_node(replica_node)
-            sync_vpn_crypto_from_primary(
-                primary_adapter,
-                replica_adapter,
-                shadow.vpn_type,
-                db=db,
-                replica_node=replica_node,
-            )
-        except ReplicaRuntimeError as exc:
-            logger.warning("HA auto-sync delete: runtime not applied on replica %s: %s", replica_node.name, exc)
-            result.drifts.append(
-                {"node_id": replica_node.id, "node_name": replica_node.name, "error": _error_detail(exc)}
-            )
-        except Exception as exc:
-            logger.warning(
-                "HA auto-sync delete failed on replica %s: %s",
-                replica_node.name,
-                exc,
-            )
-            result.errors.append(
-                {"node_id": replica_node.id, "node_name": replica_node.name, "error": _error_detail(exc)}
-            )
-            continue
-        result.successes.append({"node_id": replica_node.id, "config_id": shadow.id})
-        if shadow.vpn_type == VpnType.openvpn:
-            forget_deleted_openvpn_client(
-                db, replica_adapter, node_id=replica_node.id, client_name=shadow.client_name
-            )
-        delete_client_access_policies(db, shadow)
-        db.delete(shadow)
-
     return result
 
 
@@ -252,30 +224,38 @@ def _handle_client_renew_cert(db: Session, group: NodeSyncGroup, payload: dict[s
         db.commit()
         shadow = shadow_by_node_id.get(replica_node.id)
         try:
-            sync_openvpn_pki_from_primary(
+            sync_vpn_crypto_from_primary(
                 primary_adapter,
                 get_adapter_for_node(replica_node),
+                VpnType.openvpn,
                 openvpn_multihome=replica_node.openvpn_multihome,
                 db=db,
                 replica_node=replica_node,
+                # Перевыпуск одного клиента не должен копировать все профили узла.
+                client_name=primary_config.client_name,
             )
             if shadow is not None:
                 shadow.cert_expire_days = cert_expire_days
                 shadow.cert_expires_at = primary_config.cert_expires_at
                 db.flush()
         except Exception as exc:
-            logger.warning(
-                "HA auto-sync cert renew%s failed on replica %s: %s",
-                " fallback" if shadow is None else "",
-                replica_node.name,
-                exc,
-            )
-            result.errors.append(
-                {"node_id": replica_node.id, "node_name": replica_node.name, "error": _error_detail(exc)}
-            )
+            _classify_replica_failure(replica_node, exc, result)
             continue
         if shadow is None:
-            result.successes.append({"node_id": replica_node.id, "node_name": replica_node.name, "fallback": True})
+            existing = (
+                db.query(VpnConfig)
+                .filter(
+                    VpnConfig.node_id == replica_node.id,
+                    VpnConfig.client_name == primary_config.client_name,
+                    VpnConfig.vpn_type == primary_config.vpn_type,
+                )
+                .first()
+            )
+            shadow = upsert_shadow_config(db, group, replica_node.id, primary_config, existing)
+            shadow.cert_expire_days = cert_expire_days
+            shadow.cert_expires_at = primary_config.cert_expires_at
+            db.flush()
+            result.successes.append({"node_id": replica_node.id, "config_id": shadow.id})
         else:
             result.successes.append({"node_id": replica_node.id, "config_id": shadow.id})
 
@@ -306,29 +286,11 @@ def _handle_client_metadata_patch(db: Session, group: NodeSyncGroup, payload: di
     return result
 
 
-def _stub_not_implemented(
-    db: Session,
-    group: NodeSyncGroup,
-    payload: dict[str, Any],
-    *,
-    operation: ReplicateOperation,
-) -> ReplicateResult:
-    del db, group, payload
-    return ReplicateResult(
-        operation=operation,
-        errors=[{"error": f"{operation.value} is not implemented yet"}],
-    )
-
-
 _OPERATION_REGISTRY: dict[ReplicateOperation, _OperationSpec] = {
     ReplicateOperation.CLIENT_CREATE: _OperationSpec(
         handler=_handle_client_create,
         set_synced_on_success=True,
         audit_on_partial_failure=True,
-    ),
-    ReplicateOperation.CLIENT_DELETE: _OperationSpec(
-        handler=_handle_client_delete,
-        set_synced_on_success=False,
     ),
     ReplicateOperation.CLIENT_RENEW_CERT: _OperationSpec(
         handler=_handle_client_renew_cert,
@@ -340,12 +302,19 @@ _OPERATION_REGISTRY: dict[ReplicateOperation, _OperationSpec] = {
         set_synced_on_success=True,
         audit_on_partial_failure=True,
     ),
-    ReplicateOperation.POLICY_APPLY: _OperationSpec(handler=None),
-    ReplicateOperation.POLICY_COPY_ALL: _OperationSpec(handler=None),
-    ReplicateOperation.CONFIG_FILES_WRITE: _OperationSpec(handler=None),
-    ReplicateOperation.ANTIZAPRET_SETTINGS_PATCH: _OperationSpec(handler=None),
-    ReplicateOperation.ROUTING_APPLY: _OperationSpec(handler=None),
-    ReplicateOperation.CIDR_DEPLOY_FILES: _OperationSpec(handler=None),
+}
+
+# Операции, которые доменные модули выполняют сами (и сами зовут finalize_replicate_outcome).
+# Вызов через реестр для них не нужен и не должен менять sync_status группы.
+_DOMAIN_HANDLED_OPERATIONS: dict[ReplicateOperation, str] = {
+    ReplicateOperation.POLICY_APPLY: "policy_sync.replicate_policy_op",
+    ReplicateOperation.POLICY_COPY_ALL: "policy_sync.heal_policy_drift",
+    ReplicateOperation.CONFIG_FILES_WRITE: "config_sync.replicate_config_files",
+    ReplicateOperation.ANTIZAPRET_SETTINGS_PATCH: "antizapret_sync.replicate_antizapret_settings",
+    ReplicateOperation.ROUTING_APPLY: "antizapret_sync.enqueue_ha_routing_apply_replicas",
+    ReplicateOperation.CIDR_DEPLOY_FILES: "provider_sync.deploy_compiled_providers_to_replicas",
+    ReplicateOperation.OPENVPN_DISCONNECT: "client_ops_sync.replicate_openvpn_disconnect",
+    ReplicateOperation.CLIENT_DELETE: "client_sync._sync_delete_to_replicas_disk",
 }
 
 
@@ -412,10 +381,9 @@ def finalize_replicate_outcome(
             notify_drift = group.sync_status != SyncStatus.drift
             group.sync_status = SyncStatus.drift
             group.last_sync_error = result.drifts[0]["error"]
-        elif set_synced_on_success:
-            group.sync_status = SyncStatus.synced
-            group.last_sync_error = None
-        else:
+        elif not has_open_problem(group):
+            if set_synced_on_success:
+                group.sync_status = SyncStatus.synced
             group.last_sync_error = None
 
     db.commit()
@@ -460,29 +428,19 @@ def replicate_to_replicas(
 
     spec = _OPERATION_REGISTRY.get(operation)
     if spec is None:
-        result = ReplicateResult(
+        domain_owner = _DOMAIN_HANDLED_OPERATIONS.get(operation)
+        if domain_owner is not None:
+            logger.warning(
+                "replicate_to_replicas(%s) обслуживается %s — статус группы не меняется",
+                operation.value,
+                domain_owner,
+            )
+            return ReplicateResult(operation=operation, skipped=True)
+        logger.warning("unknown replicate operation: %s", operation.value)
+        return ReplicateResult(
             operation=operation,
             errors=[{"error": f"unknown replicate operation: {operation.value}"}],
         )
-        finalize_replicate_outcome(
-            db,
-            group,
-            result,
-            payload=payload,
-            set_synced_on_success=False,
-        )
-        return result
-
-    if spec.handler is None:
-        result = _stub_not_implemented(db, group, payload, operation=operation)
-        finalize_replicate_outcome(
-            db,
-            group,
-            result,
-            payload=payload,
-            set_synced_on_success=False,
-        )
-        return result
 
     result = spec.handler(db, group, payload)
     finalize_replicate_outcome(

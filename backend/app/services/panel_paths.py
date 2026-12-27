@@ -15,6 +15,7 @@ _RESERVED_PREFIXES = frozenset(
         "/.well-known",
         "/metrics",
         "/robots.txt",
+        "/p",
     }
 )
 _SEGMENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
@@ -51,6 +52,18 @@ def normalize_access_path(raw: str | None) -> str:
         if normalized == reserved or normalized.startswith(f"{reserved}/"):
             raise AccessPathError(f"ACCESS_PATH '{normalized}' conflicts with reserved path {reserved}")
     return normalized
+
+
+def normalize_access_path_input(raw: str | None) -> str:
+    """Validate admin-supplied ACCESS_PATH without silently collapsing protocol-relative slashes."""
+    if raw is None:
+        return ""
+    value = str(raw).strip()
+    if not value or value == "/":
+        return ""
+    if value.startswith("//") or "//" in value.rstrip("/"):
+        raise AccessPathError("ACCESS_PATH must not contain '//'")
+    return normalize_access_path(value)
 
 
 def access_path(settings: Settings) -> str:
@@ -109,20 +122,6 @@ def strip_access_path(path: str, settings: Settings) -> str:
         stripped = path[len(prefix) :]
         return stripped or "/"
     return path
-
-
-def expand_paths_for_access(settings: Settings, paths: tuple[str, ...]) -> tuple[str, ...]:
-    """Duplicate path prefixes with ACCESS_PATH for noindex / matching."""
-    prefix = access_path(settings)
-    if not prefix:
-        return paths
-    expanded: list[str] = []
-    for path in paths:
-        if path == "/":
-            expanded.extend([prefix, f"{prefix}/"])
-        else:
-            expanded.append(with_access_path(settings, path))
-    return tuple(expanded)
 
 
 def is_api_path(path: str, settings: Settings) -> bool:

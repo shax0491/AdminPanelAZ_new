@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional
-
-from sqlalchemy.orm import Session
+from typing import TYPE_CHECKING, Optional
 
 from app.services.env_file import EnvFileService
+from app.services.protocols import protocol_module_label
 from app.services.shared_helpers import parse_bool as _parse_bool
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 RESOURCE_IMPACT_LEVELS = {
     "minimal": {"label": "минимальная"},
@@ -82,13 +84,13 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
         default=True,
         group="background",
         api_prefixes=("/api/traffic",),
-        frontend_paths=("/traffic",),
+        frontend_paths=("/monitoring",),
     ),
     FeatureToggleDefinition(
         key="wg_policy_sync",
         env_key="WG_POLICY_SYNC_ENABLED",
-        label="Синхронизация WG/AWG политик",
-        description="Периодическая сверка блокировок WireGuard/AWG с runtime (expiry, temp block, drift repair).",
+        label="Синхронизация политик WG/AWG 1.5",
+        description="Периодическая сверка блокировок WG/AWG 1.5 с runtime (expiry, temp block, drift repair).",
         icon="🛡️",
         disable_hint="Автоматическое применение WG-блокировок после перезапуска и по расписанию будет отключено.",
         resource_impact_level="medium",
@@ -111,19 +113,26 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
     FeatureToggleDefinition(
         key="openvpn",
         env_key="FEATURE_OPENVPN_ENABLED",
-        label="OpenVPN",
+        label=protocol_module_label("openvpn"),
         description="Управление клиентами OpenVPN, блокировки и лимиты трафика.",
         icon="🔐",
         disable_hint="Действия OpenVPN на главной станут недоступны.",
         resource_impact_level="minimal",
         default=True,
         group="app_module",
-        api_prefixes=("/api/client-access/openvpn",),
+        api_prefixes=(
+            "/api/client-access/openvpn",
+            "/api/openvpn-tuning",
+            "/api/dns-servers",
+            "/api/dns-aaaa",
+            "/api/openvpn-buffer-guard",
+        ),
+        frontend_paths=("/protocols/openvpn",),
     ),
     FeatureToggleDefinition(
         key="wireguard",
         env_key="FEATURE_WIREGUARD_ENABLED",
-        label="WireGuard",
+        label=protocol_module_label("wireguard"),
         description="Вкладка WireGuard, политики доступа и лимиты трафика.",
         icon="🛡️",
         disable_hint="Вкладка WireGuard и связанные действия станут недоступны.",
@@ -135,10 +144,10 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
     FeatureToggleDefinition(
         key="amneziawg",
         env_key="FEATURE_AMNEZIAWG_ENABLED",
-        label="AmneziaWG",
-        description="Вкладка AmneziaWG на главной и связанные операции с клиентами AWG.",
+        label=protocol_module_label("amneziawg"),
+        description="Вкладка AmneziaWG 1.5 на главной и связанные операции с клиентами WG/AWG 1.5.",
         icon="🛡️",
-        disable_hint="Вкладка AmneziaWG и связанные действия станут недоступны.",
+        disable_hint="Вкладка AmneziaWG 1.5 и связанные действия станут недоступны.",
         resource_impact_level="minimal",
         default=True,
         group="app_module",
@@ -147,8 +156,8 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
     FeatureToggleDefinition(
         key="logs_dashboard",
         env_key="FEATURE_LOGS_DASHBOARD_ENABLED",
-        label="Подключённые клиенты / трафик",
-        description="Разделы «Подключённые клиенты» и «Мониторинг трафика».",
+        label="Наблюдение",
+        description="Вкладки «Наблюдения»: подключения, службы, трафик, ресурсы и журналы.",
         icon="📋",
         disable_hint="Разделы трафика и логов станут недоступны.",
         resource_impact_level="low",
@@ -159,21 +168,26 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
             "/api/logs/openvpn-events",
             "/api/logs/openvpn-sockets",
             "/api/monitoring/overview",
+            "/api/monitoring/resource-history",
         ),
+        # Весь роутер мониторинга: частичный список путей оставлял stream/incidents/историю
+        # доступными при выключенном модуле «Наблюдение».
+        api_prefixes=("/api/monitoring",),
         frontend_paths=("/monitoring",),
     ),
     FeatureToggleDefinition(
         key="server_monitor",
         env_key="FEATURE_SERVER_MONITOR_ENABLED",
-        label="Мониторинг сервера",
-        description="Страница «Мониторинг сервера»: CPU/RAM, WebSocket и vnstat.",
+        label="Ресурсы хоста",
+        description="Чип «Хост» в «Наблюдении»: CPU/RAM, WebSocket и vnstat.",
         icon="🖥️",
         disable_hint="Страница «Мониторинг сервера» будет недоступна.",
         resource_impact_level="medium",
         default=True,
         group="app_module",
+        api_paths=("/api/monitoring/resource-history",),
         api_prefixes=("/api/server-monitor",),
-        frontend_paths=("/server-monitor",),
+        frontend_paths=("/monitoring",),
     ),
     FeatureToggleDefinition(
         key="routing",
@@ -192,8 +206,8 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
     FeatureToggleDefinition(
         key="antizapret_config",
         env_key="FEATURE_ANTIZAPRET_CONFIG_ENABLED",
-        label="Конфиг AntiZapret",
-        description="Раздел «Конфиг AntiZapret»: параметры setup (маршруты, порты, WARP, AdBlock).",
+        label="AntiZapret",
+        description="Раздел «AntiZapret»: параметры setup (маршруты, порты, WARP, AdBlock).",
         icon="⚙️",
         disable_hint="Раздел «Конфиг AntiZapret» и API настроек setup будут недоступны.",
         resource_impact_level="minimal",
@@ -203,7 +217,7 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
             "/api/routing/antizapret-settings",
             "/api/routing/apply",
         ),
-        frontend_paths=("/antizapret",),
+        frontend_paths=("/protocols/antizapret",),
     ),
     FeatureToggleDefinition(
         key="warper",
@@ -302,8 +316,8 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
     FeatureToggleDefinition(
         key="edit_files",
         env_key="FEATURE_EDIT_FILES_ENABLED",
-        label="Редактор файлов",
-        description="Страница «Редактировать файлы».",
+        label="Файлы AntiZapret",
+        description="Страница «Файлы AntiZapret»: редактирование файлов на сервере.",
         icon="📝",
         disable_hint="Редактор файлов будет недоступен.",
         resource_impact_level="minimal",
@@ -331,7 +345,6 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
         api_prefixes=("/api/tg-mini", "/api/telegram"),
         api_paths=(
             "/api/auth/telegram",
-            "/api/auth/telegram/config",
             "/api/settings/telegram",
             "/api/settings/admin-notify",
         ),
@@ -345,6 +358,26 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
         icon="🌐",
         disable_hint="Панель работает в режиме «Только IPv4»: блоки, слои и кнопки IPv6 скрыты.",
         resource_impact_level="minimal",
+        default=False,
+        group="app_module",
+        api_prefixes=(),
+        frontend_paths=(),
+    ),
+    FeatureToggleDefinition(
+        key="telegram_widgets",
+        env_key="FEATURE_TELEGRAM_WIDGETS_ENABLED",
+        label="Telegram-виджеты",
+        description=(
+            "Интерактивные карточки в сообщениях бота (Bot API 10.4): живой статус "
+            "заявки на доступ обновляется без новых сообщений."
+        ),
+        icon="🧩",
+        disable_hint=(
+            "Новые карточки не отправляются — бот вернётся к текстовым сообщениям. "
+            "Уже отправленные карточки продолжают отвечать на нажатия."
+        ),
+        resource_impact_level="low",
+        resource_savings="Меньше сообщений в чате; запросы widget_query и правки состояния виджета.",
         default=False,
         group="app_module",
     ),
@@ -437,10 +470,10 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
     FeatureToggleDefinition(
         key="user_management",
         env_key="FEATURE_USER_MANAGEMENT_ENABLED",
-        label="Пользователи и доступ",
-        description="Вкладка «Пользователи»: учётные записи, роли, квоты и доп. доступ к клиентам.",
+        label="Пользователи панели",
+        description="Раздел «Пользователи панели»: учётные записи, роли, квоты и доп. доступ к клиентам.",
         icon="👤",
-        disable_hint="Вкладка «Пользователи» и API управления пользователями станут недоступны.",
+        disable_hint="Раздел «Пользователи панели» и API управления пользователями станут недоступны.",
         resource_impact_level="minimal",
         default=True,
         group="app_module",
@@ -463,8 +496,8 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
     FeatureToggleDefinition(
         key="user_provisioning",
         env_key="FEATURE_USER_PROVISIONING_ENABLED",
-        label="Пользователи (абоненты)",
-        description="Раздел «Пользователи», набор конфигов и provisioning API.",
+        label="Абоненты",
+        description="Раздел «Абоненты», набор конфигов и provisioning API.",
         icon="👥",
         disable_hint="Раздел «Пользователи (абоненты)» и API предоставления конфигов будут недоступны.",
         resource_impact_level="minimal",
@@ -515,6 +548,7 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
         settings_tabs=("updates",),
     ),
     FeatureToggleDefinition(
+        # Ключ исторический: прежнее имя функции, менять нельзя — слетит состояние тогглов и env.
         key="qr_downloads",
         env_key="FEATURE_QR_DOWNLOADS_ENABLED",
         label="Скачивание и QR",
@@ -550,7 +584,6 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
         default=True,
         group="app_module",
         api_prefixes=("/api/portal", "/api/public/portal"),
-        settings_tabs=("qr_downloads",),
     ),
     FeatureToggleDefinition(
         key="vpn_network",
@@ -799,7 +832,6 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
 )
 
 FEATURE_TOGGLE_BY_KEY = {item.key: item for item in FEATURE_TOGGLES}
-FEATURE_TOGGLE_BY_ENV = {item.env_key: item for item in FEATURE_TOGGLES}
 
 # Stage 5 (§8.2): resource profiles (Minimal/Standard/Full) are replaced by
 # scenario presets. `SCENARIO_PRESETS` is the single source of truth for
@@ -876,8 +908,6 @@ SCENARIO_PRESETS: dict[str, dict] = {
             "cloudflare_ips_update": False,
             "edit_files": True,
             "node_ssh_transport": True,
-            "server_resources": False,
-            # Bridge until platform-cleanup 03 merges `server_resources`.
             "resource_monitor": False,
             "resource_metrics": False,
             "panel_resource_metrics": False,
@@ -903,7 +933,6 @@ SCENARIO_PRESETS: dict[str, dict] = {
             "UVICORN_WORKERS": "1",
             "TRAFFIC_SYNC_ENABLED": "false",
             "WG_POLICY_SYNC_ENABLED": "false",
-            "SERVER_RESOURCES_ENABLED": "false",
             "MONITOR_ENABLED": "false",
             "RESOURCE_METRICS_ENABLED": "false",
             "PANEL_RESOURCE_METRICS_ENABLED": "false",
@@ -951,8 +980,6 @@ SCENARIO_PRESETS: dict[str, dict] = {
             "cloudflare_ips_update": True,
             "edit_files": True,
             "node_ssh_transport": True,
-            "server_resources": True,
-            # Bridge until platform-cleanup 03 merges `server_resources`.
             "resource_monitor": True,
             "resource_metrics": True,
             "panel_resource_metrics": True,
@@ -978,7 +1005,6 @@ SCENARIO_PRESETS: dict[str, dict] = {
             "UVICORN_WORKERS": "1",
             "TRAFFIC_SYNC_ENABLED": "false",
             "WG_POLICY_SYNC_ENABLED": "true",
-            "SERVER_RESOURCES_ENABLED": "true",
             "MONITOR_ENABLED": "true",
             "RESOURCE_METRICS_ENABLED": "true",
             "PANEL_RESOURCE_METRICS_ENABLED": "true",
@@ -1033,8 +1059,6 @@ SCENARIO_PRESETS: dict[str, dict] = {
             "alert_rules": True,
             "server_monitor": True,
             "logs_dashboard": True,
-            "server_resources": True,
-            # Bridge until platform-cleanup 03 merges `server_resources`.
             "resource_monitor": True,
             "resource_metrics": True,
             "panel_resource_metrics": True,
@@ -1049,7 +1073,6 @@ SCENARIO_PRESETS: dict[str, dict] = {
             "UVICORN_WORKERS": "1",
             "TRAFFIC_SYNC_ENABLED": "true",
             "WG_POLICY_SYNC_ENABLED": "true",
-            "SERVER_RESOURCES_ENABLED": "true",
             "MONITOR_ENABLED": "true",
             "RESOURCE_METRICS_ENABLED": "true",
             "PANEL_RESOURCE_METRICS_ENABLED": "true",
@@ -1390,7 +1413,7 @@ class FeatureToggleService:
         if not any(intended.get(key, False) for key in VPN_PROTOCOL_TOGGLES):
             raise ValueError(
                 "Должен оставаться включённым хотя бы один VPN-протокол: "
-                "OpenVPN, WireGuard, AmneziaWG или AZ-AWG2."
+                "OpenVPN, WireGuard, AmneziaWG 1.5 или AWG 2.0."
             )
 
     def _custom_scenario_state(
@@ -1439,19 +1462,6 @@ class FeatureToggleService:
                 "from": grace_now,
                 "to": grace_want,
             }
-        }
-
-    def diff_scenario_preset(self, preset: str, db: Session | None = None) -> dict:
-        """Raw diff (toggle keys + settings) between the current .env and a preset."""
-        normalized = (preset or "").strip().lower()
-        if normalized not in SCENARIO_PRESETS:
-            raise ValueError(f"Неизвестный сценарий: {preset}")
-        will_enable_keys, will_disable_keys = self._toggle_diff_against_preset(normalized)
-        return {
-            "preset": normalized,
-            "will_enable": will_enable_keys,
-            "will_disable": will_disable_keys,
-            "settings_changes": self._settings_diff_against_preset(normalized, db),
         }
 
     def preview_scenario_preset(self, preset: str, db: Session | None = None) -> dict:
@@ -1537,6 +1547,29 @@ class FeatureToggleService:
             "toggles": self.list_toggles(),
             "presets": self.list_scenario_presets(db),
         }
+
+    def ensure_scenario_grace_setting(self, db: Session) -> bool:
+        """Create the scenario grace AppSetting left unwritten by install/CLI.
+
+        ``apply_scenario_preset`` writes it only with ``db`` (API path); install and
+        update scripts only touch ``.env``, so before this the UI shows «Кастомный»
+        and the grace worker reads 0. An existing AppSetting is an explicit admin
+        choice and is never overwritten.
+        """
+        if not self.env.env_key_defined_in_file("SCENARIO_PRESET"):
+            return False
+        meta = SCENARIO_PRESETS.get(self.get_scenario_preset())
+        if meta is None:
+            return False
+        from app.models import AppSetting
+        from app.services.user_grace import SETTING_GRACE_MONTHS, set_grace_months
+
+        if db.query(AppSetting).filter(AppSetting.key == SETTING_GRACE_MONTHS).first() is not None:
+            return False
+        grace_months = int(meta["settings"]["inactive_user_grace_period_months"])
+        set_grace_months(db, grace_months)
+        db.commit()
+        return True
 
     def resolve_scenario_state(self, db: Session | None = None) -> dict:
         """Current scenario or the computed «Кастомный» state.
@@ -1665,6 +1698,14 @@ def is_nodes_enabled(db=None) -> bool:
 
     _ = db
     return get_feature_service().is_enabled("nodes")
+
+
+def is_openvpn_enabled(db=None) -> bool:
+    """OpenVPN page/mutations gate; handlers under ALWAYS_ALLOWED /api/nodes check it themselves."""
+    from app.services.feature_guards import get_feature_service
+
+    _ = db
+    return get_feature_service().is_enabled("openvpn")
 
 
 def is_node_ssh_transport_enabled(db=None) -> bool:

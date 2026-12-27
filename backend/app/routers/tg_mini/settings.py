@@ -16,6 +16,7 @@ from app.routers.settings_telegram import (
     _admin_notify_settings_response,
     _send_test_message_to_recipients,
     _telegram_settings_response,
+    send_test_telegram_message,
     update_telegram_settings,
 )
 from app.schemas import (
@@ -23,13 +24,11 @@ from app.schemas import (
     AdminNotifyGroupInfo,
     AdminNotifySettingsResponse,
     AdminNotifySettingsUpdate,
-    EffectiveVisibleVpnProfilesResponse,
     MessageResponse,
     SelfServiceLimitsResponse,
     SelfServiceLimitsUpdate,
     TelegramSettingsResponse,
     TelegramSettingsUpdate,
-    VisibleVpnProfilesPolicy,
 )
 from app.services.admin_notify import (
     PERSONAL_OWNER_NOTIFY_KEY_ORDER,
@@ -38,6 +37,7 @@ from app.services.admin_notify import (
     TG_NOTIFY_EVENT_LABELS,
 )
 from app.services.node_manager import get_active_adapter
+from app.services.notify_time import effective_user_timezone
 from app.services.vpn_profile_visibility import resolve_effective_visible_vpn_profiles
 
 router = APIRouter()
@@ -97,6 +97,7 @@ def mini_settings(db: Session = Depends(get_db), current_user: User = Depends(ge
         "username": current_user.username,
         "role": current_user.role.value,
         "theme": current_user.theme,
+        "timezone": effective_user_timezone(current_user),
         "visible_vpn_profiles": policy,
         "can_manage_configs": (
             True
@@ -104,18 +105,6 @@ def mini_settings(db: Session = Depends(get_db), current_user: User = Depends(ge
             else bool(getattr(current_user, "can_manage_configs", False))
         ),
     }
-
-
-@router.get("/visible-vpn-profiles", response_model=EffectiveVisibleVpnProfilesResponse)
-def mini_visible_vpn_profiles(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_tg_mini_user),
-):
-    policy = resolve_effective_visible_vpn_profiles(db, current_user)
-    return EffectiveVisibleVpnProfilesResponse(
-        policy=VisibleVpnProfilesPolicy(**policy),
-        inherited=True,
-    )
 
 
 @router.get("/admin-notify", response_model=AdminNotifySettingsResponse)
@@ -132,7 +121,6 @@ def mini_update_admin_notify(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_tg_mini_user),
 ):
-    from app.routers import tg_mini as root
 
     is_admin = current_user.role == UserRole.admin
     if payload.telegram_id is not None:
@@ -145,6 +133,11 @@ def mini_update_admin_notify(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Только администратор может менять получателей уведомлений",
         )
+    if payload.recipient_user_ids_all is not None and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Только администратор может менять получателей уведомлений",
+        )
     if payload.events is not None:
         merged = current_user.merged_tg_notify_events()
         allowed_keys = DEFAULT_TG_NOTIFY_EVENTS if is_admin else PERSONAL_OWNER_NOTIFY_KEYS
@@ -152,10 +145,14 @@ def mini_update_admin_notify(
             if key in payload.events:
                 merged[key] = payload.events[key]
         current_user.tg_notify_events = json.dumps(merged)
-    if payload.recipient_user_ids is not None:
-        from app.services.telegram_recipients import join_user_ids
+    if payload.recipient_user_ids is not None or payload.recipient_user_ids_all is not None:
+        from app.services.telegram_settings_service import apply_notify_recipient_update
 
-        root._set_setting(db, "telegram_notify_recipient_user_ids", join_user_ids(payload.recipient_user_ids))
+        apply_notify_recipient_update(
+            db,
+            recipient_user_ids=payload.recipient_user_ids,
+            recipient_user_ids_all=payload.recipient_user_ids_all,
+        )
     if payload.node_offline_grace_seconds is not None:
         if not is_admin:
             raise HTTPException(
@@ -220,11 +217,12 @@ def mini_get_telegram_settings(
 def mini_update_telegram_settings(
     payload: TelegramSettingsUpdate,
     request: Request,
+    *,
     background: BackgroundTasks,
     db: Session = Depends(get_db),
     admin: User = Depends(require_tg_mini_admin),
 ):
-    return update_telegram_settings(payload, request, background, db, admin)
+    return update_telegram_settings(payload, request, db=db, admin=admin, background=background)
 
 
 @router.get("/self-service", response_model=SelfServiceLimitsResponse)
@@ -247,40 +245,7 @@ def mini_update_self_service_limits(
 
 @router.post("/telegram-settings/test", response_model=MessageResponse)
 def mini_test_telegram(db: Session = Depends(get_db), _: User = Depends(require_tg_mini_admin)):
-    from app.routers import tg_mini as root
-    from app.services.telegram import send_tg_message
-    from app.services.telegram_recipients import get_setting_chat_ids
-
-    bot_token = root._get_bot_token(db)
-    chat_ids = get_setting_chat_ids(lambda key, default="": root._get_setting(db, key, default))
-    if not bot_token or not chat_ids:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Укажите токен бота и получателей бэкапов")
-    sent = 0
-    for chat_id in chat_ids:
-        if send_tg_message(
-            bot_token,
-            chat_id,
-            "✅ <b>AdminPanelAZ</b>: тестовое уведомление Telegram",
-            run_async=False,
-        ):
-            sent += 1
-    if sent == 0:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Не удалось отправить сообщение в Telegram")
-    return MessageResponse(message=f"Тестовое сообщение отправлено ({sent} из {len(chat_ids)})")
-
-
-@router.post("/check-bot-delivery")
-def check_bot_delivery(db: Session = Depends(get_db), _: User = Depends(require_tg_mini_admin)):
-    from app.routers import tg_mini as root
-    from app.services.telegram_transport import bot_api_post_sync
-
-    token = root._get_bot_token(db)
-    if not token:
-        return {"success": False, "message": "Бот не настроен"}
-    try:
-        data = bot_api_post_sync(token, "getMe", timeout=10)
-        if data.get("ok"):
-            return {"success": True, "message": f"Бот @{data['result'].get('username', '')} доступен"}
-        return {"success": False, "message": data.get("description", "Ошибка API")}
-    except Exception as exc:
-        return {"success": False, "message": str(exc)}
+    return send_test_telegram_message(
+        db,
+        missing_recipients_detail="Укажите токен бота и получателей бэкапов",
+    )

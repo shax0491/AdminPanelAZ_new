@@ -5,20 +5,20 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from pathlib import Path
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
 from app.database import SessionLocal
 from app.models import Node, NodeSyncGroup
 from app.services.access_policy import (
     AccessPolicyService,
     clear_cooldown_ban,
+    policy_service_for_node,
     register_cooldown_ban,
 )
-from app.services.node_manager import get_adapter_for_node, node_metadata_dict
+from app.services.node_manager import get_adapter_for_node
 from app.services.node_sync.groups import find_sync_group_for_primary, get_replica_nodes, is_auto_sync_enabled
 from app.services.node_sync.replicate import (
     ReplicateOperation,
@@ -27,25 +27,12 @@ from app.services.node_sync.replicate import (
 )
 
 logger = logging.getLogger(__name__)
-settings = get_settings()
 
 _NOT_CONNECTED_MARKERS = ("не найден", "not connected", "not found")
 
 
-def _antizapret_path_for_node(node: Node) -> Path:
-    meta = node_metadata_dict(node)
-    raw = meta.get("antizapret_path")
-    return Path(str(raw)) if raw else settings.antizapret_path
-
-
 def _policy_service(db: Session, node: Node, adapter) -> AccessPolicyService:
-    return AccessPolicyService(
-        db,
-        antizapret_path=_antizapret_path_for_node(node),
-        node_id=node.id,
-        node_name=node.name,
-        adapter=adapter,
-    )
+    return policy_service_for_node(db, node, adapter=adapter)
 
 
 def schedule_disconnect_cooldown_release(
@@ -53,14 +40,21 @@ def schedule_disconnect_cooldown_release(
     client_name: str,
     *,
     cooldown_seconds: int,
+    expected_expiry: datetime | None = None,
 ) -> None:
-    """Lift the transient disconnect ban on one node after the cooldown window."""
+    """Lift the transient disconnect ban on one node after the cooldown window.
+
+    Ускоритель, а не единственный механизм: срок лежит в `openvpn_access_policy.cooldown_until`,
+    и имя снимает любой пересчёт политик. Тикер снимает только свой бан — новый бан
+    того же клиента с другим сроком остаётся.
+    """
 
     def _worker() -> None:
         time.sleep(max(0, int(cooldown_seconds)))
-        clear_cooldown_ban(node_id, client_name)
         db = SessionLocal()
         try:
+            if not clear_cooldown_ban(db, node_id, client_name, expected_expiry=expected_expiry):
+                return
             node = db.get(Node, node_id)
             if node is None:
                 return
@@ -95,16 +89,17 @@ def apply_openvpn_disconnect_on_node(
     adapter = get_adapter_for_node(node)
     svc = _policy_service(db, node, adapter)
     cooldown = max(0, int(cooldown_seconds))
+    expiry: datetime | None = None
 
     if cooldown > 0:
-        register_cooldown_ban(node.id, client_name, cooldown)
+        expiry = register_cooldown_ban(db, node.id, client_name, cooldown)
         svc.reconcile_openvpn(client_name)
 
     try:
         result = adapter.disconnect_openvpn_client(client_name)
     except Exception:
         if cooldown > 0:
-            clear_cooldown_ban(node.id, client_name)
+            clear_cooldown_ban(db, node.id, client_name, expected_expiry=expiry)
             svc.reconcile_openvpn(client_name)
         raise
 
@@ -115,10 +110,11 @@ def apply_openvpn_disconnect_on_node(
                     node.id,
                     client_name,
                     cooldown_seconds=cooldown,
+                    expected_expiry=expiry,
                 )
                 result["cooldown_seconds"] = cooldown
             else:
-                clear_cooldown_ban(node.id, client_name)
+                clear_cooldown_ban(db, node.id, client_name, expected_expiry=expiry)
                 svc.reconcile_openvpn(client_name)
         return result
 
@@ -127,6 +123,7 @@ def apply_openvpn_disconnect_on_node(
             node.id,
             client_name,
             cooldown_seconds=cooldown,
+            expected_expiry=expiry,
         )
         result["cooldown_seconds"] = cooldown
 

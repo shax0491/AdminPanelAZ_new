@@ -1,20 +1,14 @@
 import logging
 
 from fastapi import APIRouter, Depends, Request, status
-from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.auth import require_admin
 from app.database import get_db
 from app.models import User
 from app.schemas import GeoIpStatusResponse, MessageResponse, ServiceRestartRequest
-from app.services.admin_notify import admin_notify_service
-from app.services.active_web_session import active_web_session_service
-from app.services.background_tasks import background_task_service
-from app.services.node_manager import get_active_adapter, get_active_node
-from app.services.notify_time import get_client_timezone_from_request
-from app.services.profile_delivery import load_node_remote_hosts
-from app.config import get_settings
+from app.services import admin_maintenance_operations
+from app.services.admin_action_context import actor_from_request, audit_admin_action
 
 # Shared setting helpers (canonical location: app.services.app_setting_store)
 from app.services.app_setting_store import _get_setting, _set_setting
@@ -40,54 +34,11 @@ router = APIRouter(tags=["maintenance"])
 
 @router.post("/settings/run-doall", status_code=status.HTTP_202_ACCEPTED)
 def run_doall(
-    request: Request,
+    request: Request = None,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    active = background_task_service.find_active_task("run_doall")
-    if active:
-        return JSONResponse(
-            status_code=status.HTTP_409_CONFLICT,
-            content={
-                "detail": "doall.sh уже выполняется",
-                "active_task_id": active.id,
-            },
-        )
-
-    client_timezone = get_client_timezone_from_request(request)
-
-    def _callable(progress_updater=None):
-        from app.database import SessionLocal
-
-        worker_db = SessionLocal()
-        try:
-            adapter = get_active_adapter(worker_db)
-            node = get_active_node(worker_db)
-            result = background_task_service.task_run_doall(
-                adapter,
-                progress_updater,
-                hosts=load_node_remote_hosts(worker_db, node.id),
-                ensure_openvpn_multihome=bool(node.openvpn_multihome),
-            )
-            admin_notify_service.send_settings_change(
-                worker_db,
-                actor_username=admin.username,
-                settings_key="settings_run_doall",
-                node_id=node.id,
-                node_name=node.name,
-                client_timezone=client_timezone,
-            )
-            return result
-        finally:
-            worker_db.close()
-
-    task = background_task_service.enqueue_background_task(
-        "run_doall",
-        _callable,
-        created_by_username=admin.username,
-        queued_message="Запуск doall поставлен в очередь",
-    )
-    return background_task_service.build_accepted_payload(task, "Скрипт doall запущен в фоне.")
+    return admin_maintenance_operations.run_doall(db, actor_from_request(admin, request))
 
 
 @router.post("/settings/restart-service", response_model=MessageResponse)
@@ -97,22 +48,14 @@ def restart_service(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    output = get_active_adapter(db).restart_service(payload.service_name)
-    node = get_active_node(db)
-    admin_notify_service.send_settings_change(
-        db,
-        actor_username=admin.username,
-        settings_key="settings_restart_service",
-        subject_name=payload.service_name,
-        node_id=node.id,
-        node_name=node.name,
-        client_timezone=get_client_timezone_from_request(request),
+    return admin_maintenance_operations.restart_service(
+        db, payload, actor_from_request(admin, request)
     )
-    return MessageResponse(message=f"Служба {payload.service_name} перезапущена", detail=output)
 
 
 @router.post("/maintenance/chat-attachments/purge", response_model=MessageResponse)
 def purge_chat_attachments(
+    request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
@@ -131,6 +74,12 @@ def purge_chat_attachments(
     )
     db.commit()
     cached = clear_preview_cache()
+    audit_admin_action(
+        db,
+        actor_from_request(admin, request),
+        "settings_chat_attachments_purge",
+        f"messages={cleared}",
+    )
     logger.info(
         "chat attachments purged by %s: %s messages, %s cached previews",
         admin.username,
@@ -138,18 +87,6 @@ def purge_chat_attachments(
         cached,
     )
     return MessageResponse(message=f"Удалено фото из переписок: {cleared}")
-
-
-@router.get("/maintenance/session-stats")
-def session_stats(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    cfg = get_settings()
-    return {
-        "active_web_sessions_count": active_web_session_service.count_active_sessions(db),
-        "tracking_enabled": cfg.active_web_session_tracking_enabled,
-        "nightly_idle_restart_enabled": cfg.nightly_idle_restart_enabled,
-        "active_web_session_ttl_seconds": cfg.active_web_session_ttl_seconds,
-        "nightly_idle_restart_cron": cfg.nightly_idle_restart_cron,
-    }
 
 
 @router.get("/maintenance/geoip-status", response_model=GeoIpStatusResponse)
@@ -177,6 +114,5 @@ __all__ = [
     "test_telegram",
     "register_telegram_webhook",
     "unregister_telegram_webhook",
-    "session_stats",
     "geoip_status",
 ]

@@ -1,9 +1,9 @@
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user, require_admin, tg_mini_token_allowed
 from app.config import get_settings
 from app.database import get_db
-from app.models import AmneziaWg2AccessPolicy, Node, User, UserRole, VpnConfig, VpnType
+from app.models import Node, User, UserRole, VpnConfig, VpnType
 from app.services.access_policy import (
     AccessPolicyService,
 )
@@ -37,6 +37,7 @@ from app.services.node_sync.policy_sync import (
 )
 from app.services.notify_time import get_client_timezone_from_request
 from app.services.config_access import accessible_client_names
+from app.services.shared_helpers import utcnow_naive
 from app.services.traffic_limit import (
     TrafficLimitExceededError,
     parse_traffic_limit_bytes,
@@ -60,6 +61,11 @@ DISCONNECT_COOLDOWN_SECONDS = max(
 class BlockRequest(BaseModel):
     client_name: str
     days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class OpenVpnDisconnectRequest(BaseModel):
+    client_name: str
+    node_id: int | None = None
 
 
 class OpenVpnSessionDisconnectRequest(BaseModel):
@@ -117,7 +123,6 @@ def _maybe_access_until_conflict(
     node = get_active_node(db)
     owner = _owner_for_client(db, node_id=node.id, client_name=client_name)
     if confirm_override or not user_subscription.client_access_conflicts_with_owner(
-        db,
         owner=owner,
         client_access_until=access_until,
     ):
@@ -222,6 +227,7 @@ def _notify_client_ban(
 @tg_mini_token_allowed
 def list_policies(
     clients: str = "",
+    traffic_period: str = "30",
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -229,10 +235,55 @@ def list_policies(
 
     Admins may query any client. Non-admins only receive policies for configs
     they own on the active node (mutations remain admin-only).
+    ``traffic_period`` is the card display window: ``1``, ``7``, ``30``, ``90``
+    days or ``all``. It never affects limit accounting.
     """
     names = [c.strip() for c in clients.split(",") if c.strip()] if clients else []
+    return _policies_payload(db, current_user, names, traffic_period)
+
+
+class PoliciesBatchRequest(BaseModel):
+    clients: list[str] | str = Field(default_factory=list)
+    traffic_period: str = "30"
+
+
+@router.post("/policies")
+@tg_mini_token_allowed
+def list_policies_batch(
+    payload: PoliciesBatchRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Same policies as GET /policies, but the names travel in the body.
+
+    A URL with hundreds of client names was silently cut by intermediaries.
+    """
+    if isinstance(payload.clients, str):
+        names = [c.strip() for c in payload.clients.split(",") if c.strip()]
+    else:
+        names = [c.strip() for c in payload.clients if c.strip()]
+    return _policies_payload(db, current_user, names, payload.traffic_period)
+
+
+def _policies_payload(db: Session, current_user: User, names: list[str], traffic_period: str):
     if not names:
         return {}
+    raw_period = (traffic_period or "30").strip().lower()
+    if raw_period == "all":
+        display_days = None
+    else:
+        try:
+            display_days = int(raw_period)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Период трафика: 1, 7, 30, 90 дней или all",
+            ) from exc
+        if display_days not in (1, 7, 30, 90):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Период трафика: 1, 7, 30, 90 дней или all",
+            )
     if current_user.role != UserRole.admin:
         allowed = accessible_client_names(db, current_user, node_id=get_active_node(db).id)
         allowed_lower = {name.lower() for name in allowed}
@@ -240,7 +291,7 @@ def list_policies(
         if not names:
             return {}
     svc = _service(db)
-    return svc.get_all_policies(names)
+    return svc.get_all_policies(names, traffic_display_days=display_days)
 
 
 @router.get("/openvpn/{client_name}")
@@ -332,8 +383,10 @@ def openvpn_unblock(payload: BlockRequest, request: Request, db: Session = Depen
 
 
 @router.post("/openvpn/disconnect")
-def openvpn_disconnect(payload: BlockRequest, request: Request, db: Session = Depends(get_db), user: User = Depends(require_admin)):
-    node = get_active_node(db)
+def openvpn_disconnect(payload: OpenVpnDisconnectRequest, request: Request, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    node = db.get(Node, payload.node_id) if payload.node_id is not None else get_active_node(db)
+    if node is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Узел не найден")
     client_name = payload.client_name
     cooldown = DISCONNECT_COOLDOWN_SECONDS
 
@@ -344,6 +397,9 @@ def openvpn_disconnect(payload: BlockRequest, request: Request, db: Session = De
             client_name,
             cooldown_seconds=cooldown,
         )
+    except HTTPException:
+        # Таймаут/занятость/ключ узла — уже типизированы (502/503/504/401), не переводим в 500.
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -372,8 +428,11 @@ def openvpn_disconnect(payload: BlockRequest, request: Request, db: Session = De
 
 def _apply_openvpn_temp_block(
     db: Session, node: Node, client_name: str, minutes: int, actor: str | None
-) -> None:
-    """Короткая блокировка клиента на N минут: banned_clients + авто-снятие по сроку."""
+) -> datetime:
+    """Короткая блокировка клиента на N минут: banned_clients + авто-снятие по сроку.
+
+    Возвращает срок: реплики HA получают тот же срок, а не своё окно «N минут от сейчас».
+    """
     raw_path = node_metadata_dict(node).get("antizapret_path") or get_settings().antizapret_path
     service = AccessPolicyService(
         db,
@@ -382,7 +441,9 @@ def _apply_openvpn_temp_block(
         node_name=node.name,
         adapter=get_adapter_for_node(node),
     )
-    service.openvpn_temp_block_minutes(client_name, minutes, actor=actor)
+    until = utcnow_naive() + timedelta(minutes=int(minutes))
+    service.openvpn_temp_block_until(client_name, until, actor=actor)
+    return until
 
 
 @router.post("/openvpn/disconnect-session")
@@ -406,6 +467,9 @@ def openvpn_disconnect_session(
     node = db.get(Node, payload.node_id) if payload.node_id is not None else get_active_node(db)
     if node is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Узел не найден")
+    if payload.block_minutes is not None:
+        # Блокировка — политика клиента: на реплике запрещена, срок уезжает на реплики.
+        require_ha_primary_for_client_ops(db, node=node)
 
     adapter = get_adapter_for_node(node)
     result = adapter.kill_openvpn_session(payload.profile, payload.client_id)
@@ -415,8 +479,9 @@ def openvpn_disconnect_session(
             detail=result.get("message", "Не удалось отключить устройство"),
         )
 
+    block_until: datetime | None = None
     if payload.block_minutes is not None and payload.client_name:
-        _apply_openvpn_temp_block(
+        block_until = _apply_openvpn_temp_block(
             db, node, payload.client_name, payload.block_minutes, user.username
         )
         result["block_minutes"] = payload.block_minutes
@@ -437,6 +502,16 @@ def openvpn_disconnect_session(
         ),
         remote_addr=request.client.host if request.client else None,
     )
+    if block_until is not None and payload.client_name:
+        maybe_replicate_policy_op(
+            db,
+            node_id=node.id,
+            client_name=payload.client_name,
+            vpn_type=VpnType.openvpn,
+            op="block_temp",
+            actor=user.username,
+            block_until=block_until,
+        )
     return result
 
 
@@ -717,28 +792,6 @@ def wg_unblock(payload: BlockRequest, request: Request, db: Session = Depends(ge
         actor=user.username,
     )
     return result
-
-
-@router.get("/amneziawg2/status")
-def awg2_status(
-    client_name: str | None = Query(default=None),
-    db: Session = Depends(get_db),
-    _: User = Depends(require_admin),
-):
-    svc = _service(db)
-    if client_name:
-        return svc.get_awg2_policy(client_name)
-    node_id = get_active_node(db).id
-    rows = (
-        db.query(AmneziaWg2AccessPolicy)
-        .filter_by(node_id=node_id)
-        .order_by(AmneziaWg2AccessPolicy.client_name.asc())
-        .all()
-    )
-    return {
-        row.client_name: svc.get_awg2_policy(row.client_name)
-        for row in rows
-    }
 
 
 @router.post("/amneziawg2/temp-block")

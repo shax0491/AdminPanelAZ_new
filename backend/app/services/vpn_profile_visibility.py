@@ -14,12 +14,13 @@ from app.constants.public_routes import (
 )
 from app.models import AppSetting, User, UserRole, VpnType
 from app.services.app_setting_store import _get_setting
+from app.services.protocols import CANONICAL_PROTOCOLS
 from app.services.telegram_profile_ui import is_az_profile
 
 SETTING_VISIBLE_VPN_PROFILES_DEFAULT = "user_visible_vpn_profiles_default"
 
 ROUTES = frozenset({"az", "vpn"})
-PROTOCOLS = frozenset({"openvpn", "wireguard", "amneziawg", "amneziawg2", "amneziawg3"})
+PROTOCOLS = CANONICAL_PROTOCOLS
 OPENVPN_GROUPS = frozenset({"udp_tcp", "udp", "tcp"})
 
 # Policy openvpn_groups key ↔ stored GROUP_* preference key
@@ -28,7 +29,6 @@ POLICY_GROUP_TO_SETTING: dict[str, str] = {
     "udp": "GROUP_UDP",
     "tcp": "GROUP_TCP",
 }
-SETTING_GROUP_TO_POLICY: dict[str, str] = {v: k for k, v in POLICY_GROUP_TO_SETTING.items()}
 
 VARIANT_TO_OPENVPN_GROUP: dict[str, str] = {
     "antizapret": "udp_tcp",

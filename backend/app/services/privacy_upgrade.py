@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.services.app_setting_store import _get_setting, _set_setting
-from app.services.config_access import migrate_grants_to_explicit_prefix
 from app.services.qr_download import hash_pin, is_stored_pin_hash
+from app.services.app_setting_store import _get_setting, _set_setting
+from app.services.config_access import migrate_grants_to_explicit_prefix, revert_grant_prefix_rewrite
 from app.services.telegram_api import get_webhook_info_sync, set_webhook_sync
 
 logger = logging.getLogger(__name__)
 
 WEBHOOK_PRIVACY_UPGRADED = "telegram_webhook_privacy_upgraded"
+WEBHOOK_UPDATES_VERSION = "telegram_webhook_updates_version"
+WEBHOOK_UPDATES_VERSION_CURRENT = "2"
 NGINX_PRIVACY_APPLIED = "nginx_privacy_log_applied"
 _WEBHOOK_PATH_MARKER = "/api/telegram/webhook/"
 
@@ -36,7 +37,7 @@ def migrate_plain_qr_download_pin(db: Session) -> bool:
     return True
 
 
-def _resolve_webhook_url(db: Session, secret: str) -> str | None:
+def _resolve_webhook_url(secret: str) -> str | None:
     """Build webhook URL from DOMAIN / publish settings (no HTTP request at startup)."""
     from app.config import get_settings
     from app.services.env_file import EnvFileService
@@ -90,7 +91,7 @@ def _rewrite_webhook_url_secret(current_url: str, secret: str) -> str | None:
     return f"{raw[: idx + len(_WEBHOOK_PATH_MARKER)]}{secret}"
 
 
-def _webhook_url_for_upgrade(db: Session, bot_token: str, secret: str) -> str | None:
+def _webhook_url_for_upgrade(bot_token: str, secret: str) -> str | None:
     """Prefer current getWebhookInfo URL; fall back to DOMAIN rebuild."""
     ok, info = get_webhook_info_sync(bot_token)
     if ok and isinstance(info, dict):
@@ -103,7 +104,7 @@ def _webhook_url_for_upgrade(db: Session, bot_token: str, secret: str) -> str | 
                 "Privacy upgrade: live webhook URL is not a panel webhook path; deferring re-register"
             )
             return None
-    rebuilt = _resolve_webhook_url(db, secret)
+    rebuilt = _resolve_webhook_url(secret)
     if rebuilt:
         logger.info("Privacy upgrade: no live webhook URL from Telegram; using DOMAIN rebuild")
     return rebuilt
@@ -133,7 +134,7 @@ def upgrade_telegram_webhook(db: Session) -> str:
         return "skipped"
 
     secret = _ensure_webhook_secret(db)
-    url = _webhook_url_for_upgrade(db, bot_token, secret)
+    url = _webhook_url_for_upgrade(bot_token, secret)
     if not url:
         logger.warning(
             "Privacy upgrade: cannot resolve webhook URL; "
@@ -153,6 +154,51 @@ def upgrade_telegram_webhook(db: Session) -> str:
     _set_setting(db, WEBHOOK_PRIVACY_UPGRADED, "1")
     db.commit()
     logger.info("Privacy upgrade: webhook re-registered with secret_token and allowed_updates")
+    return "ok"
+
+
+def _mark_webhook_updates_current(db: Session) -> None:
+    _set_setting(db, WEBHOOK_UPDATES_VERSION, WEBHOOK_UPDATES_VERSION_CURRENT)
+    db.commit()
+
+
+def upgrade_webhook_allowed_updates(db: Session) -> str:
+    """Re-register webhook once so Telegram starts sending ``widget_query``.
+
+    Old ``WEBHOOK_PRIVACY_UPGRADED=1`` blocks re-registering, so widget updates need
+    their own version key. Returns ``skipped`` | ``ok`` | ``failed`` | ``deferred``.
+    """
+    if (_get_setting(db, WEBHOOK_UPDATES_VERSION, "") or "") == WEBHOOK_UPDATES_VERSION_CURRENT:
+        return "skipped"
+
+    from app.services.telegram_transport import RELAY_NODES_SETTING
+
+    bot_token = (_get_setting(db, "telegram_bot_token") or "").strip()
+    interactive = _get_setting(db, "telegram_bot_interactive_enabled", "false") == "true"
+    webhook_set_at = (_get_setting(db, "telegram_webhook_set_at") or "").strip()
+    relay = (_get_setting(db, RELAY_NODES_SETTING) or "").strip()
+
+    # Polling / relay / bot off — Telegram updates come without a panel webhook.
+    if not bot_token or not interactive or relay or not webhook_set_at:
+        _mark_webhook_updates_current(db)
+        return "skipped"
+
+    secret = _ensure_webhook_secret(db)
+    url = _webhook_url_for_upgrade(bot_token, secret)
+    if not url:
+        logger.warning(
+            "Webhook updates upgrade: cannot resolve webhook URL; retry on next start"
+        )
+        return "deferred"
+
+    ok, error = set_webhook_sync(bot_token, url, secret_token=secret)
+    if not ok:
+        logger.warning("Webhook updates upgrade: setWebhook failed (%s)", error)
+        return "failed"
+
+    _set_setting(db, "telegram_webhook_secret_required", "true")
+    _mark_webhook_updates_current(db)
+    logger.info("Webhook re-registered: allowed_updates now include widget_query")
     return "ok"
 
 
@@ -186,13 +232,16 @@ def ensure_nginx_privacy_log() -> bool:
 
     # Only ensure the conf.d snippet (map + log_format). Full vhost regen happens on
     # install/update / nginx-repair; here we must not break a running panel.
-    script = f"""
+    script = """
 set -euo pipefail
+ROOT_DIR="$1"
+ENV_FILE="$2"
+DOMAIN="$3"
 # shellcheck source=/dev/null
-source "{common}"
+source "$ROOT_DIR/scripts/nginx-common.sh"
 nginx_common_init
 nginx_ensure_privacy_log
-if [[ "${{NGINX_PRIVACY_LOG_CHANGED:-false}}" != "true" ]]; then
+if [[ "${NGINX_PRIVACY_LOG_CHANGED:-false}" != "true" ]]; then
   exit 0
 fi
 if ! nginx -t; then
@@ -204,22 +253,17 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx; th
 else
   nginx -s reload || true
 fi
-rm -f "${{NGINX_PRIVACY_LOG_BAK:-}}"
+rm -f "${NGINX_PRIVACY_LOG_BAK:-}"
 """
-    run_env = os.environ.copy()
-    run_env["DOMAIN"] = domain
-    run_env["ENV_FILE"] = str(_PROJECT_ROOT / "backend" / ".env")
-    run_env["ROOT_DIR"] = str(_PROJECT_ROOT)
+    # sudo may clear the environment; pass values as data, not shell source.
     try:
         result = subprocess.run(
-            # sudo сбрасывает окружение: переменные для nginx-common.sh передаём через env.
-            ["sudo", "-n", "env", *(f"{k}={run_env[k]}" for k in ("DOMAIN", "ENV_FILE", "ROOT_DIR")), "bash", "-c", script],
+            ["sudo", "-n", "bash", "-c", script, "privacy-log", str(_PROJECT_ROOT), str(_ENV_FILE), domain],
             cwd=str(_PROJECT_ROOT),
             capture_output=True,
             text=True,
             check=False,
             timeout=120,
-            env=run_env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("Privacy upgrade: nginx privacy log ensure failed: %s", exc)
@@ -247,11 +291,20 @@ def run_privacy_upgrade(db: Session) -> dict[str, Any]:
     """Run Upgrade steps 1–5. Idempotent — second call is a no-op."""
     result: dict[str, Any] = {
         "grants_changed": 0,
+        "grants_restored": 0,
         "pin_migrated": False,
         "webhook": "skipped",
+        "webhook_updates": "skipped",
         "backup_group_warned": False,
         "nginx": "skipped",
     }
+    try:
+        # Order is load-bearing: the counter-step recognises installs whose grants were
+        # rewritten to ``name*`` by the same marker the plain migration now only sets.
+        result["grants_restored"] = revert_grant_prefix_rewrite(db)
+    except Exception:
+        logger.exception("Privacy upgrade: grant prefix revert failed")
+
     try:
         result["grants_changed"] = migrate_grants_to_explicit_prefix(db)
     except Exception:
@@ -267,6 +320,17 @@ def run_privacy_upgrade(db: Session) -> dict[str, Any]:
     except Exception:
         logger.exception("Privacy upgrade: webhook re-register failed")
         result["webhook"] = "failed"
+
+    try:
+        if result["webhook"] == "ok":
+            # Только что перерегистрировали с текущим ALLOWED_UPDATES.
+            _mark_webhook_updates_current(db)
+            result["webhook_updates"] = "skipped"
+        else:
+            result["webhook_updates"] = upgrade_webhook_allowed_updates(db)
+    except Exception:
+        logger.exception("Privacy upgrade: webhook allowed_updates upgrade failed")
+        result["webhook_updates"] = "failed"
 
     try:
         result["backup_group_warned"] = warn_backup_groups_if_needed(db)

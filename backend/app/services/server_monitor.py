@@ -150,7 +150,7 @@ def detect_primary_interface() -> str | None:
                     candidate = parts[idx + 1].strip()
                     if interface_exists(candidate):
                         return candidate
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         pass
     stats = _net_if_stats()
     for candidate in ("eth0", "ens3", "enp0s3", "eno1", "enp0s8"):
@@ -187,7 +187,8 @@ def collect_interface_groups() -> dict[str, list[str]]:
                     name = str(item.get("name") or "").strip()
                     if name:
                         candidates.add(name)
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+            # Missing vnStat or incompatible JSON: keep the default interface groups.
             pass
     wg_interfaces: set[str] = set()
     try:
@@ -202,7 +203,7 @@ def collect_interface_groups() -> dict[str, list[str]]:
             if token.strip():
                 wg_interfaces.add(token.strip())
                 candidates.add(token.strip())
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         pass
     primary = detect_primary_interface()
     main_group: list[str] = []
@@ -374,8 +375,6 @@ class ServerMonitorService:
                     timestamps.append(bandwidth_point_timestamp(date, t))
                     rx_mbps.append(to_mbps_from_5min_bytes(m.get("rx", 0)))
                     tx_mbps.append(to_mbps_from_5min_bytes(m.get("tx", 0)))
-            else:
-                labels, timestamps, rx_mbps, tx_mbps = [""] * 288, [""] * 288, [0.0] * 288, [0.0] * 288
         else:
             need_days = 7 if rng == "7d" else 30
             use_days = sorted(days, key=sort_key_dt)[-need_days:]
@@ -385,12 +384,6 @@ class ServerMonitorService:
                 timestamps.append(bandwidth_point_timestamp(date, {"hour": 0, "minute": 0}))
                 rx_mbps.append(to_mbps_avg_per_day(d.get("rx", 0)))
                 tx_mbps.append(to_mbps_avg_per_day(d.get("tx", 0)))
-            if len(labels) < need_days:
-                pad = need_days - len(labels)
-                labels = [""] * pad + labels
-                timestamps = [""] * pad + timestamps
-                rx_mbps = [0.0] * pad + rx_mbps
-                tx_mbps = [0.0] * pad + tx_mbps
 
         days_sorted = sorted(days, key=sort_key_dt)
 

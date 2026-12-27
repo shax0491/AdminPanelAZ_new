@@ -12,6 +12,7 @@ from app.models import QrDownloadAuditLog, User, UserActionLog
 from app.services.node_manager import get_active_adapter
 
 ACTION_LOG_CSV_HEADERS = ("id", "username", "action", "details", "remote_addr", "created_at")
+ACTION_LOG_EXPORT_BATCH_SIZE = 500
 
 router = APIRouter(prefix="/logs", tags=["logs"])
 
@@ -36,14 +37,18 @@ def action_logs(
     ]
 
 
-def _iter_action_log_csv(rows: list[UserActionLog]):
+def _action_log_query(db: Session):
+    return db.query(UserActionLog).order_by(UserActionLog.created_at.desc())
+
+
+def _iter_action_log_csv(query):
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(ACTION_LOG_CSV_HEADERS)
     yield buffer.getvalue()
     buffer.seek(0)
     buffer.truncate(0)
-    for row in rows:
+    for row in query.yield_per(ACTION_LOG_EXPORT_BATCH_SIZE):
         writer.writerow(
             [
                 row.id,
@@ -64,34 +69,14 @@ def export_action_logs(
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    rows = db.query(UserActionLog).order_by(UserActionLog.created_at.desc()).all()
     stamp = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
     filename = f"action-logs-{stamp}.csv"
+    # get_db stays open until the whole StreamingResponse is sent, so the query may stream lazily.
     return StreamingResponse(
-        _iter_action_log_csv(rows),
+        _iter_action_log_csv(_action_log_query(db)),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
-
-@router.get("/qr-downloads")
-def qr_audit_logs(
-    limit: int = Query(default=50, ge=1, le=200),
-    db: Session = Depends(get_db),
-    _: User = Depends(require_admin),
-):
-    rows = db.query(QrDownloadAuditLog).order_by(QrDownloadAuditLog.created_at.desc()).limit(limit).all()
-    return [
-        {
-            "id": r.id,
-            "event_type": r.event_type,
-            "actor_username": r.actor_username,
-            "remote_addr": r.remote_addr,
-            "details": r.details,
-            "created_at": r.created_at.isoformat(),
-        }
-        for r in rows
-    ]
 
 
 @router.get("/connections")
@@ -137,3 +122,23 @@ def openvpn_socket_status(
         "sockets": adapter.get_openvpn_socket_status(),
         "timestamp": datetime.utcnow().isoformat(),
     }
+
+
+@router.get("/qr-downloads")
+def qr_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    rows = db.query(QrDownloadAuditLog).order_by(QrDownloadAuditLog.created_at.desc()).limit(limit).all()
+    return [
+        {
+            "id": r.id,
+            "event_type": r.event_type,
+            "actor_username": r.actor_username,
+            "remote_addr": r.remote_addr,
+            "details": r.details,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
