@@ -5,6 +5,10 @@ export const UNOWNED_USER_KEY = 'unowned'
 /** Stable group id: `user:<id>` for a known owner, `unowned` otherwise. */
 export type UserGroupKey = string
 
+export function userGroupKey(ownerId?: number | null): UserGroupKey {
+  return ownerId == null ? UNOWNED_USER_KEY : `user:${ownerId}`
+}
+
 export interface TrafficUserGroup {
   key: UserGroupKey
   ownerId: number | null
@@ -20,10 +24,6 @@ export interface TrafficUserGroup {
   lastSeenAt: string | null
   isActive: boolean
   ha: VpnConfigHaInfo | null
-}
-
-export function userGroupKey(ownerId?: number | null): UserGroupKey {
-  return ownerId == null ? UNOWNED_USER_KEY : `user:${ownerId}`
 }
 
 export function userGroupLabel(username?: string | null): string {

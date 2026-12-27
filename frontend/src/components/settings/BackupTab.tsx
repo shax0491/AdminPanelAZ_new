@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { LucideIcon } from 'lucide-react'
 import {
@@ -7,6 +7,7 @@ import {
   CalendarClock,
   Check,
   Download,
+  HardDrive,
   History,
   LayoutDashboard,
   ListTree,
@@ -34,17 +35,24 @@ import {
   uploadBackup,
 } from '@/api/client'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
+import AppDialog from '@/components/shared/AppDialog'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import {
+  SettingsCard as Card,
+  SettingsCardContent as CardContent,
+  SettingsCardDescription as CardDescription,
+  SettingsCardHeader as CardHeader,
+  SettingsCardTitle as CardTitle,
+} from '@/components/settings/SettingsCard'
+import {
   SettingsCollapsible,
-  SettingsMetaLine,
+  SettingsStatCard,
   SettingsToolbar,
 } from '@/components/settings/SettingsChrome'
 import Spinner from '@/components/ui/Spinner'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import ToggleRow from '@/components/settings/ToggleRow'
@@ -52,9 +60,18 @@ import { useConfirmDialog } from '@/hooks/useConfirmDialog'
 import { useNotifications } from '@/context/NotificationContext'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useProgress } from '@/context/ProgressContext'
-import { formatDateTime } from '@/lib/datetime'
+import { formatDateTime, formatRelative } from '@/lib/datetime'
+import { triggerFileDownload } from '@/lib/triggerFileDownload'
+import { pluralRu } from '@/lib/plural'
 import { cn } from '@/lib/utils'
 import type { BackupEntry, BackupSettings, PreRestoreSnapshot } from '@/types'
+
+function detailWarnings(detail: unknown): string[] {
+  if (!detail || typeof detail !== 'object') return []
+  const warnings = (detail as { warnings?: unknown }).warnings
+  if (!Array.isArray(warnings)) return []
+  return warnings.filter((warning): warning is string => typeof warning === 'string' && warning.trim() !== '')
+}
 
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} Б`
@@ -71,15 +88,15 @@ const COMPONENT_LABELS: Record<string, string> = {
   database: 'База AdminPanel',
   antizapret_lists: 'Списки AntiZapret',
   antizapret_backup: 'Архив AntiZapret',
-  awg2: 'Слой AZ-AWG2',
-  awg3: 'Слой AZ-AWG3',
+  awg2: 'Слой AWG 2.0',
+  awg3: 'Слой AWG 3',
 }
 
 const RESTORE_WARNING =
-  'Текущие настройки и данные панели будут перезаписаны. Если в архиве есть слои AZ-AWG2 или AZ-AWG3, они тоже будут восстановлены на VPN-узле. После восстановления панель будет автоматически перезапущена — страница станет недоступна на несколько секунд. Данные портала и unlock восстанавливаются из БД; HTTPS/nginx портала нужно заново применить в Подписка.'
+  'Текущие настройки и данные панели будут перезаписаны. Если в архиве есть слои AWG 2.0 или AWG 3, они тоже будут восстановлены на VPN-узле. После восстановления панель будет автоматически перезапущена — страница станет недоступна на несколько секунд. Данные портала и unlock восстанавливаются из БД; HTTPS/nginx портала нужно заново применить в Подписка.'
 
 const ROLLBACK_WARNING =
-  'Текущие база, CIDR и .env панели будут заменены этой копией. Списки AntiZapret и слой AZ-AWG2 на VPN-узле не меняются. Текущее состояние перед откатом тоже сохранится как копия, так что откат можно отменить. После отката панель перезапустится — страница станет недоступна на несколько секунд.'
+  'Текущие база, CIDR и .env панели будут заменены этой копией. Списки AntiZapret и слой AWG 2.0 на VPN-узле не меняются. Текущее состояние перед откатом тоже сохранится как копия, так что откат можно отменить. После отката панель перезапустится — страница станет недоступна на несколько секунд.'
 
 const RESTORE_SUCCESS_MESSAGE =
   'Восстановление выполнено. Панель будет перезапущена через несколько секунд.'
@@ -105,7 +122,7 @@ function BackupScopeBlock({
   children: React.ReactNode
 }) {
   return (
-    <div className="space-y-3 rounded-xl border bg-muted/15 p-4">
+    <div className="space-y-3 rounded-lg border bg-muted/15 p-4">
       <div className="flex gap-3">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
           <Icon size={18} />
@@ -154,10 +171,10 @@ function OptionCard({
       aria-label={`${label}: ${checked ? 'включено' : 'выключено'}`}
       onClick={() => onChange(!checked)}
       className={cn(
-        'group flex w-full cursor-pointer items-start gap-3 rounded-xl border-2 p-4 text-left transition-all',
+        'group flex w-full cursor-pointer items-start gap-3 rounded-lg border-2 p-4 text-left transition-all',
         checked
-          ? 'border-primary bg-primary/10 shadow-sm ring-2 ring-primary/25'
-          : 'border-border bg-card hover:border-primary/50 hover:bg-muted/40',
+          ? 'border-primary/30 bg-primary/5 shadow-sm ring-1 ring-primary/20'
+          : 'border-border bg-card hover:border-primary/40 hover:bg-muted/40',
       )}
     >
       <div
@@ -188,7 +205,7 @@ function OptionCard({
 }
 
 export default function BackupTab() {
-  const { success, error: notifyError } = useNotifications()
+  const { success, error: notifyError, warning } = useNotifications()
   const { withInline } = useProgress()
   const { confirm, dialogProps } = useConfirmDialog()
   const { isEnabled } = useFeatureModules()
@@ -203,28 +220,63 @@ export default function BackupTab() {
   const [includeAwg2Backup, setIncludeAwg2Backup] = useState(false)
   const [includeAwg3Backup, setIncludeAwg3Backup] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [savingSettings, setSavingSettings] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
+  const [backupBusy, setBackupBusy] = useState(false)
+  const backupBusyRef = useRef(false)
   const [scheduleOpen, setScheduleOpen] = useState(false)
   const [backupPasswordDraft, setBackupPasswordDraft] = useState('')
   const [clearBackupPassword, setClearBackupPassword] = useState(false)
   const uploadInputRef = useRef<HTMLInputElement>(null)
+  const [passwordDialog, setPasswordDialog] = useState<{
+    title: string
+    description: string
+    confirmLabel: string
+  } | null>(null)
+  const [passwordInput, setPasswordInput] = useState('')
+  const passwordResolverRef = useRef<((value: string | null) => void) | null>(null)
   const pendingRestoreRef = useRef(false)
 
-  const load = async () => {
-    const [list, cfg, preRestore] = await Promise.all([getBackups(), getBackupSettings(), getPreRestoreSnapshots()])
+  const loadLists = useCallback(async () => {
+    const [list, preRestore] = await Promise.all([getBackups(), getPreRestoreSnapshots()])
     setBackups(list)
     setSnapshots(preRestore)
+  }, [])
+
+  /** После действия с копией: форма настроек не трогается, а сбой чтения списка не выдаётся за сбой действия. */
+  const refreshLists = useCallback(async () => {
+    try {
+      await loadLists()
+    } catch {
+      warning('Действие выполнено, но список копий не обновился — откройте раздел заново')
+    }
+  }, [loadLists, warning])
+
+  const load = useCallback(async () => {
+    const [cfg] = await Promise.all([getBackupSettings(), loadLists()])
     setSettings(cfg)
     setSettingsDraft(cfg)
-  }
+    setLoadError(null)
+  }, [loadLists])
+
+  const reload = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      await load()
+    } catch (err) {
+      const message = err instanceof ApiError ? err.message : 'Не удалось загрузить резервные копии'
+      setLoadError(message)
+      notifyError(message)
+    } finally {
+      setLoading(false)
+    }
+  }, [load, notifyError])
 
   useEffect(() => {
-    setLoading(true)
-    load()
-      .catch((err) => notifyError(err instanceof ApiError ? err.message : 'Не удалось загрузить резервные копии'))
-      .finally(() => setLoading(false))
-  }, [notifyError])
+    void reload()
+  }, [reload])
 
   const patchDraft = (patch: Partial<BackupSettings>) => {
     setSettingsDraft((prev) => (prev ? { ...prev, ...patch } : prev))
@@ -278,14 +330,19 @@ export default function BackupTab() {
 
   const stats = useMemo(() => {
     const totalBytes = backups.reduce((sum, b) => sum + b.size_bytes, 0)
-    const cfg = settingsDraft ?? settings
+    const cfg = settings
+    const latest = backups.reduce<BackupEntry | null>(
+      (acc, b) => (!acc || b.created_at > acc.created_at ? b : acc),
+      null,
+    )
     return {
       count: backups.length,
       totalSize: backups.length > 0 ? formatSize(totalBytes) : '—',
       auto: cfg?.auto_backup_enabled ? 'Включена' : 'Выключена',
       retention: cfg ? String(cfg.retention_count) : '—',
+      latest,
     }
-  }, [backups, settings, settingsDraft])
+  }, [backups, settings])
 
   const snapshotsTotalBytes = useMemo(
     () => snapshots.reduce((sum, snapshot) => sum + snapshot.size_bytes, 0),
@@ -294,8 +351,8 @@ export default function BackupTab() {
 
   const telegramDeliveryPlan = useMemo(() => {
     const layers: string[] = []
-    if (includeAwg2Backup) layers.push('AZ-AWG2')
-    if (includeAwg3Backup) layers.push('AZ-AWG3')
+    if (includeAwg2Backup) layers.push('AWG 2.0')
+    if (includeAwg3Backup) layers.push('AWG 3')
     const files = [
       layers.length > 0
         ? `adminpanelaz_*.tar.gz — AdminPanel + слой ${layers.join(' + ')}`
@@ -307,12 +364,24 @@ export default function BackupTab() {
     return files
   }, [includeAntizapretBackup, includeAwg2Backup, includeAwg3Backup])
 
+  const warnIncomplete = (entry: BackupEntry) => {
+    const warnings = entry.warnings ?? []
+    if (warnings.length === 0) return false
+    warning(`Копия создана, но в неё вошло не всё: ${warnings.join('; ')}`)
+    return true
+  }
+
   const handleSendTelegram = async () => {
+    if (backupBusyRef.current) return
+    backupBusyRef.current = true
+    setBackupBusy(true)
     try {
-      await withInline(async () => {
-        await createBackup(includeConfigs, includeAntizapretBackup, true, includeAwg2Backup, includeAwg3Backup)
-        await load()
+      const entry = await withInline(async () => {
+        const created = await createBackup(includeConfigs, includeAntizapretBackup, true, includeAwg2Backup, includeAwg3Backup)
+        await refreshLists()
+        return created
       }, 'Создание и отправка в Telegram...')
+      if (warnIncomplete(entry)) return
       success(
         includeAntizapretBackup
           ? 'В Telegram отправлены 2 файла: AdminPanel и AntiZapret'
@@ -320,25 +389,63 @@ export default function BackupTab() {
       )
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка отправки в Telegram')
+    } finally {
+      backupBusyRef.current = false
+      setBackupBusy(false)
     }
   }
 
   const handleCreate = async () => {
+    if (backupBusyRef.current) return
+    backupBusyRef.current = true
+    setBackupBusy(true)
     try {
-      await withInline(async () => {
-        await createBackup(includeConfigs, includeAntizapretBackup, false, includeAwg2Backup, includeAwg3Backup)
-        await load()
+      const entry = await withInline(async () => {
+        const created = await createBackup(includeConfigs, includeAntizapretBackup, false, includeAwg2Backup, includeAwg3Backup)
+        await refreshLists()
+        return created
       }, 'Создание копии...')
+      if (warnIncomplete(entry)) return
       success('Резервная копия создана')
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Не удалось создать копию')
+    } finally {
+      backupBusyRef.current = false
+      setBackupBusy(false)
     }
   }
 
-  const handleRestore = (fileName: string) => {
+  const askPassword = (title: string, description: string, confirmLabel: string) =>
+    new Promise<string | null>((resolve) => {
+      passwordResolverRef.current = resolve
+      setPasswordInput('')
+      setPasswordDialog({ title, description, confirmLabel })
+    })
+
+  const resolvePassword = (value: string | null) => {
+    const resolve = passwordResolverRef.current
+    passwordResolverRef.current = null
+    setPasswordDialog(null)
+    setPasswordInput('')
+    resolve?.(value)
+  }
+
+  const showRestoreOutcome = (message: string | null | undefined, detail: unknown) => {
+    const warnings = detailWarnings(detail)
+    const rawHint =
+      detail && typeof detail === 'object' ? (detail as { hint?: unknown }).hint : undefined
+    const hint = typeof rawHint === 'string' && rawHint.trim() ? ` ${rawHint.trim()}` : ''
+    if (warnings.length > 0) {
+      warning(`Данные панели восстановлены, но не всё применено: ${warnings.join('; ')}${hint}`)
+      return
+    }
+    success(`${message || RESTORE_SUCCESS_MESSAGE}${hint}`)
+  }
+
+  const handleRestore = (entry: BackupEntry) => {
     confirm({
       title: 'Восстановить из копии?',
-      description: <>Содержимое архива «{fileName}» заменит текущие данные на сервере.</>,
+      description: <>Содержимое архива «{entry.file_name}» заменит текущие данные на сервере.</>,
       alert: {
         variant: 'danger',
         title: 'Внимание',
@@ -347,29 +454,20 @@ export default function BackupTab() {
       confirmLabel: 'Восстановить и перезапустить',
       destructive: true,
       onConfirm: async () => {
+        const password = entry.encrypted
+          ? await askPassword(
+              'Введите пароль бэкапа',
+              `Архив «${entry.file_name}» зашифрован (.tar.gz.enc).`,
+              'Восстановить',
+            )
+          : null
+        if (entry.encrypted && !password) return
         try {
-          const resp = await withInline(async () => {
-            let result
-            try {
-              result = await restoreBackup(fileName)
-            } catch (err) {
-              const msg = err instanceof ApiError ? err.message : ''
-              if (msg.toLowerCase().includes('пароль')) {
-                const password = window.prompt('Введите пароль бэкапа для этого архива')
-                if (!password) throw err
-                result = await restoreBackup(fileName, password)
-              } else {
-                throw err
-              }
-            }
-            await load()
-            return result
-          }, 'Восстановление и перезапуск...')
-          const hint =
-            typeof resp.detail?.hint === 'string' && resp.detail.hint.trim()
-              ? ` ${resp.detail.hint.trim()}`
-              : ''
-          success(`${resp.message || RESTORE_SUCCESS_MESSAGE}${hint}`)
+          const resp = await withInline(
+            () => restoreBackup(entry.file_name, password || undefined),
+            'Восстановление и перезапуск...',
+          )
+          showRestoreOutcome(resp.message, resp.detail)
         } catch (err) {
           notifyError(err instanceof ApiError ? err.message : 'Ошибка восстановления')
         }
@@ -390,12 +488,11 @@ export default function BackupTab() {
       destructive: true,
       onConfirm: async () => {
         try {
-          const resp = await withInline(async () => {
-            const result = await rollbackToPreRestoreSnapshot(snapshot.snapshot_id)
-            await load()
-            return result
-          }, 'Откат и перезапуск...')
-          success(resp.message || RESTORE_SUCCESS_MESSAGE)
+          const resp = await withInline(
+            () => rollbackToPreRestoreSnapshot(snapshot.snapshot_id),
+            'Откат и перезапуск...',
+          )
+          showRestoreOutcome(resp.message, resp.detail)
         } catch (err) {
           notifyError(err instanceof ApiError ? err.message : 'Ошибка отката')
         }
@@ -416,7 +513,7 @@ export default function BackupTab() {
       onConfirm: async () => {
         try {
           await deletePreRestoreSnapshot(snapshot.snapshot_id)
-          await load()
+          await refreshLists()
           success('Копия удалена')
         } catch (err) {
           notifyError(err instanceof ApiError ? err.message : 'Ошибка удаления')
@@ -441,25 +538,26 @@ export default function BackupTab() {
       file.name.toLowerCase().endsWith('.enc') ||
       file.name.toLowerCase().includes('.tar.gz.enc')
     const uploadPassword = needsPassword
-      ? window.prompt('Архив зашифрован. Введите пароль бэкапа') || undefined
+      ? (
+          await askPassword(
+            'Архив зашифрован',
+            `Введите пароль бэкапа для «${file.name}».`,
+            'Загрузить',
+          )
+        ) ?? undefined
       : undefined
     if (needsPassword && !uploadPassword) {
-      notifyError('Для зашифрованного архива нужен пароль бэкапа')
       return
     }
     const runUpload = async () => {
       try {
         const uploaded = await withInline(async () => {
           const entry = await uploadBackup(file, restoreAfterUpload, uploadPassword)
-          await load()
+          if (!restoreAfterUpload) await refreshLists()
           return entry
         }, restoreAfterUpload ? 'Загрузка, восстановление и перезапуск...' : 'Загрузка архива...')
         if (restoreAfterUpload) {
-          const hint =
-            typeof uploaded.restore_detail?.hint === 'string' && uploaded.restore_detail.hint.trim()
-              ? ` ${uploaded.restore_detail.hint.trim()}`
-              : ''
-          success(`${uploaded.restore_message || RESTORE_SUCCESS_MESSAGE}${hint}`)
+          showRestoreOutcome(uploaded.restore_message, uploaded.restore_detail)
         } else {
           success('Архив загружен и добавлен в список')
         }
@@ -502,7 +600,7 @@ export default function BackupTab() {
       onConfirm: async () => {
         try {
           await deleteBackup(fileName)
-          await load()
+          await refreshLists()
           success('Архив удалён')
         } catch (err) {
           notifyError(err instanceof ApiError ? err.message : 'Ошибка удаления')
@@ -515,23 +613,66 @@ export default function BackupTab() {
     return <Spinner label="Загрузка резервных копий..." className="py-12" />
   }
 
+  if (loadError) {
+    return (
+      <div className="space-y-3">
+        <SettingsAlert variant="danger" title="Не удалось загрузить резервные копии">
+          {loadError}
+        </SettingsAlert>
+        <Button type="button" variant="outline" size="sm" onClick={() => void reload()}>
+          Повторить
+        </Button>
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-4">
       <ConfirmDialogHost dialogProps={dialogProps} />
+      <AppDialog
+        open={passwordDialog !== null}
+        onOpenChange={(open) => {
+          if (!open) resolvePassword(null)
+        }}
+        title={passwordDialog?.title ?? ''}
+        description={passwordDialog?.description}
+        size="sm"
+        footer={
+          <>
+            <Button type="button" variant="outline" onClick={() => resolvePassword(null)}>
+              Отмена
+            </Button>
+            <Button
+              type="submit"
+              form="backup-password-form"
+              disabled={!passwordInput.trim()}
+            >
+              {passwordDialog?.confirmLabel ?? 'Продолжить'}
+            </Button>
+          </>
+        }
+      >
+        <form
+          id="backup-password-form"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (passwordInput.trim()) resolvePassword(passwordInput.trim())
+          }}
+        >
+          <Label htmlFor="backup-password-input">Пароль</Label>
+          <Input
+            id="backup-password-input"
+            type="password"
+            autoComplete="current-password"
+            value={passwordInput}
+            onChange={(event) => setPasswordInput(event.target.value)}
+            className="mt-2"
+          />
+        </form>
+      </AppDialog>
       <InlineProgressBar active={savingSettings} label="Сохранение настроек..." />
 
       <SettingsToolbar
-        title="Резервные копии"
-        meta={
-          <SettingsMetaLine
-            items={[
-              { label: 'архивов', value: stats.count },
-              { label: 'объём', value: stats.totalSize },
-              { label: 'авто-копия', value: stats.auto },
-              { label: 'хранить', value: `${stats.retention} шт.` },
-            ]}
-          />
-        }
         actions={
           <Button
             type="button"
@@ -546,18 +687,47 @@ export default function BackupTab() {
         }
       />
 
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <SettingsStatCard
+          label="Последняя копия"
+          value={stats.latest ? formatRelative(stats.latest.created_at) : '—'}
+          hint={stats.latest ? formatDateTime(stats.latest.created_at) : 'Копий пока нет'}
+          icon={History}
+        />
+        <SettingsStatCard
+          label="Архивов"
+          value={stats.count}
+          hint="файлов adminpanelaz_*.tar.gz"
+          icon={Archive}
+        />
+        <SettingsStatCard
+          label="Объём"
+          value={stats.totalSize}
+          hint="суммарно по архивам"
+          icon={HardDrive}
+        />
+        <SettingsStatCard
+          label="Авто-копия"
+          value={stats.auto}
+          hint={`Хранить: ${stats.retention} шт.`}
+          icon={CalendarClock}
+        />
+      </div>
+
       {createOpen && (
-        <Card className="border-primary/25 shadow-sm">
-          <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0 pb-3">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <Archive size={16} />
-                Создать резервную копию
-              </CardTitle>
-              <CardDescription className="mt-1">
-                Кнопка «Создать копию» всегда делает архив AdminPanel; опции ниже добавляют списки AntiZapret,
-                слой AZ-AWG2 и отдельный архив VPN
-              </CardDescription>
+        <Card className="border-primary/25 ring-1 ring-primary/10">
+          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+            <div className="flex min-w-0 items-start gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                <Archive size={16} aria-hidden />
+              </span>
+              <div className="min-w-0">
+                <CardTitle>Создать резервную копию</CardTitle>
+                <CardDescription className="mt-1">
+                  Кнопка «Создать копию» всегда делает архив AdminPanel; опции ниже добавляют списки AntiZapret,
+                  слой AWG 2.0 и отдельный архив VPN
+                </CardDescription>
+              </div>
             </div>
             <Button
               type="button"
@@ -582,7 +752,7 @@ export default function BackupTab() {
                   <IncludedItemsList items={ADMIN_PANEL_ALWAYS_INCLUDED} />
                   <p className="text-xs text-muted-foreground">
                     Nginx/TLS портала в архив не входят. После restore откройте{' '}
-                    <Link to="/subscription" className="font-medium text-foreground underline-offset-2 hover:underline">
+                    <Link to="/users?tab=portal" className="font-medium text-foreground underline-offset-2 hover:underline">
                       Подписка
                     </Link>{' '}
                     → «Настроить под текущую публикацию».
@@ -597,8 +767,8 @@ export default function BackupTab() {
                   {awg2Enabled && (
                     <OptionCard
                       icon={Shield}
-                      label="Добавить слой AZ-AWG2"
-                      description="Узкий overlay AmneziaWG 2 в тот же архив AdminPanel, если слой установлен на VPN-узле"
+                      label="Добавить слой AWG 2.0"
+                      description="Узкий overlay AWG 2.0 в тот же архив AdminPanel, если слой установлен на VPN-узле"
                       checked={includeAwg2Backup}
                       onChange={setIncludeAwg2Backup}
                     />
@@ -635,7 +805,7 @@ export default function BackupTab() {
             </div>
 
             {settingsDraft && (
-              <div className="space-y-3 rounded-xl border border-dashed bg-muted/10 p-4">
+              <div className="space-y-3 rounded-lg border border-dashed bg-muted/10 p-4">
                 <div>
                   <p className="text-xs font-medium text-foreground">Telegram</p>
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
@@ -658,7 +828,7 @@ export default function BackupTab() {
                   checked={settingsDraft.telegram_on_backup}
                   onChange={(checked) => patchDraft({ telegram_on_backup: checked })}
                 />
-                <div className="space-y-2 rounded-xl border bg-card/50 p-4">
+                <div className="space-y-2 rounded-lg border bg-card/50 p-4">
                   <div className="flex items-start gap-2">
                     <Shield size={16} className="mt-0.5 shrink-0 text-primary" />
                     <div className="min-w-0 space-y-1">
@@ -712,13 +882,13 @@ export default function BackupTab() {
                 <Save size={16} />
                 {savingSettings ? 'Сохранение...' : 'Сохранить настройки'}
               </Button>
-              <Button variant="outline" className="gap-1.5" onClick={() => void handleSendTelegram()}>
+              <Button variant="outline" className="gap-1.5" onClick={() => void handleSendTelegram()} disabled={backupBusy}>
                 <Send size={16} />
                 {includeAntizapretBackup
-                  ? `Отправить в Telegram (${telegramDeliveryPlan.length} файла)`
+                  ? `Отправить в Telegram (${telegramDeliveryPlan.length} ${pluralRu(telegramDeliveryPlan.length, ['файл', 'файла', 'файлов'])})`
                   : 'Отправить в Telegram (1 файл)'}
               </Button>
-              <Button onClick={() => void handleCreate()} className="gap-1.5">
+              <Button onClick={() => void handleCreate()} className="gap-1.5" disabled={backupBusy}>
                 <Archive size={16} />
                 Создать копию
               </Button>
@@ -727,21 +897,26 @@ export default function BackupTab() {
         </Card>
       )}
 
-      <Card className="shadow-sm">
-        <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0 pb-3">
-          <div>
-            <CardTitle className="text-base">Архивы AdminPanel</CardTitle>
-            <CardDescription className="mt-1.5">
-              {backups.length > 0
-                ? `${backups.length} файл${backups.length === 1 ? '' : backups.length < 5 ? 'а' : 'ов'} adminpanelaz_*.tar.gz — полные архивы AntiZapret хранятся на VPN-сервере`
-                : 'Только копии панели; архивы AntiZapret создаются на VPN-сервере отдельно'}
-            </CardDescription>
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <Archive size={16} aria-hidden />
+            </span>
+            <div className="min-w-0">
+              <CardTitle>Архивы AdminPanel</CardTitle>
+              <CardDescription className="mt-1">
+                {backups.length > 0
+                  ? `${backups.length} файл${backups.length === 1 ? '' : backups.length < 5 ? 'а' : 'ов'} adminpanelaz_*.tar.gz (зашифрованные — .tar.gz.enc) — полные архивы AntiZapret хранятся на VPN-сервере`
+                  : 'Только копии панели; архивы AntiZapret создаются на VPN-сервере отдельно'}
+              </CardDescription>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
             <input
               ref={uploadInputRef}
               type="file"
-              accept=".tar.gz,.tgz,.enc,application/gzip,application/x-gzip"
+              accept=".tar.gz,.tgz,.tar.gz.enc,.enc,application/gzip,application/x-gzip,application/octet-stream"
               className="hidden"
               onChange={(event) => void handleUploadFileSelected(event)}
             />
@@ -766,15 +941,18 @@ export default function BackupTab() {
           </div>
         </CardHeader>
         <CardContent>
+          <p className="mb-3 text-xs text-muted-foreground">
+            Загрузка — до 200 МБ. Зашифрованный .tar.gz.enc хранится под паролем и спросит его при восстановлении.
+          </p>
           {backups.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-muted-foreground/20 bg-muted/10 px-4 py-10 text-center">
+            <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-muted-foreground/20 bg-muted/10 px-4 py-10 text-center">
               <ArchiveX className="mb-2 h-8 w-8 text-muted-foreground/70" />
               <p className="text-sm font-medium">Копий пока нет</p>
               <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                Создайте первую резервную копию или загрузите ранее скачанный архив adminpanelaz_*.tar.gz
+                Создайте первую резервную копию или загрузите ранее скачанный архив adminpanelaz_*.tar.gz или зашифрованный .tar.gz.enc
               </p>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
-                <Button onClick={() => void handleCreate()} variant="outline" className="gap-1.5">
+                <Button onClick={() => void handleCreate()} variant="outline" className="gap-1.5" disabled={backupBusy}>
                   <Archive size={16} />
                   Создать копию
                 </Button>
@@ -789,7 +967,7 @@ export default function BackupTab() {
               {backups.map((b) => (
                 <li
                   key={b.file_name}
-                  className="rounded-xl border bg-card/50 p-3 transition-colors hover:bg-muted/30"
+                  className="rounded-lg border bg-card/50 p-3 transition-colors hover:bg-muted/30"
                 >
                   <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                     <div className="min-w-0 flex-1">
@@ -817,11 +995,7 @@ export default function BackupTab() {
                         onClick={async () => {
                           try {
                             const res = await downloadBackup(b.file_name)
-                            const blob = await res.blob()
-                            const a = document.createElement('a')
-                            a.href = URL.createObjectURL(blob)
-                            a.download = b.file_name
-                            a.click()
+                            triggerFileDownload(await res.blob(), b.file_name)
                           } catch (err) {
                             notifyError(err instanceof ApiError ? err.message : 'Ошибка скачивания')
                           }
@@ -834,7 +1008,7 @@ export default function BackupTab() {
                         variant="outline"
                         size="sm"
                         className="gap-1.5"
-                        onClick={() => handleRestore(b.file_name)}
+                        onClick={() => handleRestore(b)}
                       >
                         <RotateCcw size={14} />
                         Восстановить
@@ -857,18 +1031,20 @@ export default function BackupTab() {
         </CardContent>
       </Card>
 
-      <Card className="shadow-sm">
-        <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0 pb-3">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <History size={16} />
-              Копии перед восстановлением
-            </CardTitle>
-            <CardDescription className="mt-1.5">
-              Перед каждым восстановлением панель сохраняет базу, CIDR и .env, которые будут заменены, — через них
-              можно откатить неудачное восстановление. Хранятся последние 3. Списки AntiZapret и слой AZ-AWG2 в эти
-              копии не входят.
-            </CardDescription>
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <History size={16} aria-hidden />
+            </span>
+            <div className="min-w-0">
+              <CardTitle>Копии перед восстановлением</CardTitle>
+              <CardDescription className="mt-1">
+                Перед каждым восстановлением панель сохраняет базу, CIDR и .env, которые будут заменены, — через них
+                можно откатить неудачное восстановление. Хранятся последние 3. Списки AntiZapret и слой AWG 2.0 в эти
+                копии не входят.
+              </CardDescription>
+            </div>
           </div>
           {snapshots.length > 0 && (
             <Badge variant="secondary" className="shrink-0">
@@ -878,7 +1054,7 @@ export default function BackupTab() {
         </CardHeader>
         <CardContent>
           {snapshots.length === 0 ? (
-            <p className="rounded-xl border border-dashed border-muted-foreground/20 bg-muted/10 px-4 py-6 text-center text-xs text-muted-foreground">
+            <p className="rounded-lg border border-dashed border-muted-foreground/20 bg-muted/10 px-4 py-6 text-center text-xs text-muted-foreground">
               Копии появятся после первого восстановления
             </p>
           ) : (
@@ -886,7 +1062,7 @@ export default function BackupTab() {
               {snapshots.map((snapshot) => (
                 <li
                   key={snapshot.snapshot_id}
-                  className="rounded-xl border bg-card/50 p-3 transition-colors hover:bg-muted/30"
+                  className="rounded-lg border bg-card/50 p-3 transition-colors hover:bg-muted/30"
                 >
                   <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                     <div className="min-w-0 flex-1">
@@ -946,7 +1122,7 @@ export default function BackupTab() {
               label="Авто-копия AdminPanel"
               description={
                 awg2Enabled
-                  ? 'База, CIDR, .env, при доступности списки AntiZapret и слои AmneziaWG (AZ-AWG2 / AZ-AWG3) — файл adminpanelaz_*.tar.gz'
+                  ? 'База, CIDR, .env, при доступности списки AntiZapret и слои AWG 2.0 / AWG 3 — файл adminpanelaz_*.tar.gz'
                   : 'База, CIDR, .env и при доступности списки AntiZapret — файл adminpanelaz_*.tar.gz'
               }
               checked={settingsDraft.auto_backup_enabled}
@@ -962,7 +1138,7 @@ export default function BackupTab() {
             {awg2Enabled && (
               <ToggleRow
                 id="backup-awg2"
-                label="Плюс слой AZ-AWG2"
+                label="Плюс слой AWG 2.0"
                 description="Если слой установлен — overlay попадает в adminpanelaz_*.tar.gz, как списки маршрутизации"
                 checked={settingsDraft.backup_awg2_enabled}
                 onCheckedChange={(checked) => patchDraft({ backup_awg2_enabled: checked })}
@@ -980,7 +1156,7 @@ export default function BackupTab() {
           </div>
 
           {settingsDraft.auto_backup_enabled && (
-            <div className="grid gap-4 rounded-xl border bg-muted/20 p-4 md:grid-cols-2">
+            <div className="grid gap-4 rounded-lg border bg-muted/20 p-4 md:grid-cols-2">
               <div className="space-y-3">
                 <Label className="text-xs text-muted-foreground">Интервал, дней</Label>
                 <div className="flex flex-wrap gap-2">
@@ -992,7 +1168,7 @@ export default function BackupTab() {
                       className={cn(
                         'rounded-lg border px-3 py-1.5 text-sm font-medium transition-all',
                         settingsDraft.auto_backup_days === d
-                          ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary'
+                          ? 'border-primary/40 bg-primary/5 text-primary ring-1 ring-primary/20'
                           : 'hover:border-muted-foreground/30 hover:bg-muted/50',
                       )}
                     >
@@ -1025,7 +1201,7 @@ export default function BackupTab() {
                       className={cn(
                         'rounded-lg border px-3 py-1.5 text-sm font-medium transition-all',
                         settingsDraft.retention_count === n
-                          ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary'
+                          ? 'border-primary/40 bg-primary/5 text-primary ring-1 ring-primary/20'
                           : 'hover:border-muted-foreground/30 hover:bg-muted/50',
                       )}
                     >
@@ -1064,7 +1240,7 @@ export default function BackupTab() {
 
       <SettingsAlert variant="info" title="Что восстанавливается откуда">
         <strong>AdminPanel</strong> — «Восстановить» в списке или «Загрузить и восстановить» для архива с
-        компьютера (после переустановки): база, CIDR, .env и при наличии списки маршрутизации и слой AZ-AWG2.{' '}
+        компьютера (после переустановки): база, CIDR, .env и при наличии списки маршрутизации и слой AWG 2.0.{' '}
         <strong>AntiZapret</strong> — полный архив VPN восстанавливается на VPN-сервере (не через этот список).
       </SettingsAlert>
 

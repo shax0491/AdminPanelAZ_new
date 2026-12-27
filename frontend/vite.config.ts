@@ -4,15 +4,24 @@ import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 
 const CSP_NONCE_PLACEHOLDER = '%CSP_NONCE%'
-const DEV_ACCESS_PATH = (process.env.VITE_ACCESS_PATH || '').replace(/\/+$/, '')
+const DEFAULT_DEV_BACKEND_PORT = '8000'
+
+/** Backend port of a local install: BACKEND_PORT is configurable, the dev proxy must follow it. */
+function devBackendPort(): string {
+  const raw = (process.env.VITE_DEV_BACKEND_PORT || '').trim()
+  return /^\d{1,5}$/.test(raw) ? raw : DEFAULT_DEV_BACKEND_PORT
+}
 
 /** Local Vite proxy: satisfy ENFORCE_HTTPS on prod-like backend without changing .env. */
 function devApiProxy() {
   return {
-    target: 'http://127.0.0.1:8000',
+    target: `http://127.0.0.1:${devBackendPort()}`,
     changeOrigin: true,
-    configure: (proxy: { on: (event: string, fn: (...args: unknown[]) => void) => void }) => {
-      proxy.on('proxyReq', (proxyReq: { setHeader: (name: string, value: string) => void }) => {
+    configure: (proxy: unknown) => {
+      const server = proxy as {
+        on: (event: string, fn: (proxyReq: { setHeader: (name: string, value: string) => void }) => void) => void
+      }
+      server.on('proxyReq', (proxyReq) => {
         proxyReq.setHeader('X-Forwarded-Proto', 'https')
       })
     },
@@ -92,6 +101,7 @@ function tgMiniMoveScriptToBody(): Plugin {
 
 export default defineConfig(({ mode }) => {
   const isTgMini = mode === 'tg-mini'
+  const devAccessPath = (process.env.VITE_ACCESS_PATH || '').replace(/\/+$/, '')
 
   return {
     plugins: [react(), cspNoncePlaceholder(), cspNoncePlaceholderPost(), ...(isTgMini ? [tgMiniMoveScriptToBody()] : [])],
@@ -111,7 +121,9 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       target: 'es2022',
-      outDir: isTgMini ? '../backend/app/static/tg_mini' : 'dist',
+      // Never the served directory: npm run build and build:tg-mini pass --outDir explicitly, and a bare
+      // `vite build` must not wipe the bundle the panel serves (scripts/swap-build.mjs puts it in place).
+      outDir: isTgMini ? '../backend/app/static/tg_mini.next' : 'dist.next',
       emptyOutDir: true,
       cssCodeSplit: !isTgMini,
       modulePreload: !isTgMini,
@@ -120,9 +132,11 @@ export default defineConfig(({ mode }) => {
         input: isTgMini ? 'tg-mini.html' : 'index.html',
         output: isTgMini
           ? {
-              format: 'iife',
-              inlineDynamicImports: true,
+              // ES modules, not a single IIFE: admin screens ship as lazy chunks that the
+              // backend serves only after Mini App sign-in (app/routers/tg_mini/static.py).
+              format: 'es',
               entryFileNames: 'assets/tg-mini-[hash].js',
+              chunkFileNames: 'assets/tg-mini-[hash].js',
               assetFileNames: 'assets/tg-mini-[hash][extname]',
             }
           : {
@@ -136,16 +150,16 @@ export default defineConfig(({ mode }) => {
       port: 5173,
       proxy: {
         '/api': devApiProxy(),
-        ...(DEV_ACCESS_PATH
+        ...(devAccessPath
           ? {
-              [`${DEV_ACCESS_PATH}/api`]: devApiProxy(),
+              [`${devAccessPath}/api`]: devApiProxy(),
             }
           : {}),
       },
     },
     test: {
       environment: 'node',
-      include: ['src/**/*.test.{ts,tsx}'],
+      include: ['src/**/*.test.{ts,tsx}', 'scripts/**/*.test.{ts,tsx}'],
     },
   }
 })

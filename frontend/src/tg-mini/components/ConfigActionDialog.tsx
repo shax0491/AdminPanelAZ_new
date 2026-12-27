@@ -1,15 +1,11 @@
 import {
   AlertCircle,
   CheckCircle2,
-  Copy,
-  Download,
-  ExternalLink,
   FileKey,
   Link2,
   Loader2,
   Send,
   Settings2,
-  Share2,
   UserRound,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -20,15 +16,14 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import MiniPlatformPicker from '@/tg-mini/components/MiniPlatformPicker'
 import MiniProfileFilePicker from '@/tg-mini/components/MiniProfileFilePicker'
 import ConfigManagePanel from '@/tg-mini/components/ConfigManagePanel'
-import { vpnTypeBadgeClass, vpnTypeLabel } from '@/tg-mini/lib/vpnLabels'
-import { formatDateTime } from '@/lib/datetime'
-import type { InstallPlatform, TgMiniConfig, TgMiniConfigFile, TgMiniQrLink } from '@/types'
+import type { InstallPlatform, TgMiniConfig, TgMiniConfigFile, User } from '@/types'
 import { useEffect, useState, type ReactNode } from 'react'
 
-export type ConfigFeedback = { tone: 'success' | 'error' | 'info'; text: string }
+export type ConfigFeedback = { tone: 'success' | 'error' | 'info'; text: string; sent?: boolean }
 
 type SheetTab = 'delivery' | 'manage'
 
@@ -42,18 +37,13 @@ interface ConfigActionDialogProps {
   loading: boolean
   actionLoading: boolean
   feedback: ConfigFeedback | null
-  downloadLink: TgMiniQrLink | null
-  canShareLink: boolean
   isForeignConfig: boolean
   ownerLabel: string | null
   canManage: boolean
   isAdmin: boolean
+  users: User[]
   onClose: () => void
   onSend: (destination: 'self' | 'owner') => void
-  onCreateDownloadLink: () => void
-  onCopyDownloadLink: () => void
-  onShareDownloadLink: () => void
-  onOpenDownloadLink: () => void
   onConfigDeleted: () => void
   onConfigUpdated: () => void
 }
@@ -85,72 +75,19 @@ function StepCard({
   step,
   title,
   children,
-  className,
 }: {
   step?: number
   title: string
   children: ReactNode
-  className?: string
 }) {
   return (
-    <section className={cn('tg-mini-step-card', className)}>
+    <section className="tg-mini-step-card">
       <div className="tg-mini-step-card-head">
         {step != null && <span className="tg-mini-step-badge">{step}</span>}
         <h3 className="tg-mini-step-title">{title}</h3>
       </div>
       <div className="tg-mini-step-card-body">{children}</div>
     </section>
-  )
-}
-
-function DownloadLinkPanel({
-  link,
-  canShare,
-  isForeignConfig,
-  onCopy,
-  onShare,
-  onOpen,
-}: {
-  link: TgMiniQrLink
-  canShare: boolean
-  isForeignConfig: boolean
-  onCopy: () => void
-  onShare: () => void
-  onOpen: () => void
-}) {
-  const limit =
-    link.max_downloads === 1 ? 'одноразовая' : `до ${link.max_downloads} скачиваний`
-
-  return (
-    <StepCard step={3} title="Ссылка готова">
-      <div className="tg-mini-download-link-box">
-        <p className="tg-mini-download-link-url">{link.url}</p>
-        <p className="tg-mini-download-link-meta">
-          {isForeignConfig
-            ? 'Отправьте ссылку пользователю — откроется в браузере на его устройстве.'
-            : 'Поделитесь ссылкой или откройте на нужном устройстве.'}
-          {' '}
-          Действует до {formatDateTime(link.expires_at)} · {limit}
-          {link.pin_required ? ' · потребуется PIN' : ''}.
-        </p>
-        <div className="tg-mini-download-link-actions">
-          {canShare && (
-            <Button type="button" className="tg-mini-link-action-full gap-2" onClick={onShare}>
-              <Share2 size={16} aria-hidden />
-              Поделиться в Telegram
-            </Button>
-          )}
-          <Button type="button" variant="outline" className="gap-2" onClick={onCopy}>
-            <Copy size={16} aria-hidden />
-            Скопировать
-          </Button>
-          <Button type="button" variant="outline" className="gap-2" onClick={onOpen}>
-            <ExternalLink size={16} aria-hidden />
-            Открыть
-          </Button>
-        </div>
-      </div>
-    </StepCard>
   )
 }
 
@@ -164,18 +101,13 @@ export default function ConfigActionDialog({
   loading,
   actionLoading,
   feedback,
-  downloadLink,
-  canShareLink,
   isForeignConfig,
   ownerLabel,
   canManage,
   isAdmin,
+  users,
   onClose,
   onSend,
-  onCreateDownloadLink,
-  onCopyDownloadLink,
-  onShareDownloadLink,
-  onOpenDownloadLink,
   onConfigDeleted,
   onConfigUpdated,
 }: ConfigActionDialogProps) {
@@ -188,7 +120,7 @@ export default function ConfigActionDialog({
   }, [config?.id])
 
   useEffect(() => {
-    if (feedback?.tone === 'success' && /telegram/i.test(feedback.text)) {
+    if (feedback?.tone === 'success' && feedback.sent) {
       setSentSuccess(true)
       window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
     }
@@ -211,11 +143,7 @@ export default function ConfigActionDialog({
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2 pr-6">
                 <DialogTitle className="tg-mini-config-hero-title">{config?.client_name}</DialogTitle>
-                {config && (
-                  <span className={cn('tg-mini-protocol-badge', vpnTypeBadgeClass(config.vpn_type))}>
-                    {vpnTypeLabel(config.vpn_type)}
-                  </span>
-                )}
+                {config && <ProtocolBadge protocol={config.vpn_type} />}
               </div>
               <DialogDescription className="tg-mini-config-hero-desc">
                 {sentSuccess
@@ -287,7 +215,7 @@ export default function ConfigActionDialog({
                 />
               </StepCard>
 
-              {files.length > 0 && !downloadLink && (
+              {files.length > 0 && (
                 <StepCard step={2} title={isForeignConfig ? 'Устройство пользователя' : 'Ваше устройство'}>
                   <MiniPlatformPicker
                     value={platform}
@@ -297,17 +225,6 @@ export default function ConfigActionDialog({
                 </StepCard>
               )}
 
-              {downloadLink && (
-                <DownloadLinkPanel
-                  link={downloadLink}
-                  canShare={canShareLink}
-                  isForeignConfig={isForeignConfig}
-                  onCopy={onCopyDownloadLink}
-                  onShare={onShareDownloadLink}
-                  onOpen={onOpenDownloadLink}
-                />
-              )}
-
               {ownerBlocked && (
                 <div className="tg-mini-feedback is-error" role="alert">
                   <AlertCircle size={18} className="shrink-0" aria-hidden />
@@ -315,7 +232,7 @@ export default function ConfigActionDialog({
                 </div>
               )}
 
-              {feedback && !downloadLink && <FeedbackBanner feedback={feedback} />}
+              {feedback && <FeedbackBanner feedback={feedback} />}
             </div>
           ) : (
             canManage &&
@@ -323,6 +240,7 @@ export default function ConfigActionDialog({
               <ConfigManagePanel
                 config={config}
                 isAdmin={isAdmin}
+                users={users}
                 onDeleted={onConfigDeleted}
                 onUpdated={onConfigUpdated}
               />
@@ -337,36 +255,20 @@ export default function ConfigActionDialog({
                 Закрыть
               </Button>
             ) : (
-              <>
-                <Button
-                  type="button"
-                  className="w-full gap-2"
-                  size="lg"
-                  disabled={!canAct || actionLoading}
-                  onClick={() => onSend(isForeignConfig ? 'owner' : 'self')}
-                >
-                  {actionLoading ? (
-                    <Loader2 size={18} className="animate-spin" aria-hidden />
-                  ) : (
-                    <Send size={18} aria-hidden />
-                  )}
-                  {isForeignConfig ? 'Отправить пользователю' : 'Получить в Telegram'}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="w-full gap-2"
-                  disabled={!canAct || actionLoading}
-                  onClick={onCreateDownloadLink}
-                >
-                  {actionLoading ? (
-                    <Loader2 size={16} className="animate-spin" aria-hidden />
-                  ) : (
-                    <Download size={16} aria-hidden />
-                  )}
-                  {downloadLink ? 'Новая ссылка' : 'Ссылка на скачивание'}
-                </Button>
-              </>
+              <Button
+                type="button"
+                className="w-full gap-2"
+                size="lg"
+                disabled={!canAct || actionLoading}
+                onClick={() => onSend(isForeignConfig ? 'owner' : 'self')}
+              >
+                {actionLoading ? (
+                  <Loader2 size={18} className="animate-spin" aria-hidden />
+                ) : (
+                  <Send size={18} aria-hidden />
+                )}
+                {isForeignConfig ? 'Отправить пользователю' : 'Получить в Telegram'}
+              </Button>
             )}
           </footer>
         )}

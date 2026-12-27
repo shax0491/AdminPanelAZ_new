@@ -1,11 +1,12 @@
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import ForcePasswordChange from './components/ForcePasswordChange'
 import Layout from './components/Layout'
 import RouteProgress from './components/RouteProgress'
 import FeatureGuardRoute from './components/FeatureGuardRoute'
+import RouteRedirect from './components/RouteRedirect'
 import LazyPage from './components/LazyPage'
 import { useAuth } from './context/AuthContext'
-import { FeatureModulesProvider } from './context/FeatureModulesContext'
+import { FeatureModulesProvider, useFeatureModules } from './context/FeatureModulesContext'
 import { NodeProvider } from './context/NodeContext'
 import { NotificationCenterProvider } from './context/NotificationCenterContext'
 import { ProgressProvider } from './context/ProgressContext'
@@ -23,15 +24,53 @@ const WarperPage = lazyWithRetry(() => import('./pages/WarperPage'))
 const WarpGeoPage = lazyWithRetry(() => import('./pages/WarpGeoPage'))
 const MtproxyPage = lazyWithRetry(() => import('./pages/MtproxyPage'))
 const FailoverPoolsPage = lazyWithRetry(() => import('./pages/FailoverPoolsPage'))
+const OpenVpnPanelPage = lazyWithRetry(() => import('./pages/OpenVpnPanelPage'))
 const TelegramPage = lazyWithRetry(() => import('./pages/TelegramPage'))
 const SubscriptionPage = lazyWithRetry(() => import('./pages/SubscriptionPage'))
 const SettingsPage = lazyWithRetry(() => import('./pages/SettingsPage'))
-const TrafficHubPage = lazyWithRetry(() => import('./pages/TrafficHubPage'))
 const EditFilesPage = lazyWithRetry(() => import('./pages/EditFilesPage'))
-const LogsPage = lazyWithRetry(() => import('./pages/LogsPage'))
-const ServerMonitorPage = lazyWithRetry(() => import('./pages/ServerMonitorPage'))
 const UsersPage = lazyWithRetry(() => import('./pages/UsersPage'))
 const MessagesPage = lazyWithRetry(() => import('./pages/MessagesPage'))
+
+/**
+ * «Портал и коды» теперь вкладка «Абонентов». Если модуль абонентов выключен,
+ * а портал включён, старый /subscription остаётся самостоятельной страницей.
+ * Раздел админский: обычного пользователя возвращаем на главную, иначе
+ * SubscriptionEntry увёл бы его в админские «Абоненты».
+ */
+function SubscriptionEntry() {
+  const { user } = useAuth()
+  const { isEnabled } = useFeatureModules()
+  if (user?.role !== 'admin') return <Navigate to="/" replace />
+  return isEnabled('user_provisioning') ? <Navigate to="/users?tab=portal" replace /> : <SubscriptionPage />
+}
+
+/**
+ * Главная: «Клиенты» выключены, а «Абоненты» включены → вход ведёт на /users.
+ * Решение живёт в маршруте, а не в LoginPage: после входа контекст уже применил токен
+ * и обновил профиль, и гонка двух /auth/me уводила админа на пустую «Клиенты».
+ */
+export function IndexEntry() {
+  const { isEnabled } = useFeatureModules()
+  if (!isEnabled('clients_page') && isEnabled('user_provisioning')) {
+    return <Navigate to="/users" replace />
+  }
+  return (
+    <LazyPage>
+      <DashboardPage />
+    </LazyPage>
+  )
+}
+
+function AntizapretRedirect() {
+  const { search, hash } = useLocation()
+  const params = new URLSearchParams(search)
+  const openvpnPanel = params.get('tab') === 'openvpn-panel'
+  params.delete('tab')
+  const to = openvpnPanel ? '/protocols/openvpn' : '/protocols/antizapret'
+  const query = params.toString()
+  return <Navigate to={{ pathname: to, search: query, hash }} replace />
+}
 
 /** Everything behind login; loaded only once a session exists. */
 export default function AppShell() {
@@ -48,32 +87,45 @@ export default function AppShell() {
                 <RouteProgress />
                 <Routes>
                   <Route path="/" element={<Layout />}>
-                    <Route index element={<LazyPage><DashboardPage /></LazyPage>} />
-                    <Route path="monitoring" element={<LazyPage><FeatureGuardRoute feature="logs_dashboard"><MonitoringPage /></FeatureGuardRoute></LazyPage>} />
-                    <Route path="traffic" element={<LazyPage><FeatureGuardRoute feature="traffic_sync"><TrafficHubPage /></FeatureGuardRoute></LazyPage>} />
+                    <Route index element={<IndexEntry />} />
+                    <Route
+                      path="monitoring"
+                      element={
+                        <LazyPage>
+                          <FeatureGuardRoute anyOf={['logs_dashboard', 'traffic_sync', 'server_monitor', 'action_logs']}>
+                            <MonitoringPage />
+                          </FeatureGuardRoute>
+                        </LazyPage>
+                      }
+                    />
+                    <Route path="traffic" element={<RouteRedirect to="/monitoring" tab="traffic" />} />
                     <Route path="routing" element={<LazyPage><FeatureGuardRoute feature="routing"><RoutingPage /></FeatureGuardRoute></LazyPage>} />
-                    <Route path="antizapret" element={<LazyPage><FeatureGuardRoute feature="antizapret_config"><AntizapretConfigPage /></FeatureGuardRoute></LazyPage>} />
+                    <Route path="protocols/antizapret" element={<LazyPage><FeatureGuardRoute feature="antizapret_config"><AntizapretConfigPage /></FeatureGuardRoute></LazyPage>} />
+                    <Route path="protocols/openvpn" element={<LazyPage><FeatureGuardRoute feature="openvpn"><OpenVpnPanelPage /></FeatureGuardRoute></LazyPage>} />
+                    <Route path="protocols/warper" element={<LazyPage><FeatureGuardRoute feature="warper"><WarperPage /></FeatureGuardRoute></LazyPage>} />
+                    <Route path="protocols/awg2" element={<RouteRedirect to="/monitoring?view=awg2" tab="traffic" />} />
                     <Route path="proxy" element={<LazyPage><FeatureGuardRoute feature="proxy_nodes"><ProxyHubPage /></FeatureGuardRoute></LazyPage>} />
-                    <Route path="warper" element={<LazyPage><FeatureGuardRoute feature="warper"><WarperPage /></FeatureGuardRoute></LazyPage>} />
                     <Route path="warp-geo" element={<LazyPage><FeatureGuardRoute feature="warp_geo"><WarpGeoPage /></FeatureGuardRoute></LazyPage>} />
                     <Route path="mtproxy" element={<LazyPage><FeatureGuardRoute feature="mtproxy"><MtproxyPage /></FeatureGuardRoute></LazyPage>} />
-                    <Route path="awg2" element={<Navigate to="/traffic?view=awg2" replace />} />
-                    <Route path="awg3" element={<Navigate to="/traffic?view=awg3" replace />} />
+                    <Route path="awg2" element={<RouteRedirect to="/monitoring?view=awg2" tab="traffic" />} />
+                    <Route path="awg3" element={<RouteRedirect to="/monitoring?view=awg3" tab="traffic" />} />
                     <Route path="failover" element={<LazyPage><FeatureGuardRoute feature="failover_pools"><FailoverPoolsPage /></FeatureGuardRoute></LazyPage>} />
+                    <Route path="antizapret" element={<AntizapretRedirect />} />
+                    <Route path="warper" element={<RouteRedirect to="/protocols/warper" />} />
                     <Route path="telegram" element={<LazyPage><FeatureGuardRoute feature="telegram"><TelegramPage /></FeatureGuardRoute></LazyPage>} />
                     <Route
                       path="subscription"
                       element={
                         <LazyPage>
                           <FeatureGuardRoute anyOf={['client_portal', 'unlock_codes']}>
-                            <SubscriptionPage />
+                            <SubscriptionEntry />
                           </FeatureGuardRoute>
                         </LazyPage>
                       }
                     />
                     <Route path="edit-files" element={<LazyPage><FeatureGuardRoute feature="edit_files"><EditFilesPage /></FeatureGuardRoute></LazyPage>} />
-                    <Route path="logs" element={<LazyPage><FeatureGuardRoute anyOf={['logs_dashboard', 'action_logs']}><LogsPage /></FeatureGuardRoute></LazyPage>} />
-                    <Route path="server-monitor" element={<LazyPage><FeatureGuardRoute feature="server_monitor"><ServerMonitorPage /></FeatureGuardRoute></LazyPage>} />
+                    <Route path="logs" element={<RouteRedirect to="/monitoring" tab="logs" paramMap={{ tab: 'log' }} />} />
+                    <Route path="server-monitor" element={<RouteRedirect to="/monitoring?scope=host" tab="resources" />} />
                     <Route path="nodes" element={<LazyPage><FeatureGuardRoute feature="nodes"><NodesPage /></FeatureGuardRoute></LazyPage>} />
                     <Route
                       path="users"

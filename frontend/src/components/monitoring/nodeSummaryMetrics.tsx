@@ -1,7 +1,14 @@
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
-import { metricBarClass } from '@/lib/metricColors'
 import { cn } from '@/lib/utils'
+
+/** Цвет полосы по порогу нагрузки: 75% — внимание, 90% — критично. */
+function metricBarClass(value?: number | null): string {
+  if (value == null || Number.isNaN(value)) return 'fill-muted-foreground/40'
+  if (value >= 90) return 'fill-red-500'
+  if (value >= 75) return 'fill-amber-500'
+  return 'fill-emerald-500'
+}
 
 function healthBadgeVariant(level?: string): 'success' | 'warning' | 'destructive' | 'outline' {
   if (level === 'critical') return 'destructive'
@@ -48,11 +55,9 @@ export function ResourceMetricInline({
 export function HealthScoreBadge({
   score,
   level,
-  className,
 }: {
   score?: number | null
   level?: string
-  className?: string
 }) {
   if (score == null) {
     return <span className="text-xs text-muted-foreground">—</span>
@@ -60,7 +65,7 @@ export function HealthScoreBadge({
   return (
     <Badge
       variant={healthBadgeVariant(level)}
-      className={cn('h-5 min-w-[2.25rem] justify-center px-1.5 font-mono text-[11px] tabular-nums', className)}
+      className="h-5 min-w-[2.25rem] justify-center px-1.5 font-mono text-[11px] tabular-nums"
       title={level ? `Health: ${score} (${level})` : `Health: ${score}`}
     >
       {score}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '@/api/client'
 import {
   getRequestsCooldown,
@@ -8,10 +8,13 @@ import {
   type CooldownSettings,
 } from '@/api/users'
 import AppDialog from '@/components/shared/AppDialog'
+import LoadError from '@/components/shared/LoadError'
 import Spinner from '@/components/ui/Spinner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useNotifications } from '@/context/NotificationContext'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
+import { formatDateTime } from '@/lib/datetime'
 
 /** Настройка кулдауна после отказа и список тех, с кого его можно снять. */
 export default function AccessCooldownDialog({
@@ -25,40 +28,53 @@ export default function AccessCooldownDialog({
   const [data, setData] = useState<CooldownSettings | null>(null)
   const [blocked, setBlocked] = useState<CooldownBlockedItem[]>([])
   const [total, setTotal] = useState(0)
-  const [hours, setHours] = useState('24')
+  const [hours, setHours] = useState('')
+  const savedHoursRef = useRef('')
   const [search, setSearch] = useState('')
   const [query, setQuery] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   const [saving, setSaving] = useState(false)
+  // Список относится к фильтру: пересекающиеся ответы не должны переписывать друг друга.
+  const requests = useLatestRequest(query)
 
   const PAGE = 50
 
   const load = useCallback(async () => {
-    setLoading(true)
+    const isCurrent = requests.begin()
+    setLoadError(null)
     try {
       const next = await getRequestsCooldown({ limit: PAGE, q: query || undefined })
+      if (!isCurrent()) return
       setData(next)
       setBlocked(next.blocked)
       setTotal(next.total)
-      setHours(String(next.hours))
-    } catch {
-      notifyError('Не удалось загрузить настройки кулдауна')
-    } finally {
-      setLoading(false)
+      // Поиск перечитывает список: набранный, но не сохранённый срок при этом не трогаем.
+      const savedBefore = savedHoursRef.current
+      savedHoursRef.current = String(next.hours)
+      setHours((current) => (current === savedBefore ? String(next.hours) : current))
+    } catch (err) {
+      if (!isCurrent()) return
+      const message = err instanceof ApiError ? err.message : 'Не удалось загрузить настройки кулдауна'
+      setLoadError(message)
+      notifyError(message)
     }
-  }, [notifyError, query])
+  }, [notifyError, query, requests])
 
   const loadMore = async () => {
     if (loadingMore || blocked.length >= total) return
+    const isCurrent = requests.begin()
     setLoadingMore(true)
     try {
       const next = await getRequestsCooldown({ limit: PAGE, offset: blocked.length, q: query || undefined })
+      if (!isCurrent()) return
       setBlocked((prev) => [...prev, ...next.blocked])
       setTotal(next.total)
     } catch {
-      notifyError('Не удалось догрузить список')
+      if (isCurrent()) notifyError('Не удалось догрузить список')
     } finally {
+      // Busy-флаг снимаем безусловно: новый запрос мог сделать этот ответ ненужным,
+      // но кнопка «Показать ещё» не обязана залипать.
       setLoadingMore(false)
     }
   }
@@ -81,10 +97,11 @@ export default function AccessCooldownDialog({
     setSaving(true)
     try {
       const next = await updateRequestsCooldown(value)
-      setData(next)
-      setBlocked(next.blocked)
-      setTotal(next.total)
+      // Ответ мутации не учитывает текущие q/offset — список перечитываем, а не подменяем.
+      savedHoursRef.current = String(next.hours)
+      setHours(savedHoursRef.current)
       success('Настройка кулдауна сохранена')
+      await load()
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Не удалось сохранить кулдаун')
     } finally {
@@ -110,8 +127,14 @@ export default function AccessCooldownDialog({
       description="Сколько часов после отказа нельзя подать заявку повторно и кто сейчас в кулдауне"
       size="lg"
     >
-      {loading && !data ? (
+      {!data && !loadError ? (
         <Spinner label="Загрузка…" />
+      ) : !data ? (
+        <LoadError
+          title="Не удалось загрузить кулдаун"
+          message={loadError ?? ''}
+          onRetry={() => void load()}
+        />
       ) : (
         <div className="space-y-4">
           <div className="flex flex-col gap-3 rounded-lg border bg-muted/20 p-4 sm:flex-row sm:items-end sm:justify-between">
@@ -146,7 +169,9 @@ export default function AccessCooldownDialog({
               aria-label="Поиск в кулдауне"
             />
             <p className="text-sm font-medium">Сейчас в кулдауне</p>
-            {blocked.length > 0 ? (
+            {loadError ? (
+              <LoadError title="Не удалось загрузить список" message={loadError} onRetry={() => void load()} />
+            ) : blocked.length > 0 ? (
               <div className="flex flex-col gap-1">
                 {blocked.map((item) => (
                   <div
@@ -156,7 +181,7 @@ export default function AccessCooldownDialog({
                     <div className="min-w-0">
                       <p className="break-words font-medium">{item.name}</p>
                       <p className="text-xs text-muted-foreground">
-                        {item.request_type} · до {new Date(item.until).toLocaleString('ru-RU')}
+                        {item.request_type} · до {formatDateTime(item.until)}
                       </p>
                     </div>
                     <Button

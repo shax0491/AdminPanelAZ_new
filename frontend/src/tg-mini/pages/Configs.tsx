@@ -1,53 +1,60 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronRight, FileKey, KeyRound, Plus, Search } from 'lucide-react'
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { ChevronRight, FileKey, KeyRound, Plus, Search, Trash2 } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import ConfigActionDialog, { type ConfigFeedback } from '@/tg-mini/components/ConfigActionDialog'
-import CreateConfigDialog from '@/tg-mini/components/CreateConfigDialog'
 import { splitProfileFilesByRoute } from '@/tg-mini/lib/profileFiles'
 import MiniListToolbar, {
   matchesProtocolFilter,
   matchesSearchQuery,
   type ProtocolFilter,
 } from '@/tg-mini/components/MiniListToolbar'
+import MiniLoadError from '@/tg-mini/components/MiniLoadError'
 import MiniPageHeader from '@/tg-mini/components/MiniPageHeader'
+import PortalLinkCard from '@/tg-mini/components/PortalLinkCard'
 import { guessInstallPlatform } from '@/tg-mini/lib/platformMeta'
-import { vpnTypeBadgeClass, vpnTypeLabel } from '@/tg-mini/lib/vpnLabels'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import {
+  featureEnabledProtocols,
   isVpnTypeVisibleInPolicy,
+  protocolFilterForVpnType,
   protocolFiltersForPolicy,
 } from '@/tg-mini/lib/vpnVisibility'
+import { useBackgroundTaskPoll } from '@/hooks/useBackgroundTaskPoll'
 import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
+import { getConfigQuota } from '@/api/configs'
 import {
   createTgMePlanConfig,
+  deleteTgMePlanConfig,
   getTgConfigFiles,
-  getTgConfigQuota,
   getTgMeConfigs,
-  getTgQrLink,
+  getTgMeTask,
   redeemTgMeCode,
   sendTgConfig,
 } from '@/tg-mini/api'
 import { closedAccessCopy } from '@/lib/closedAccess'
 import { formatDate } from '@/lib/datetime'
+import { pluralRu } from '@/lib/plural'
+import { configsSubtitle } from '@/tg-mini/lib/subtitles'
 import { formatBytes } from '@/lib/trafficFormat'
 import { cn } from '@/lib/utils'
-import { copyText, openExternalLink, shareViaTelegram } from '@/tg-mini/lib/shareDownloadLink'
-import AdminConfigs from '@/tg-mini/pages/AdminConfigs'
+import { openExternalLink } from '@/tg-mini/lib/shareDownloadLink'
+import { lazyWithRetry } from '@/lib/lazyWithRetry'
 import type {
   ClosedAccessView,
   InstallPlatform,
   SelfServiceQuota,
   TgMeConfig,
   TgMeConfigNode,
+  TgMePlanName,
   TgMeStatus,
   TgMiniConfigFile,
-  TgMiniQrLink,
 } from '@/types'
-import { Badge } from '@/components/ui/badge'
 
-const canShareInTelegram = typeof window.Telegram?.WebApp?.shareUrl === 'function'
+// Admin screen names the protocols: its own chunk, requested only after sign-in (FE-46).
+const AdminConfigs = lazyWithRetry(() => import('@/tg-mini/pages/AdminConfigs'))
 
 function ConfigsSkeleton() {
   return (
@@ -63,16 +70,48 @@ function ConfigsSkeleton() {
 
 export default function Configs() {
   const { isAdmin } = useTgAuth()
-  return isAdmin ? <AdminConfigs /> : <UserConfigs />
+  if (!isAdmin) return <UserConfigs />
+  return (
+    <Suspense fallback={<ConfigsSkeleton />}>
+      <AdminConfigs />
+    </Suspense>
+  )
+}
+
+interface Feedback {
+  tone: 'success' | 'error' | 'info'
+  text: string
+}
+
+const PLAN_POLL_INTERVAL_MS = 2000
+const PLAN_POLL_TIMEOUT_MS = 180_000
+
+function FeedbackLine({ feedback }: { feedback: Feedback }) {
+  return (
+    <p
+      role="status"
+      className={cn(
+        'text-xs',
+        feedback.tone === 'error' && 'text-destructive',
+        feedback.tone === 'success' && 'text-emerald-600 dark:text-emerald-400',
+        feedback.tone === 'info' && 'text-muted-foreground',
+      )}
+    >
+      {feedback.text}
+    </p>
+  )
 }
 
 function UserConfigs() {
   const { isAdmin, settings, features } = useTgAuth()
   const [configs, setConfigs] = useState<TgMeConfig[]>([])
   const [closedAccess, setClosedAccess] = useState<ClosedAccessView | null>(null)
+  const [planNames, setPlanNames] = useState<TgMePlanName[]>([])
+  const [planDelete, setPlanDelete] = useState<TgMePlanName | null>(null)
+  const [planDeleting, setPlanDeleting] = useState(false)
+  const [planFeedback, setPlanFeedback] = useState<Feedback | null>(null)
   const [quota, setQuota] = useState<SelfServiceQuota | null>(null)
   const [status, setStatus] = useState<TgMeStatus | null>(null)
-  const [showCreate, setShowCreate] = useState(false)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -84,11 +123,12 @@ function UserConfigs() {
   const [sheetLoading, setSheetLoading] = useState(false)
   const [actionLoading, setActionLoading] = useState(false)
   const [feedback, setFeedback] = useState<ConfigFeedback | null>(null)
-  const [downloadLink, setDownloadLink] = useState<TgMiniQrLink | null>(null)
   const [platform, setPlatform] = useState<InstallPlatform>(() => guessInstallPlatform())
   const [planAdding, setPlanAdding] = useState(false)
   const [redeemCode, setRedeemCode] = useState('')
   const [redeeming, setRedeeming] = useState(false)
+  const [redeemFeedback, setRedeemFeedback] = useState<Feedback | null>(null)
+  const { polling: planApplying, startPoll } = useBackgroundTaskPoll()
 
   const load = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent ?? false
@@ -99,10 +139,11 @@ function UserConfigs() {
     }
     setError(null)
     try {
-      const [data, quotaData] = await Promise.all([getTgMeConfigs(), getTgConfigQuota()])
+      const [data, quotaData] = await Promise.all([getTgMeConfigs(), getConfigQuota()])
       setConfigs(data.configs)
       setClosedAccess(data.closed_access ?? null)
       setStatus(data.status ?? null)
+      setPlanNames(data.plan_names ?? [])
       setQuota(quotaData)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Ошибка загрузки')
@@ -112,29 +153,34 @@ function UserConfigs() {
     }
   }, [])
 
-  const { openvpnEnabled, wireguardEnabled, awg2Enabled, awg3Enabled } = useMemo(() => {
-    const policy = settings?.visible_vpn_profiles
-    const allowOpenvpn =
-      Boolean(features.openvpn ?? true) &&
-      isVpnTypeVisibleInPolicy('openvpn', policy, isAdmin)
-    const allowWireguard =
-      (Boolean(features.wireguard ?? true) || Boolean(features.amneziawg ?? true)) &&
-      isVpnTypeVisibleInPolicy('wireguard', policy, isAdmin)
-    const allowAwg2 =
-      Boolean(features.awg2) && isVpnTypeVisibleInPolicy('amneziawg2', policy, isAdmin)
-    const allowAwg3 =
-      Boolean(features.awg3) && isVpnTypeVisibleInPolicy('amneziawg3', policy, isAdmin)
-    return {
-      openvpnEnabled: allowOpenvpn,
-      wireguardEnabled: allowWireguard,
-      awg2Enabled: allowAwg2,
-      awg3Enabled: allowAwg3,
-    }
-  }, [features, isAdmin, settings?.visible_vpn_profiles])
+  const policy = settings?.visible_vpn_profiles
+
+  const availableProtocols = useMemo(() => featureEnabledProtocols(features), [features])
+
+  const { openvpnEnabled, wireguardEnabled, awg2Enabled, awg3Enabled } = useMemo(
+    () => ({
+      openvpnEnabled:
+        availableProtocols.includes('openvpn') &&
+        isVpnTypeVisibleInPolicy('openvpn', policy, isAdmin),
+      wireguardEnabled:
+        availableProtocols.includes('wireguard') &&
+        isVpnTypeVisibleInPolicy('wireguard', policy, isAdmin),
+      awg2Enabled:
+        availableProtocols.includes('amneziawg2') &&
+        isVpnTypeVisibleInPolicy('amneziawg2', policy, isAdmin),
+      awg3Enabled:
+        availableProtocols.includes('amneziawg3') &&
+        isVpnTypeVisibleInPolicy('amneziawg3', policy, isAdmin),
+    }),
+    [availableProtocols, isAdmin, policy],
+  )
 
   const protocolOptions = useMemo(
-    () => protocolFiltersForPolicy(settings?.visible_vpn_profiles, isAdmin),
-    [isAdmin, settings?.visible_vpn_profiles],
+    () =>
+      protocolFiltersForPolicy(policy, isAdmin).filter(
+        (option) => option === 'all' || availableProtocols.some((protocol) => protocol === option),
+      ),
+    [availableProtocols, isAdmin, policy],
   )
 
   useEffect(() => {
@@ -148,21 +194,14 @@ function UserConfigs() {
   }, [protocol, protocolOptions])
 
   const visibleGroups = useMemo(() => {
-    return configs.filter((group) =>
-      group.nodes.some((n) => isVpnTypeVisibleInPolicy(n.vpn_type, settings?.visible_vpn_profiles, isAdmin)),
-    )
-  }, [configs, isAdmin, settings?.visible_vpn_profiles])
-
-  const protocolCounts = useMemo(
-    () => ({
-      all: visibleGroups.reduce((s, g) => s + g.nodes.length, 0),
-      openvpn: visibleGroups.reduce((s, g) => s + g.nodes.filter((n) => n.vpn_type === 'openvpn').length, 0),
-      wireguard: visibleGroups.reduce((s, g) => s + g.nodes.filter((n) => n.vpn_type === 'wireguard').length, 0),
-      amneziawg2: visibleGroups.reduce((s, g) => s + g.nodes.filter((n) => n.vpn_type === 'amneziawg2').length, 0),
-      amneziawg3: visibleGroups.reduce((s, g) => s + g.nodes.filter((n) => n.vpn_type === 'amneziawg3').length, 0),
-    }),
-    [visibleGroups],
-  )
+    return configs
+      .map((group) => ({
+        ...group,
+        // Скрытый policy-протокол не должен попадать ни в счётчики, ни в бейджи.
+        nodes: group.nodes.filter((node) => isVpnTypeVisibleInPolicy(node.vpn_type, policy, isAdmin)),
+      }))
+      .filter((group) => group.nodes.length > 0)
+  }, [configs, isAdmin, policy])
 
   const allNodes = useMemo(
     () =>
@@ -171,6 +210,21 @@ function UserConfigs() {
       ),
     [visibleGroups],
   )
+
+  const protocolCounts = useMemo(() => {
+    const counts: Record<ProtocolFilter, number> = {
+      all: allNodes.length,
+      openvpn: 0,
+      wireguard: 0,
+      amneziawg2: 0,
+      amneziawg3: 0,
+    }
+    for (const node of allNodes) {
+      const bucket = protocolFilterForVpnType(node.vpn_type)
+      if (bucket) counts[bucket] += 1
+    }
+    return counts
+  }, [allNodes])
 
   const filteredNodes = useMemo(() => {
     const q = search.trim()
@@ -191,16 +245,17 @@ function UserConfigs() {
   const limit = quota?.limit
   const unlimited = quota?.unlimited ?? false
   const quotaReached = limit != null && used >= limit
-  const createDisabledByAdmin = quota ? !quota.can_create && !quotaReached : false
-  const anyProtocolEnabled = openvpnEnabled || wireguardEnabled || awg2Enabled
+  const subscriptionExpired = quota?.subscription_expired === true
+  const createDisabledByAdmin =
+    quota ? !quota.can_create && !quotaReached && !subscriptionExpired : false
+  const anyProtocolEnabled = openvpnEnabled || wireguardEnabled || awg2Enabled || awg3Enabled
   const canCreate =
-    (openvpnEnabled || wireguardEnabled || awg2Enabled || awg3Enabled) &&
+    anyProtocolEnabled &&
     (quota?.can_create ?? true)
 
   const openActions = async (entry: TgMeConfigNode & { clientName: string }) => {
     setActiveConfig(entry)
     setFeedback(null)
-    setDownloadLink(null)
     setPlatform(guessInstallPlatform())
     setSheetLoading(true)
     try {
@@ -225,12 +280,10 @@ function UserConfigs() {
     setFiles([])
     setSelectedPath('')
     setFeedback(null)
-    setDownloadLink(null)
   }
 
   const handleSelectedPathChange = (path: string) => {
     setSelectedPath(path)
-    setDownloadLink(null)
     setFeedback(null)
   }
 
@@ -244,7 +297,7 @@ function UserConfigs() {
         destination,
         platform,
       })
-      setFeedback({ tone: 'success', text: result.message })
+      setFeedback({ tone: 'success', text: result.message, sent: result.sent })
     } catch (err) {
       setFeedback({
         tone: 'error',
@@ -255,74 +308,64 @@ function UserConfigs() {
     }
   }
 
-  const handleCreateDownloadLink = async () => {
-    if (!activeConfig || !selectedPath) return
-    setActionLoading(true)
-    setFeedback(null)
-    setDownloadLink(null)
-    try {
-      const link = await getTgQrLink(activeConfig.config_id, selectedPath)
-      setDownloadLink(link)
-      const copied = await copyText(link.url)
-      setFeedback({
-        tone: 'success',
-        text: copied
-          ? 'Ссылка создана и скопирована — отправьте её в нужный чат'
-          : 'Ссылка создана — скопируйте или поделитесь ею',
-      })
-      window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
-    } catch (err) {
-      setFeedback({
-        tone: 'error',
-        text: err instanceof ApiError ? err.message : 'Ошибка создания ссылки',
-      })
-    } finally {
-      setActionLoading(false)
-    }
-  }
-
-  const handleCopyDownloadLink = async () => {
-    if (!downloadLink) return
-    const copied = await copyText(downloadLink.url)
-    setFeedback({
-      tone: copied ? 'success' : 'error',
-      text: copied ? 'Ссылка скопирована' : 'Не удалось скопировать — выделите ссылку вручную',
-    })
-  }
-
-  const handleShareDownloadLink = async () => {
-    if (!downloadLink) return
-    if (shareViaTelegram(downloadLink.url, `VPN-конфиг: ${activeConfig?.clientName ?? ''}`)) {
-      setFeedback({ tone: 'info', text: 'Выберите чат, куда отправить ссылку' })
-      return
-    }
-    const copied = await copyText(downloadLink.url)
-    setFeedback({
-      tone: 'info',
-      text: copied
-        ? 'Поделиться недоступно — ссылка скопирована, вставьте в чат вручную'
-        : 'Поделиться недоступно — скопируйте ссылку вручную',
-    })
-  }
-
-  const handleOpenDownloadLink = () => {
-    if (!downloadLink) return
-    openExternalLink(downloadLink.url)
-    setFeedback({
-      tone: 'info',
-      text: 'Ссылка открыта. Если она одноразовая — на другом устройстве уже не сработает',
+  /** План применяется на серверах в фоне: итог показываем, когда задача закончилась. */
+  const watchPlanTask = (taskId: string, progress: string, done: string) => {
+    setPlanFeedback({ tone: 'info', text: progress })
+    startPoll(taskId, {
+      fetchTask: getTgMeTask,
+      showProgress: false,
+      intervalMs: PLAN_POLL_INTERVAL_MS,
+      timeoutMs: PLAN_POLL_TIMEOUT_MS,
+      onComplete: () => {
+        setPlanFeedback({ tone: 'success', text: done })
+        void load({ silent: true })
+      },
+      onError: (task, message) => {
+        setPlanFeedback(
+          task?.status === 'failed'
+            ? { tone: 'error', text: message }
+            : { tone: 'info', text: 'Изменения ещё применяются. Обновите список через минуту.' },
+        )
+        void load({ silent: true })
+      },
     })
   }
 
   const handlePlanAdd = async () => {
     setPlanAdding(true)
+    setPlanFeedback(null)
     try {
-      await createTgMePlanConfig()
-      void load({ silent: true })
+      const { task_id } = await createTgMePlanConfig()
+      watchPlanTask(task_id, 'Создаём конфиг на серверах…', 'Конфиг добавлен')
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка добавления конфига')
+      setPlanFeedback({
+        tone: 'error',
+        text: err instanceof ApiError ? err.message : 'Ошибка добавления конфига',
+      })
     } finally {
       setPlanAdding(false)
+    }
+  }
+
+  const handlePlanDelete = async () => {
+    if (!planDelete || planDeleting) return
+    setPlanDeleting(true)
+    setPlanFeedback(null)
+    try {
+      const { task_id } = await deleteTgMePlanConfig(planDelete.index, true)
+      watchPlanTask(
+        task_id,
+        `Удаляем «${planDelete.name}» с серверов…`,
+        `Имя «${planDelete.name}» удалено`,
+      )
+      setPlanDelete(null)
+    } catch (err) {
+      setPlanFeedback({
+        tone: 'error',
+        text: err instanceof ApiError ? err.message : 'Не удалось удалить имя',
+      })
+    } finally {
+      setPlanDeleting(false)
     }
   }
 
@@ -339,17 +382,17 @@ function UserConfigs() {
     const code = redeemCode.trim()
     if (!code || redeeming) return
     setRedeeming(true)
-    setFeedback(null)
+    setRedeemFeedback(null)
     try {
       const result = await redeemTgMeCode(code)
       setRedeemCode('')
-      setFeedback({
+      setRedeemFeedback({
         tone: 'success',
         text: `Ключ принят: доступ продлён на ${result.grant_days} дн.`,
       })
       void load({ silent: true })
     } catch (err) {
-      setFeedback({
+      setRedeemFeedback({
         tone: 'error',
         text: err instanceof ApiError ? err.message : 'Не удалось активировать ключ',
       })
@@ -409,11 +452,7 @@ function UserConfigs() {
       <MiniPageHeader
         title="Конфиги"
         subtitle={
-          nodeCount > 0
-            ? `${nodeCount} конфиг${nodeCount === 1 ? '' : 'а'} на ${groupCount} имени${
-                groupCount !== 1 ? 'ах' : ''
-              }`
-            : 'Создайте или получите конфиг'
+          nodeCount > 0 ? configsSubtitle(nodeCount, groupCount) : 'Создайте или получите конфиг'
         }
         onRefresh={() => void load({ silent: true })}
         refreshing={refreshing}
@@ -444,6 +483,8 @@ function UserConfigs() {
           </CardContent>
         </Card>
       )}
+
+      <PortalLinkCard />
 
       {accessCopy && closedAccess && (
         <div
@@ -508,18 +549,71 @@ function UserConfigs() {
         </div>
       )}
 
-      {/* Админ создаёт конфиги напрямую, без плана и тарифа; абонент — именем из своего плана. */}
-      {isAdmin && anyProtocolEnabled && (
-        <Button type="button" className="w-full gap-2" onClick={() => setShowCreate(true)}>
-          <Plus size={18} aria-hidden />
-          Создать конфиг
-        </Button>
+      {redeemFeedback && <FeedbackLine feedback={redeemFeedback} />}
+
+      {planNames.length > 0 && (
+        <Card>
+          <CardContent className="space-y-2 p-3">
+            <p className="text-xs font-medium text-muted-foreground">Имена в плане</p>
+            <div className="flex flex-wrap gap-2">
+              {planNames.map((item) => (
+                <span
+                  key={item.index}
+                  className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs"
+                >
+                  {item.name}
+                  {quota?.can_manage !== false && (
+                    <button
+                      type="button"
+                      aria-label={`Удалить имя ${item.name}`}
+                      className="text-muted-foreground hover:text-destructive"
+                      disabled={planDeleting || planApplying}
+                      onClick={() => {
+                        setPlanDelete(item)
+                        setPlanFeedback(null)
+                      }}
+                    >
+                      <Trash2 size={14} aria-hidden />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+            {planDelete && (
+              <div className="space-y-2 rounded-md border border-destructive/40 p-2">
+                <p className="text-xs">Удалить имя «{planDelete.name}» и его конфиги на узлах?</p>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    disabled={planDeleting}
+                    onClick={() => void handlePlanDelete()}
+                  >
+                    {planDeleting ? 'Удаление…' : 'Удалить'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={planDeleting}
+                    onClick={() => setPlanDelete(null)}
+                  >
+                    Отмена
+                  </Button>
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
       )}
 
+      {planFeedback && <FeedbackLine feedback={planFeedback} />}
+
       {!isAdmin && canCreate && (
-        <Button type="button" className="w-full gap-2" onClick={handlePlanAdd} disabled={planAdding}>
+        <Button type="button" className="w-full gap-2" onClick={handlePlanAdd} disabled={planAdding || planApplying}>
           <Plus size={18} aria-hidden />
-          {planAdding ? 'Добавление…' : 'Добавить конфиг'}
+          {planAdding || planApplying ? 'Применяем изменения…' : 'Добавить конфиг'}
         </Button>
       )}
 
@@ -527,7 +621,9 @@ function UserConfigs() {
         <p className="text-xs text-muted-foreground">
           {createDisabledByAdmin
             ? 'Создание новых конфигов отключено администратором.'
-            : 'Запросите ещё конфиг у администратора.'}
+            : subscriptionExpired
+              ? 'Срок доступа истёк — обратитесь к администратору для продления.'
+              : 'Запросите ещё конфиг у администратора.'}
         </p>
       )}
 
@@ -537,14 +633,14 @@ function UserConfigs() {
         </p>
       )}
 
-      {error && <p className="text-destructive text-sm">{error}</p>}
+      {error && <MiniLoadError error={error} onRetry={() => void load()} retrying={loading} />}
 
       {allNodes.length > 0 && (
         <>
           <MiniListToolbar
             search={search}
             onSearchChange={setSearch}
-            searchPlaceholder={isAdmin ? 'Поиск по имени…' : 'Поиск по имени…'}
+            searchPlaceholder="Поиск по имени…"
             protocol={protocol}
             onProtocolChange={setProtocol}
             protocolCounts={protocolCounts}
@@ -560,7 +656,7 @@ function UserConfigs() {
         </>
       )}
 
-      {visibleGroups.length === 0 ? (
+      {!error && visibleGroups.length === 0 ? (
         <div className="tg-mini-filter-empty">
           <FileKey size={22} className="text-muted-foreground" aria-hidden />
           <p className="text-sm font-medium">Нет конфигов</p>
@@ -568,7 +664,7 @@ function UserConfigs() {
             {canCreate ? 'Добавьте первый конфиг кнопкой выше' : 'Конфиги появятся после создания в панели'}
           </p>
         </div>
-      ) : filteredNodes.length === 0 ? (
+      ) : !error && filteredNodes.length === 0 ? (
         <div className="tg-mini-filter-empty">
           <Search size={20} className="text-muted-foreground" aria-hidden />
           <p className="text-sm font-medium">Ничего не найдено</p>
@@ -591,38 +687,30 @@ function UserConfigs() {
                     <div className="min-w-0">
                       <span className="font-medium truncate">{group.name}</span>
                       <p className="text-xs text-muted-foreground">
-                        {visibleNodes.length} узел{visibleNodes.length !== 1 ? 'а' : ''}
+                        {visibleNodes.length} {pluralRu(visibleNodes.length, ['узел', 'узла', 'узлов'])}
                       </p>
                     </div>
                   </div>
                   <div className="divide-y divide-border/80">
-                    {visibleNodes.map((entry) => {
-                      const created = entry.config_id != null
-                      return (
-                        <button
-                          key={`${group.name}-${entry.config_id ?? entry.node_id}`}
-                          type="button"
-                          className="flex w-full items-center justify-between gap-3 p-3 text-left hover:bg-muted/50"
-                          onClick={() => void openActions({ ...entry, clientName: group.name })}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium">{entry.node_label}</span>
-                              <span className={`tg-mini-protocol-badge ${vpnTypeBadgeClass(entry.vpn_type)}`}>
-                                {vpnTypeLabel(entry.vpn_type)}
-                              </span>
-                              <Badge variant={created ? 'success' : 'secondary'} className="text-[10px]">
-                                {created ? 'создан' : 'не создан'}
-                              </Badge>
-                            </div>
-                            <p className="mt-1 text-xs text-muted-foreground">
-                              узел ID {entry.node_id}{created ? ` · конфиг #${entry.config_id}` : ''}
-                            </p>
+                    {visibleNodes.map((entry) => (
+                      <button
+                        key={`${group.name}-${entry.config_id}`}
+                        type="button"
+                        className="flex w-full items-center justify-between gap-3 p-3 text-left hover:bg-muted/50"
+                        onClick={() => void openActions({ ...entry, clientName: group.name })}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium">{entry.node_label}</span>
+                            <ProtocolBadge protocol={entry.vpn_type} />
                           </div>
-                          <ChevronRight size={18} className="shrink-0 text-muted-foreground" aria-hidden />
-                        </button>
-                      )
-                    })}
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            узел ID {entry.node_id} · конфиг #{entry.config_id}
+                          </p>
+                        </div>
+                        <ChevronRight size={18} className="shrink-0 text-muted-foreground" aria-hidden />
+                      </button>
+                    ))}
                   </div>
                 </CardContent>
               </Card>
@@ -650,33 +738,15 @@ function UserConfigs() {
         loading={sheetLoading}
         actionLoading={actionLoading}
         feedback={feedback}
-        downloadLink={downloadLink}
-        canShareLink={canShareInTelegram}
         isForeignConfig={false}
         ownerLabel={null}
-        canManage={Boolean(isAdmin || settings?.can_manage_configs)}
+        canManage={Boolean(settings?.can_manage_configs)}
         isAdmin={isAdmin}
+        users={[]}
         onClose={closeSheet}
         onSend={(destination) => void handleSend(destination)}
-        onCreateDownloadLink={() => void handleCreateDownloadLink()}
-        onCopyDownloadLink={() => void handleCopyDownloadLink()}
-        onShareDownloadLink={handleShareDownloadLink}
-        onOpenDownloadLink={handleOpenDownloadLink}
         onConfigDeleted={handleConfigDeleted}
         onConfigUpdated={handleConfigUpdated}
-      />
-
-      <CreateConfigDialog
-        open={showCreate}
-        onOpenChange={setShowCreate}
-        isAdmin={isAdmin}
-        currentUserId={settings?.user_id}
-        openvpnEnabled={openvpnEnabled}
-        wireguardEnabled={wireguardEnabled}
-        awg2Enabled={awg2Enabled}
-        awg3Enabled={awg3Enabled}
-        quota={quota}
-        onCreated={() => void load({ silent: true })}
       />
     </div>
   )

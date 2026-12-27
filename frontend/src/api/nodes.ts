@@ -12,12 +12,14 @@ import type {
   NodeStatus,
   NodeRemoteHostsResponse,
   NodeOpenVpnMultihomeResponse,
-  BackgroundTaskAccepted,
+  BackgroundTaskAcceptedResponse,
+  NodeTransportSshFields,
   NodeSyncGroup,
   NodeSyncVerifyResult,
   EgressGuardStatus,
   ReverseTunnelLink,
   ReverseTunnelStatus,
+  HaSyncMode,
 } from '../types'
 
 export async function auditNodeDualStack(nodeId: number) {
@@ -87,6 +89,13 @@ export async function patchNodeTransport(
   })
 }
 
+export async function discoverSshHostKey(data: { ssh_host: string; ssh_port?: number }) {
+  return apiFetch<{ fingerprint: string }>('/nodes/ssh-host-key/discover', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  })
+}
+
 export async function preflightNodeTransport(
   nodeId: number,
   transportOrBody: NodeTransportId | NodeTransportPatchBody,
@@ -119,18 +128,11 @@ export async function createNode(data: {
   host: string
   port: number
   api_key: string
-  node_kind?: NodeKind | string
+  node_kind?: NodeKind | (string & {})
   destination_ip?: string | null
   linked_vpn_node_id?: number | null
   transport?: NodeTransportId
-  ssh_host?: string | null
-  ssh_port?: number | null
-  ssh_username?: string | null
-  ssh_private_key?: string | null
-  ssh_passphrase?: string | null
-  ssh_remote_agent_host?: string | null
-  ssh_remote_agent_port?: number | null
-}) {
+} & NodeTransportSshFields) {
   return apiFetch<Node>('/nodes', {
     method: 'POST',
     body: JSON.stringify(data),
@@ -265,7 +267,7 @@ export async function restartNodeAgent(id: number) {
 }
 
 export async function rollingNodeUpdate(nodeIds: number[]) {
-  return apiFetch<BackgroundTaskAccepted>('/nodes/update-roll', {
+  return apiFetch<BackgroundTaskAcceptedResponse>('/nodes/update-roll', {
     method: 'POST',
     body: JSON.stringify({ node_ids: nodeIds }),
   })
@@ -281,7 +283,7 @@ export async function createNodeSyncGroup(data: {
   shared_domain_wireguard?: string | null
   primary_node_id: number
   replica_node_ids: number[]
-  sync_mode?: string
+  sync_mode?: HaSyncMode
 }) {
   return apiFetch<NodeSyncGroup>('/nodes/sync-groups', {
     method: 'POST',
@@ -297,7 +299,7 @@ export async function updateNodeSyncGroup(
     shared_domain_wireguard: string | null
     primary_node_id: number
     replica_node_ids: number[]
-    sync_mode: string
+    sync_mode: HaSyncMode
   }>,
 ) {
   return apiFetch<NodeSyncGroup>(`/nodes/sync-groups/${id}`, {
@@ -328,6 +330,14 @@ export async function applyNodeSyncGroupSharedDomain(id: number) {
     queued?: boolean
     status_url?: string | null
   }>(`/nodes/sync-groups/${id}/apply-shared-domain`, { method: 'POST' })
+}
+
+/** Повторить на репликах настройки, которые до них не дошли, и проверить группу. */
+export async function retryNodeSyncGroupSettings(id: number) {
+  return apiFetch<{ task_id: string; group_id: number; message: string }>(
+    `/nodes/sync-groups/${id}/retry-settings`,
+    { method: 'POST' },
+  )
 }
 
 export async function verifyNodeSyncGroup(id: number) {

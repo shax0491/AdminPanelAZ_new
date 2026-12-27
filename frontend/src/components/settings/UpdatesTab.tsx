@@ -13,7 +13,19 @@ import {
 import { ApiError, applySystemUpdate, checkSystemUpdates, getLatestChangelog, getServerConfigPreview } from '@/api/client'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
 import SettingsAlert from '@/components/settings/SettingsAlert'
-import { SettingsCollapsible, SettingsMetaLine, SettingsPanel, SettingsToolbar } from '@/components/settings/SettingsChrome'
+import {
+  SettingsCard as Card,
+  SettingsCardContent as CardContent,
+  SettingsCardDescription as CardDescription,
+  SettingsCardHeader as CardHeader,
+  SettingsCardTitle as CardTitle,
+} from '@/components/settings/SettingsCard'
+import {
+  SettingsCollapsible,
+  SettingsPanel,
+  SettingsStatCard,
+  SettingsToolbar,
+} from '@/components/settings/SettingsChrome'
 import {
   UPDATE_CONFIRM_DURATION_NOTICE,
   UPDATE_LONG_RUNNING_NOTICE,
@@ -25,7 +37,6 @@ import {
 import Spinner from '@/components/ui/Spinner'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
 import { useNotifications } from '@/context/NotificationContext'
@@ -34,8 +45,8 @@ import type { ChangelogBlock, LatestChangelog } from '@/types'
 
 const UPDATE_STEPS = [
   { icon: GitCommit, label: 'Загрузка кода', detail: 'git fetch и pull с GitHub' },
-  { icon: Package, label: 'Зависимости', detail: 'pip install и npm ci' },
-  { icon: Rocket, label: 'Сборка UI', detail: 'npm run build:all' },
+  { icon: Package, label: 'Зависимости', detail: 'pip install и при необходимости npm ci' },
+  { icon: Rocket, label: 'Интерфейс', detail: 'готовый dist из GitHub или npm run build:all' },
   { icon: Server, label: 'Перезапуск', detail: 'adminpanelaz через systemd' },
 ] as const
 
@@ -99,27 +110,33 @@ export default function UpdatesTab() {
   const { confirm, dialogProps } = useConfirmDialog()
   const [info, setInfo] = useState<{
     updates_available?: boolean
+    update_incomplete?: boolean
     commits_behind?: number
     local_hash?: string
     remote_hash?: string
     error?: string
+    frontend_artifact_ready?: boolean
+    frontend_artifact_reason?: string
+    local_build_risky?: boolean
   } | null>(null)
   const [changelog, setChangelog] = useState<LatestChangelog | null>(null)
   const [loading, setLoading] = useState(true)
+  const [checkError, setCheckError] = useState<string | null>(null)
   const [updating, setUpdating] = useState(false)
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [pendingChangelogOpen, setPendingChangelogOpen] = useState(false)
   const [serverPending, setServerPending] = useState(0)
   const navigate = useNavigate()
 
-  const load = async () => {
+  const load = async (force = false) => {
     setLoading(true)
     try {
       const [updates, changelogResp] = await Promise.all([
-        checkSystemUpdates(),
+        checkSystemUpdates(force),
         getLatestChangelog().catch(() => null),
       ])
       setInfo(updates)
+      setCheckError(updates.error || null)
       setChangelog(changelogResp)
       if (!updates.updates_available) {
         getServerConfigPreview()
@@ -127,7 +144,9 @@ export default function UpdatesTab() {
           .catch(() => setServerPending(0))
       }
     } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка проверки обновлений')
+      const message = err instanceof ApiError ? err.message : 'Ошибка проверки обновлений'
+      setCheckError(message)
+      notifyError(message)
     } finally {
       setLoading(false)
     }
@@ -138,33 +157,63 @@ export default function UpdatesTab() {
   }, [])
 
   const handleUpdate = () => {
+    const artifactMissing = Boolean(canApply && info?.frontend_artifact_ready === false)
+    const artifactReason =
+      info?.frontend_artifact_reason || 'Готовой сборки интерфейса для нового коммита нет на GitHub.'
     confirm({
-      title: 'Применить обновление?',
-      description: 'Загрузит новую версию панели, обновит зависимости и перезапустит сервис.',
-      alert: {
-        variant: 'warning',
-        title: 'Перед обновлением',
-        children: (
-          <>
-            Рекомендуется создать бэкап. Панель перезапустится автоматически через несколько секунд после сборки.
-            <br />
-            <br />
-            {UPDATE_CONFIRM_DURATION_NOTICE}
-          </>
-        ),
-      },
-      confirmLabel: 'Применить обновление',
+      title: artifactMissing
+        ? 'Собрать интерфейс на сервере?'
+        : incomplete
+          ? 'Завершить обновление?'
+          : 'Применить обновление?',
+      description: artifactMissing
+        ? 'Готовой сборки интерфейса нет — обновление соберёт его на этом сервере.'
+        : 'Загрузит новую версию панели, обновит зависимости и перезапустит сервис.',
+      alert: artifactMissing
+        ? {
+            variant: 'danger',
+            title: 'Нет готовой сборки интерфейса',
+            children: (
+              <>
+                {artifactReason}
+                {info?.local_build_risky
+                  ? ' На сервере мало RAM/swap: сборка может упасть с «JavaScript heap out of memory».'
+                  : ''}
+                <br />
+                <br />
+                Лучше отменить и повторить, когда CI опубликует сборку (2–5 минут): «Проверить снова».{' '}
+                {UPDATE_CONFIRM_DURATION_NOTICE}
+              </>
+            ),
+          }
+        : {
+            variant: 'warning',
+            title: 'Перед обновлением',
+            children: (
+              <>
+                Рекомендуется создать бэкап. Панель перезапустится автоматически через несколько секунд после сборки.
+                <br />
+                <br />
+                {UPDATE_CONFIRM_DURATION_NOTICE}
+              </>
+            ),
+          },
+      confirmLabel: artifactMissing ? 'Продолжить со сборкой' : applyLabel,
       destructive: true,
       onConfirm: async () => {
         setUpdating(true)
         try {
-          const resp = await applySystemUpdate()
+          const resp = await applySystemUpdate(artifactMissing)
           trackBackgroundTask(resp.task_id, {
             onComplete: () => {
+              setUpdating(false)
               success(resp.message || 'Обновление применено')
               void load()
             },
             onError: (task, message) => {
+              setUpdating(false)
+              // Код мог уже смениться: показать «Завершить обновление» вместо прежнего состояния.
+              void load(true)
               const resolved = resolveUpdateTaskErrorMessage(message, task)
               if (isLikelyBuildBusyPollError(message, task)) {
                 notifyWarning(resolved)
@@ -174,9 +223,8 @@ export default function UpdatesTab() {
             },
           })
         } catch (err) {
-          notifyError(err instanceof ApiError ? err.message : 'Ошибка обновления')
-        } finally {
           setUpdating(false)
+          notifyError(err instanceof ApiError ? err.message : 'Ошибка обновления')
         }
       },
     })
@@ -187,6 +235,9 @@ export default function UpdatesTab() {
   }
 
   const hasUpdate = Boolean(info?.updates_available)
+  const incomplete = Boolean(info?.update_incomplete)
+  const canApply = hasUpdate || incomplete
+  const applyLabel = incomplete ? 'Завершить обновление' : 'Применить обновление'
   const commitsBehind = info?.commits_behind ?? 0
   const latestRelease = changelog?.latest_release
   const pendingRelease = changelog?.pending
@@ -196,14 +247,18 @@ export default function UpdatesTab() {
     pendingRelease.version.toLowerCase() === 'unreleased'
   const changelogSourceLabel =
     changelog?.source === 'git' ? 'с origin/main на GitHub' : 'с GitHub (raw)'
-  const statusBadge = hasUpdate
+  const statusBadge = incomplete
+    ? { variant: 'destructive' as const, label: 'Обновление не завершено' }
+    : hasUpdate
     ? { variant: 'warning' as const, label: 'Доступно обновление' }
-    : info?.error
+    : checkError
       ? { variant: 'destructive' as const, label: 'Ошибка проверки' }
       : { variant: 'success' as const, label: 'Актуальная версия' }
-  const statusDescription = hasUpdate
+  const statusDescription = incomplete
+    ? 'Прошлое обновление оборвалось: код уже новый, а зависимости или интерфейс — нет. Завершите его до перезапуска панели.'
+    : hasUpdate
     ? 'Новая версия готова к установке. Процесс может занять до 15–20 минут и завершится перезапуском панели.'
-    : info?.error
+    : checkError
       ? 'Проверьте подключение к GitHub и доступ к репозиторию на сервере.'
       : 'Установлена последняя версия с сервера разработчиков. Проверяйте обновления периодически.'
 
@@ -213,18 +268,6 @@ export default function UpdatesTab() {
       <InlineProgressBar active={updating} label="Применение обновления..." />
 
       <SettingsToolbar
-        title="Обновления панели"
-        meta={
-          info ? (
-            <SettingsMetaLine
-              items={[
-                { label: 'установлено', value: shortHash(info.local_hash) },
-                { label: 'на сервере', value: shortHash(info.remote_hash) },
-                ...(hasUpdate ? [{ label: 'отставание', value: `${commitsBehind} комм.` }] : []),
-              ]}
-            />
-          ) : undefined
-        }
         actions={
           <>
             <Badge variant={statusBadge.variant}>{statusBadge.label}</Badge>
@@ -232,7 +275,7 @@ export default function UpdatesTab() {
               variant="outline"
               size="sm"
               className="shrink-0 gap-2"
-              onClick={load}
+              onClick={() => load(true)}
               disabled={loading || updating}
             >
               <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
@@ -244,7 +287,51 @@ export default function UpdatesTab() {
 
       <p className="text-sm text-muted-foreground">{statusDescription}</p>
 
-      {!hasUpdate && serverPending > 0 ? (
+      {info ? (
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <SettingsStatCard
+            label="Установлено"
+            value={<span className="font-mono text-base">{shortHash(info.local_hash)}</span>}
+            hint="текущий коммит"
+            icon={GitCommit}
+          />
+          <SettingsStatCard
+            label="На сервере"
+            value={<span className="font-mono text-base">{shortHash(info.remote_hash)}</span>}
+            hint="origin/main"
+            icon={Server}
+          />
+          <SettingsStatCard
+            label="Отставание"
+            value={commitsBehind}
+            hint="коммитов до обновления"
+            icon={Download}
+          />
+          <SettingsStatCard
+            label="Статус"
+            value={<Badge variant={statusBadge.variant}>{statusBadge.label}</Badge>}
+            hint={incomplete ? 'можно завершить ниже' : hasUpdate ? 'обновление готово к установке' : checkError ? 'проверка не удалась' : 'обновлений нет'}
+          />
+        </div>
+      ) : null}
+
+            <SettingsAlert variant="info" title="Что меняет обновление панели">
+              <p>
+                Обновление панели меняет только код, зависимости и интерфейс. Nginx, сайты на других
+                доменах/поддоменах, пакеты и firewall не трогаются — для них откройте «Проверка работы →
+                Настройки сервера».
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                className="mt-3"
+                onClick={() => navigate('/settings/tests?tab=server')}
+              >
+                Настройки сервера
+              </Button>
+            </SettingsAlert>
+
+      {!canApply && serverPending > 0 ? (
         <SettingsAlert variant="warning" title={`Осталось обновить настройки сервера: ${serverPending}`}>
           <p>Обновление через панель не меняет nginx, системные пакеты и команду adminpanelaz. Это можно сделать отсюда.</p>
           <Button size="sm" variant="outline" className="mt-3" onClick={() => navigate('/settings/tests?tab=server')}>
@@ -253,9 +340,9 @@ export default function UpdatesTab() {
         </SettingsAlert>
       ) : null}
 
-      {info?.error && (
+      {checkError && (
         <SettingsAlert variant="danger" title="Ошибка проверки">
-          {info.error}
+          {checkError}
         </SettingsAlert>
       )}
 
@@ -289,15 +376,15 @@ export default function UpdatesTab() {
         </SettingsCollapsible>
       ) : null}
 
-      {hasUpdate ? (
-        <Card className="shadow-sm">
-          <CardHeader className="pb-3">
+      {canApply ? (
+        <Card>
+          <CardHeader>
             <div className="flex items-start gap-3">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary">
-                <Rocket size={20} />
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                <Rocket size={16} aria-hidden />
               </div>
               <div>
-                <CardTitle className="text-base">Установить обновление</CardTitle>
+                <CardTitle>{incomplete ? 'Завершить обновление' : 'Установить обновление'}</CardTitle>
                 <CardDescription className="mt-1">
                   Выполнит полный цикл обновления и перезапустит панель автоматически
                 </CardDescription>
@@ -306,6 +393,15 @@ export default function UpdatesTab() {
           </CardHeader>
           <CardContent className="space-y-4">
             <UpdatePipeline />
+            {info?.frontend_artifact_ready === false ? (
+              <SettingsAlert variant="danger" title="Готовой сборки интерфейса нет">
+                {info.frontend_artifact_reason || 'Сборки для нового коммита ещё нет на GitHub.'}{' '}
+                {info.local_build_risky
+                  ? 'На сервере мало RAM/swap: сборка на сервере может упасть. '
+                  : ''}
+                Лучше дождаться публикации сборки CI (2–5 минут) и нажать «Проверить снова».
+              </SettingsAlert>
+            ) : null}
             <SettingsAlert variant="info" title="Длительность обновления">
               {UPDATE_LONG_RUNNING_NOTICE}
             </SettingsAlert>
@@ -328,16 +424,16 @@ export default function UpdatesTab() {
                 disabled={updating}
               >
                 <Download size={18} />
-                {updating ? 'Обновление...' : 'Применить обновление'}
+                {updating ? 'Обновление...' : applyLabel}
               </Button>
             </div>
           </CardContent>
         </Card>
-      ) : !info?.error && info ? (
+      ) : !checkError && info ? (
         !latestRelease?.sections?.length ? (
           <SettingsPanel>
             <div className="flex flex-col items-center gap-3 py-6 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
+              <div className="flex h-12 w-12 items-center justify-center rounded-lg bg-primary/10 text-primary">
                 <CheckCircle2 size={24} />
               </div>
               <div>

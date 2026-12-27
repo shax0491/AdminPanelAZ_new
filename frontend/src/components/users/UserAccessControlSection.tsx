@@ -17,7 +17,8 @@ import {
   rotateUserPortalLink,
   updateUser,
 } from '@/api/client'
-import { userPortalActionConfirm } from '@/lib/userPortalConfirm'
+import { accessDateToIso, isoToDateInput } from '@/lib/accessUntil'
+import { portalActionConfirm } from '@/lib/portalConfirm'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
 import { extendUserAccess, resumeUser, suspendUser } from '@/api/users'
@@ -29,7 +30,8 @@ import UnlockCodeCreateDialog from '@/components/dashboard/UnlockCodeCreateDialo
 import UserSection from './UserSection'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useNotifications } from '@/context/NotificationContext'
-import { formatDate } from '@/lib/datetime'
+import { copyText } from '@/lib/clipboard'
+import { formatDate, formatDateTime, parseTimestamp } from '@/lib/datetime'
 import type { UserProvisioningCard, UserProvisionSummary } from '@/types'
 import SuspendUserDialog, { type SuspendUserPayload } from './SuspendUserDialog'
 
@@ -62,18 +64,17 @@ function AccessLifecycleCard({
   const [resumeNotify, setResumeNotify] = useState(true)
   const [customDays, setCustomDays] = useState('')
   // Дата окончания (включительно) — из API приходит ISO, input[type=date] ждёт YYYY-MM-DD.
-  const [customDate, setCustomDate] = useState(
-    user.access_until ? user.access_until.slice(0, 10) : '',
-  )
+  const [customDate, setCustomDate] = useState(isoToDateInput(user.access_until))
   // Продление кнопками меняет срок — подтягиваем новую дату в календарь.
   useEffect(() => {
-    setCustomDate(user.access_until ? user.access_until.slice(0, 10) : '')
+    setCustomDate(isoToDateInput(user.access_until))
   }, [user.access_until])
 
   const suspended = Boolean(user.suspended_at)
   // Администраторов приостановить нельзя (API отклоняет) — прячем действие.
   const canSuspend = user.role !== 'admin'
-  const accessExpired = Boolean(user.access_until && new Date(user.access_until) < new Date())
+  const accessUntilMs = parseTimestamp(user.access_until)?.getTime()
+  const accessExpired = accessUntilMs != null && accessUntilMs < Date.now()
 
   const handleCustomExtend = () => {
     const days = Number.parseInt(customDays, 10)
@@ -183,7 +184,7 @@ function AccessLifecycleCard({
               )}
             </div>
             <p className="text-[11px] text-muted-foreground">
-              Доступ действует до конца выбранного дня. Продление по дням считается от текущего
+              Доступ действует до конца выбранного дня по часовому поясу панели. Продление по дням считается от текущего
               срока.
             </p>
           </div>
@@ -248,15 +249,21 @@ function ClientPortalCard({
   const { success } = useNotifications()
   const { confirm, dialogProps } = useConfirmDialog()
   const [url, setUrl] = useState<string | null>(null)
+  const [expiresAt, setExpiresAt] = useState<string | null>(null)
   const [busyKey, setBusyKey] = useState<string | null>(null)
 
-  const applyLink = async (key: string, action: () => Promise<{ url: string }>, message: string) => {
+  const applyLink = async (
+    key: string,
+    action: () => Promise<{ url: string; expires_at?: string | null }>,
+    message: string,
+  ) => {
     setBusyKey(key)
     try {
       const link = await action()
       setUrl(link.url)
-      await navigator.clipboard.writeText(link.url)
-      success(message)
+      setExpiresAt(link.expires_at ?? null)
+      const copied = await copyText(link.url)
+      success(copied ? message : 'Ссылка создана — скопируйте её вручную')
     } catch (err) {
       onError(err instanceof ApiError ? err.message : 'Ошибка ссылки портала')
     } finally {
@@ -287,9 +294,16 @@ function ClientPortalCard({
       >
         <div className="space-y-3">
           {url ? (
-            <p className="break-all rounded-lg border bg-muted/20 px-3 py-2 font-mono text-xs">
-              {url}
-            </p>
+            <div className="space-y-1">
+              <p className="break-all rounded-lg border bg-muted/20 px-3 py-2 font-mono text-xs">
+                {url}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {expiresAt
+                  ? `Ссылка действует до ${formatDateTime(expiresAt)}`
+                  : 'Срок действия ссылки не ограничен'}
+              </p>
+            </div>
           ) : (
             <p className="text-xs text-muted-foreground">
               Ссылка создаётся один раз и не меняется — отправьте её абоненту в Telegram или
@@ -329,7 +343,7 @@ function ClientPortalCard({
               disabled={url == null || busyKey !== null}
               onClick={() =>
                 confirm({
-                  ...userPortalActionConfirm('rotate', user.username),
+                  ...portalActionConfirm('rotate', user.username, 'пользователю'),
                   destructive: true,
                   onConfirm: rotateLink,
                 })
@@ -359,7 +373,7 @@ export default function UserAccessControlSection({
 }: UserAccessControlSectionProps) {
   const { user } = card
   const { isEnabled } = useFeatureModules()
-  const { success, error: notifyError } = useNotifications()
+  const { success, warning, error: notifyError } = useNotifications()
   // Приостановка/продление — только при включённом модуле «Пользователи (абоненты)».
   const provisioningOn = isEnabled('user_provisioning')
   // Ссылка портала — только при включённом «Клиентском портале».
@@ -379,11 +393,12 @@ export default function UserAccessControlSection({
   const [busy, setBusy] = useState(false)
   const [unlockOpen, setUnlockOpen] = useState(false)
 
-  const run = async (action: () => Promise<void>, message: string) => {
+  const run = async (action: () => Promise<string | null | void>, message: string) => {
     setBusy(true)
     try {
-      await action()
-      success(message)
+      const warningText = await action()
+      if (warningText) warning(warningText)
+      else success(message)
       onRefresh()
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка выполнения операции')
@@ -394,17 +409,21 @@ export default function UserAccessControlSection({
 
   const handleExtend = (days: number) => {
     void run(async () => {
-      await extendUserAccess(user.id, days)
+      const updated = await extendUserAccess(user.id, days)
+      return updated?.access_cascade_warning ?? null
     }, `Доступ продлён на ${days} дн.`)
   }
 
   const handleSetAccessUntil = (value: string | null) => {
+    const iso = value ? accessDateToIso(value) : null
+    if (value && !iso) return
     void run(
       async () => {
-        await updateUser(user.id, { access_until: value })
+        const updated = await updateUser(user.id, { access_until: iso })
+        return updated?.access_cascade_warning ?? null
       },
-      value
-        ? `Доступ установлен до ${formatDate(`${value}T23:59:59`)}`
+      iso
+        ? `Доступ установлен до ${formatDate(iso)}`
         : 'Срок доступа снят — доступ бессрочный',
     )
   }
@@ -415,13 +434,13 @@ export default function UserAccessControlSection({
     notify_telegram: boolean
   }) => {
     void run(async () => {
-      await suspendUser(user.id, data)
+      return (await suspendUser(user.id, data)).access_cascade_warning
     }, 'Доступ приостановлен')
   }
 
   const handleResume = (notifyTelegram: boolean) => {
     void run(async () => {
-      await resumeUser(user.id, { notify_telegram: notifyTelegram })
+      return (await resumeUser(user.id, { notify_telegram: notifyTelegram })).access_cascade_warning
     }, 'Доступ возобновлён')
   }
 

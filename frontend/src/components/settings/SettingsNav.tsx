@@ -7,8 +7,9 @@ import {
   FlaskConical,
   Globe,
   Puzzle,
-  QrCode,
   RefreshCw,
+  Router,
+  Server,
   Shield,
   User,
   Users,
@@ -24,7 +25,7 @@ export type SettingsSection =
   | 'maintenance'
   | 'backup'
   | 'monitoring'
-  | 'notifications'
+  | 'panel_notify'
   | 'vpn_network'
   | 'modules'
   | 'updates'
@@ -40,29 +41,28 @@ type SettingsTabKey =
   | 'users'
   | 'updates'
   | 'vpn_network'
-  | 'qr_downloads'
   | 'monitoring'
 
-export interface SettingsNavItem {
+interface SettingsNavItem {
   id: SettingsSection
   label: string
   icon: LucideIcon
   description: string
   settingsTab?: SettingsTabKey
-  adminOnly?: boolean
 }
 
 export interface SettingsNavGroup {
   label: string
   description?: string
   adminOnly?: boolean
+  icon: LucideIcon
   items: SettingsNavItem[]
 }
 
 function navItem(
   id: SettingsSection,
   icon: LucideIcon,
-  extra?: Pick<SettingsNavItem, 'settingsTab' | 'adminOnly'>,
+  extra?: Pick<SettingsNavItem, 'settingsTab'>,
 ): SettingsNavItem {
   const meta = SECTION_META[id]
   return {
@@ -78,12 +78,14 @@ const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   {
     label: 'Личное',
     description: 'Только ваш аккаунт',
+    icon: User,
     items: [navItem('personal', User)],
   },
   {
-    label: 'Кто может войти',
-    description: 'Учётные записи и защита',
+    label: 'Доступ',
+    description: 'Учётные записи и защита входа',
     adminOnly: true,
+    icon: Shield,
     items: [
       navItem('users', Users, { settingsTab: 'users' }),
       navItem('security', Shield, { settingsTab: 'security' }),
@@ -93,27 +95,30 @@ const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
     label: 'VPN',
     description: 'Профили клиентов и службы',
     adminOnly: true,
+    icon: Router,
     items: [
-      navItem('config_delivery', QrCode, { settingsTab: 'qr_downloads' }),
+      navItem('config_delivery', Router),
       navItem('maintenance', Wrench, { settingsTab: 'maintenance' }),
     ],
   },
   {
     label: 'Сервер',
-    description: 'Сайт, копии и уведомления',
+    description: 'Сайт, копии и нагрузка',
     adminOnly: true,
+    icon: Server,
     items: [
       navItem('vpn_network', Globe, { settingsTab: 'vpn_network' }),
       navItem('backup', Archive, { settingsTab: 'backup' }),
       navItem('monitoring', Activity, { settingsTab: 'monitoring' }),
-      navItem('notifications', Bell),
     ],
   },
   {
     label: 'Панель',
-    description: 'Функции и обновления',
+    description: 'Уведомления, функции и обновления',
     adminOnly: true,
+    icon: Puzzle,
     items: [
+      navItem('panel_notify', Bell),
       navItem('modules', Puzzle),
       navItem('updates', Download, { settingsTab: 'updates' }),
       navItem('panel_ops', RefreshCw, { settingsTab: 'panel_ops' }),
@@ -122,6 +127,20 @@ const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   },
 ]
 
+/** Section → icon map, derived from the nav groups so hub and sidebar can't drift apart. */
+const SECTION_ICONS: Record<SettingsSection, LucideIcon> = SETTINGS_NAV_GROUPS.reduce(
+  (acc, group) => {
+    for (const item of group.items) acc[item.id] = item.icon
+    return acc
+  },
+  {} as Record<SettingsSection, LucideIcon>,
+)
+
+/** Icon for a settings section (used by the section header). */
+export function getSectionIcon(section: SettingsSection): LucideIcon {
+  return SECTION_ICONS[section]
+}
+
 function isNavItemVisible(
   item: SettingsNavItem,
   group: SettingsNavGroup,
@@ -129,9 +148,9 @@ function isNavItemVisible(
   isTabEnabled: (tab: string) => boolean,
   isModuleEnabled: (key: string) => boolean,
 ): boolean {
-  if ((group.adminOnly || item.adminOnly) && !isAdmin) return false
+  if (group.adminOnly && !isAdmin) return false
   if (item.id === 'config_delivery') {
-    return isTabEnabled('qr_downloads') || isModuleEnabled('openvpn')
+    return isModuleEnabled('qr_downloads')
   }
   if (item.settingsTab && !isTabEnabled(item.settingsTab)) return false
   return true

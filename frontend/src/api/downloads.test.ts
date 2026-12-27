@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { clearAccessToken, setAccessToken } from '@/lib/accessToken'
 import * as webSession from '@/lib/webSession'
-import { downloadConfigsExport, downloadProfile, fetchQrBlob } from './configs'
+import { downloadConfigsExport, fetchQrBlob } from './configs'
 import { downloadActionLogsExport } from './logs'
 import { downloadBackup } from './maintenance'
 
@@ -28,7 +28,6 @@ function stubFetch(...responses: Response[]) {
 }
 
 const downloads: Array<[string, () => Promise<Response>, string]> = [
-  ['profile', () => downloadProfile(5, 'client one.ovpn'), '/api/configs/5/download?path=client%20one.ovpn'],
   ['configs CSV', () => downloadConfigsExport(), '/api/configs/export'],
   ['action logs CSV', () => downloadActionLogsExport(), '/api/logs/action-logs/export'],
   ['panel backup', () => downloadBackup('backup 1.tar.gz'), '/api/backups/backup%201.tar.gz/download'],

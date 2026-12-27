@@ -1,8 +1,9 @@
 import type { NodeSyncMismatch, NodeSyncVerifyResult, OpenVpnProfileCertIssue } from '@/types'
+import { protocolLabel } from '@/lib/vpnTypes'
 
 export type HaVerifyResultVariant = 'success' | 'warning'
 
-export interface HaVerifyFileEntry {
+interface HaVerifyFileEntry {
   filename: string
   title?: string
 }
@@ -12,14 +13,14 @@ export interface HaVerifyFileGroup {
   files: HaVerifyFileEntry[]
 }
 
-export interface HaVerifyMismatchView {
+interface HaVerifyMismatchView {
   title: string
   details: string[]
   fileGroups?: HaVerifyFileGroup[]
   hint?: string
 }
 
-export interface HaVerifyReplicaView {
+interface HaVerifyReplicaView {
   nodeName: string
   online: boolean
   ok: boolean
@@ -38,18 +39,21 @@ export interface HaVerifyResultView {
   primaryProfileIssues?: HaVerifyMismatchView[]
   replicas: HaVerifyReplicaView[]
   nextStep?: string
+  /** Настройки не дошли до реплики: их можно отправить ещё раз без полной синхронизации. */
+  canRetrySettings: boolean
 }
 
 const VERIFY_CHECKS = [
   'доступность узлов (online)',
   'список клиентов OpenVPN',
-  'список клиентов WireGuard',
-  'работающие peer WireGuard',
-  'клиенты AZ-AWG2',
-  'сертификаты PKI и файлы WireGuard',
+  `список клиентов ${protocolLabel('wireguard')}`,
+  `работающие peer ${protocolLabel('wireguard')}`,
+  `клиенты ${protocolLabel('amneziawg2')}`,
+  `сертификаты PKI и файлы ${protocolLabel('wireguard')}`,
   'сертификаты в файлах .ovpn (не отозваны)',
   'OpenVPN перезапущен после смены сертификата сервера',
   'файлы настроек AntiZapret (config/)',
+  'настройки DNS и OpenVPN, сделанные в панели, дошли до реплики',
 ] as const
 
 const PROFILE_CERT_STATUS_LABELS: Record<string, string> = {
@@ -65,7 +69,7 @@ const FINGERPRINT_LABELS: Record<string, string> = {
   'easyrsa3/pki/crl.pem': 'Список отозванных сертификатов (CRL)',
   'easyrsa3/pki/index.txt': 'Реестр выданных сертификатов',
   'easyrsa3/pki/serial': 'Счётчик серийных номеров PKI',
-  'wireguard/conf_files': 'Конфигурации WireGuard (/etc/wireguard/*.conf)',
+  'wireguard/conf_files': `Конфигурации ${protocolLabel('wireguard')} (/etc/wireguard/*.conf)`,
   'openvpn/client_profiles': 'Файлы профилей OpenVPN (.ovpn)',
   'antizapret/config': 'Файлы настроек AntiZapret (config/)',
 }
@@ -181,6 +185,15 @@ function setDiffDetails(mismatch: NodeSyncMismatch): string[] {
   return details
 }
 
+function certIssueClients(issues: OpenVpnProfileCertIssue[] | undefined): string[] {
+  return [...new Set((issues ?? []).map((issue) => issue.client_name).filter(Boolean))]
+}
+
+function certWarningText(count: number): string | null {
+  if (!count) return null
+  return `Предупреждение: сертификаты в .ovpn — затронуто клиентов: ${count}`
+}
+
 function formatVerifyMismatch(mismatch: NodeSyncMismatch): HaVerifyMismatchView {
   if (mismatch.kind === 'node_status') {
     return {
@@ -224,16 +237,22 @@ function formatVerifyMismatch(mismatch: NodeSyncMismatch): HaVerifyMismatchView 
 
   if (mismatch.kind === 'openvpn_profile_certs') {
     const issues = mismatch.issues ?? []
-    const details = issues.map(
-      (issue) =>
-        `${issue.client_name}: ${issue.filename} — сертификат ${PROFILE_CERT_STATUS_LABELS[issue.status] || issue.status}${
-          issue.serial_hex ? ` (${issue.serial_hex})` : ''
-        }`,
-    )
+    const clients = certIssueClients(issues)
+    const details = [
+      ...(clients.length ? [`Затронуто клиентов: ${clients.length}`] : []),
+      ...issues.map(
+        (issue) =>
+          `${issue.client_name}: ${issue.filename} — сертификат ${PROFILE_CERT_STATUS_LABELS[issue.status] || issue.status}${
+            issue.serial_hex ? ` (${issue.serial_hex})` : ''
+          }`,
+      ),
+    ]
     return {
       title: 'Недействительный сертификат в .ovpn',
-      details: details.length ? details : ['В профиле OpenVPN встроен отозванный или просроченный сертификат.'],
-      hint: 'Нажмите «Синхронизировать» — PKI и .ovpn будут скопированы с primary на replica без перевыпуска сертификатов.',
+      details: details.length
+        ? details
+        : ['В профиле OpenVPN встроен отозванный или просроченный сертификат.'],
+      hint: 'Это предупреждение: готовность к DNS-переключению и авто-лечение не меняются. Перевыпустите сертификат клиента или обновите .ovpn на узле.',
     }
   }
 
@@ -250,7 +269,7 @@ function formatVerifyMismatch(mismatch: NodeSyncMismatch): HaVerifyMismatchView 
       )
     }
     return {
-      title: 'Разные клиенты WireGuard',
+      title: `Разные клиенты ${protocolLabel('wireguard')}`,
       details: details.length ? details : ['Наборы имён peer на узлах не совпадают.'],
       hint: 'Выровняйте клиентов через основной узел или выполните полную синхронизацию HA.',
     }
@@ -259,18 +278,34 @@ function formatVerifyMismatch(mismatch: NodeSyncMismatch): HaVerifyMismatchView 
   if (mismatch.kind === 'wireguard_peers') {
     const details = setDiffDetails(mismatch)
     return {
-      title: 'Работающий WireGuard на реплике отличается',
-      details: details.length ? details : ['Активные peer WireGuard на узлах не совпадают.'],
-      hint: 'Файлы могли скопироваться, но WireGuard на реплике их не применил. Проверьте WireGuard на реплике и нажмите «Синхронизировать».',
+      title: `Работающий ${protocolLabel('wireguard')} на реплике отличается`,
+      details: details.length ? details : [`Активные peer ${protocolLabel('wireguard')} на узлах не совпадают.`],
+      hint: 'Файлы могли скопироваться, но WireGuard на реплике их не применил. Проверьте службу WireGuard на реплике и нажмите «Синхронизировать».',
     }
   }
 
   if (mismatch.kind === 'awg2_clients') {
     const details = setDiffDetails(mismatch)
     return {
-      title: 'Разные клиенты AZ-AWG2',
-      details: details.length ? details : ['Наборы клиентов AZ-AWG2 на узлах не совпадают.'],
-      hint: 'Проверьте AZ-AWG2 на реплике (установлен ли, применилось ли состояние) и нажмите «Синхронизировать».',
+      title: `Разные клиенты ${protocolLabel('amneziawg2')}`,
+      details: details.length ? details : [`Наборы клиентов ${protocolLabel('amneziawg2')} на узлах не совпадают.`],
+      hint: `Проверьте ${protocolLabel('amneziawg2')} на реплике (установлен ли, применилось ли состояние) и нажмите «Синхронизировать».`,
+    }
+  }
+
+  if (mismatch.kind === 'antizapret_settings' || mismatch.kind === 'host_settings') {
+    return {
+      title: 'Настройки AntiZapret на реплике другие',
+      details: mismatch.detail ? mismatch.detail.split('; ') : [],
+      hint: 'Нажмите «Повторить»: панель запишет на реплику значения основного узла и применит их.',
+    }
+  }
+
+  if (mismatch.kind === 'replica_change') {
+    return {
+      title: 'Изменение не дошло до реплики',
+      details: mismatch.detail ? [mismatch.detail] : [],
+      hint: 'Устраните причину на реплике и нажмите «Повторить».',
     }
   }
 
@@ -316,7 +351,7 @@ function formatVerifyMismatch(mismatch: NodeSyncMismatch): HaVerifyMismatchView 
 
     const hint =
       path.startsWith('easyrsa3/') || path === 'wireguard/conf_files' || path === 'openvpn/client_profiles'
-        ? 'Скорее всего реплика отстаёт от основного — нажмите «Синхронизировать» (копирует PKI, .ovpn и WireGuard).'
+        ? `Скорее всего реплика отстаёт от основного — нажмите «Синхронизировать» (копирует PKI, .ovpn и ${protocolLabel('wireguard')}).`
         : 'Файлы config/ различаются — проверьте правки на основном узле или выполните синхронизацию.'
     return { title: 'Разное содержимое файлов', details, hint }
   }
@@ -345,27 +380,45 @@ export function parseHaVerifyResult(
   groupName?: string,
   syncMode?: string,
 ): HaVerifyResultView {
+  const certs = result.openvpn_profile_certs
+  const replicaCertClients = (nodeId: number) =>
+    certIssueClients(certs?.replica_issues?.[String(nodeId)])
+
   const replicas = (result.replicas ?? []).map((replica) => {
     const nodeName = replica.node_name || String(replica.node_id)
     const ok = replica.mismatches.length === 0
+    const certWarning = certWarningText(replicaCertClients(replica.node_id).length)
+    const summary = ok
+      ? 'Реплика совпадает с основным узлом по всем проверкам.'
+      : `Найдено отличий: ${replica.mismatches.length}.`
 
     return {
       nodeName,
       online: replica.online,
       ok,
-      summary: ok
-        ? 'Реплика совпадает с основным узлом по всем проверкам.'
-        : `Найдено отличий: ${replica.mismatches.length}.`,
+      summary: ok && certWarning ? `${summary} ${certWarning}.` : summary,
       checkedItems: ok ? [...VERIFY_CHECKS] : undefined,
       mismatches: replica.mismatches.map(formatVerifyMismatch),
     }
   })
+
+  const certWarningCount = new Set([
+    ...certIssueClients(certs?.primary_issues),
+    ...Object.values(certs?.replica_issues ?? {}).flatMap(certIssueClients),
+  ]).size
+  const certWarning = certWarningText(certWarningCount)
 
   const mismatchCount = replicas.reduce((sum, replica) => sum + replica.mismatches.length, 0)
   const offlineReplicas = replicas.filter((replica) => !replica.online).map((replica) => replica.nodeName)
 
   let nextStep: string | undefined
   const manualMode = syncMode === 'manual_full'
+  const kinds = new Set(
+    (result.replicas ?? []).flatMap((replica) => replica.mismatches.map((mismatch) => mismatch.kind)),
+  )
+  const canRetrySettings =
+    kinds.has('replica_change') ||
+    (!manualMode && (kinds.has('antizapret_settings') || kinds.has('host_settings')))
   if (result.ready) {
     nextStep = 'Настройте DNS: A-записи домена на IP всех узлов и health-check у провайдера (кнопка «Настройка DNS»).'
   } else if (offlineReplicas.length) {
@@ -378,11 +431,13 @@ export function parseHaVerifyResult(
 
   const groupLabel = groupName ? `«${groupName}»` : `домен ${result.shared_domain}`
 
+  const description = result.ready
+    ? `Группа ${groupLabel}: основной узел и реплика совпадают. Failover по DNS можно включать.`
+    : `Группа ${groupLabel}: между основным узлом и репликой есть ${mismatchCount} отличий. До переключения DNS это нужно устранить.`
+
   return {
     title: result.ready ? 'Готово к DNS-переключению' : 'Есть расхождения',
-    description: result.ready
-      ? `Группа ${groupLabel}: основной узел и реплика совпадают. Failover по DNS можно включать.`
-      : `Группа ${groupLabel}: между основным узлом и репликой есть ${mismatchCount} отличий. До переключения DNS это нужно устранить.`,
+    description: certWarning ? `${description} ${certWarning}.` : description,
     variant: result.ready ? 'success' : 'warning',
     groupName,
     domain: result.shared_domain,
@@ -390,5 +445,6 @@ export function parseHaVerifyResult(
     primaryProfileIssues: formatPrimaryProfileIssues(result.openvpn_profile_certs?.primary_issues),
     replicas,
     nextStep,
+    canRetrySettings,
   }
 }

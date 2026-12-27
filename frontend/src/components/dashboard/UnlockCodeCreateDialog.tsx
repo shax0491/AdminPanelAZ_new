@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Copy, KeyRound, Loader2, X } from 'lucide-react'
+import { ApiError } from '@/api/client'
 import { getConfigs } from '@/api/configs'
 import { createUnlockCode, type UnlockCodeProtocol } from '@/api/unlockCodes'
 import { Button } from '@/components/ui/button'
@@ -14,9 +15,11 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import { useNotifications } from '@/context/NotificationContext'
 import { endOfDayIso, formatDate } from '@/lib/datetime'
+import { protocolLabel } from '@/lib/vpnTypes'
 import { cn } from '@/lib/utils'
 import type { UnlockCodeRecord, VpnType } from '@/types'
 
@@ -25,19 +28,6 @@ const ALL_PROTOCOLS: UnlockCodeProtocol[] = ['openvpn', 'wireguard', 'amneziawg2
 type ClientOption = {
   name: string
   protocols: UnlockCodeProtocol[]
-}
-
-function protocolLabel(protocol: UnlockCodeProtocol) {
-  if (protocol === 'openvpn') return 'OpenVPN'
-  // One WG access policy covers both portal tabs WireGuard and AmneziaWG (vpn_type=wireguard).
-  if (protocol === 'wireguard') return 'WireGuard / AmneziaWG'
-  return 'AmneziaWG 2'
-}
-
-function shortProtocolLabel(protocol: UnlockCodeProtocol) {
-  if (protocol === 'openvpn') return 'OVPN'
-  if (protocol === 'wireguard') return 'WG'
-  return 'AWG2'
 }
 
 function toUnlockProtocol(vpnType: VpnType | string): UnlockCodeProtocol | null {
@@ -80,7 +70,7 @@ export default function UnlockCodeCreateDialog({
   targetUserId,
   boundUser = null,
 }: UnlockCodeCreateDialogProps) {
-  const { success, error: notifyError } = useNotifications()
+  const { success, warning, error: notifyError } = useNotifications()
   const availableProtocolsKey = availableProtocols.join(',')
   const initialProtocolsKey = initialProtocols.join(',')
   const initialClientsKey = initialClientNames.map(normalizeClientName).filter(Boolean).join(',')
@@ -98,6 +88,7 @@ export default function UnlockCodeCreateDialog({
   const [clientSearch, setClientSearch] = useState('')
   const [selectedClients, setSelectedClients] = useState<string[]>([])
   const [clientsLoading, setClientsLoading] = useState(false)
+  const [clientsError, setClientsError] = useState(false)
   const [createdCode, setCreatedCode] = useState<UnlockCodeRecord | null>(null)
   const [saving, setSaving] = useState(false)
   const [sendToTelegram, setSendToTelegram] = useState(false)
@@ -146,6 +137,7 @@ export default function UnlockCodeCreateDialog({
     if (!open || boundUserId != null) return
     let cancelled = false
     setClientsLoading(true)
+    setClientsError(false)
     void getConfigs(false)
       .then((configs) => {
         if (cancelled) return
@@ -166,8 +158,11 @@ export default function UnlockCodeCreateDialog({
           .sort((a, b) => a.name.localeCompare(b.name, 'ru'))
         setClientOptions(options)
       })
-      .catch(() => {
-        if (!cancelled) setClientOptions([])
+      .catch((err) => {
+        if (cancelled) return
+        setClientOptions([])
+        setClientsError(true)
+        notifyError(err instanceof ApiError ? err.message : 'Не удалось загрузить список клиентов')
       })
       .finally(() => {
         if (!cancelled) setClientsLoading(false)
@@ -178,6 +173,7 @@ export default function UnlockCodeCreateDialog({
   }, [open, boundUserId])
 
   const profileBound = selectedClients.length > 0
+  const deliveryRequested = sendToTelegram && targetUserId != null
 
   const pickerClientOptions = useMemo(() => {
     // Allow picking a client first (profile key). Filter by protocol only for unrestricted codes.
@@ -232,6 +228,11 @@ export default function UnlockCodeCreateDialog({
       notifyError('Выберите хотя бы один протокол')
       return
     }
+    const expiresIso = endOfDayIso(codeExpiresAt)
+    if (expiresIso && new Date(expiresIso).getTime() <= Date.now()) {
+      notifyError('Срок жизни кода должен быть в будущем')
+      return
+    }
     const parsedMaxRedemptions = Number.parseInt(maxRedemptions, 10)
     if (mode === 'multi' && (!Number.isFinite(parsedMaxRedemptions) || parsedMaxRedemptions < 1)) {
       notifyError('Укажите корректное число активаций')
@@ -255,14 +256,20 @@ export default function UnlockCodeCreateDialog({
         protocols: boundUser ? protocolOptions : protocolsForCreate,
         mode: boundUser ? 'single' : mode,
         max_redemptions: boundUser ? 1 : mode === 'single' ? 1 : parsedMaxRedemptions,
-        code_expires_at: endOfDayIso(codeExpiresAt),
+        code_expires_at: expiresIso,
         allowed_client_names: boundUser ? undefined : selectedClients,
         target_user_id: boundUser ? boundUser.id : undefined,
         send_to_user_id: sendToTelegram && targetUserId != null ? targetUserId : undefined,
       })
       setCreatedCode(created)
       setSentTelegram(Boolean(created.sent_to_telegram))
-      success(created.sent_to_telegram ? 'Ключ создан и отправлен в Telegram' : 'Unlock-ключ создан')
+      if (created.sent_to_telegram) {
+        success('Ключ создан и отправлен в Telegram')
+      } else if (deliveryRequested) {
+        warning('Ключ создан, но не доставлен в Telegram')
+      } else {
+        success('Unlock-ключ создан')
+      }
       await onCreated?.(created)
     } catch (err) {
       notifyError(err instanceof Error ? err.message : 'Не удалось создать unlock-ключ')
@@ -332,9 +339,7 @@ export default function UnlockCodeCreateDialog({
                       <Badge variant="outline">Профиль</Badge>
                     ) : (
                       createdCode.protocols.map((protocol) => (
-                        <Badge key={protocol} variant="outline">
-                          {protocolLabel(protocol as UnlockCodeProtocol)}
-                        </Badge>
+                        <ProtocolBadge key={protocol} protocol={protocol} />
                       ))
                     )}
                     <Badge variant="outline">
@@ -345,7 +350,11 @@ export default function UnlockCodeCreateDialog({
                   </>
                 )}
                 <Badge variant="outline">До {formatDate(createdCode.code_expires_at)}</Badge>
-                {sentTelegram ? <Badge variant="success">Отправлен в Telegram</Badge> : null}
+                {sentTelegram ? (
+                  <Badge variant="success">Отправлен в Telegram</Badge>
+                ) : deliveryRequested ? (
+                  <Badge variant="warning">Не доставлен в Telegram</Badge>
+                ) : null}
               </div>
             </div>
           )}
@@ -369,6 +378,7 @@ export default function UnlockCodeCreateDialog({
               <Input
                 id="unlock-code-expires"
                 type="date"
+                min={new Date().toLocaleDateString('en-CA')}
                 value={codeExpiresAt}
                 onChange={(event) => setCodeExpiresAt(event.target.value)}
               />
@@ -469,7 +479,9 @@ export default function UnlockCodeCreateDialog({
                 </div>
               ) : filteredClientOptions.length === 0 ? (
                 <div className="px-3 py-3 text-xs text-muted-foreground">
-                  {clientOptions.length === 0
+                  {clientsError
+                    ? 'Не удалось загрузить список клиентов'
+                    : clientOptions.length === 0
                     ? 'Нет клиентов для выбора'
                     : 'Ничего не найдено'}
                 </div>
@@ -485,9 +497,7 @@ export default function UnlockCodeCreateDialog({
                         <span className="min-w-0 truncate font-medium">{client.name}</span>
                         <span className="flex shrink-0 flex-wrap justify-end gap-1">
                           {client.protocols.map((protocol) => (
-                            <Badge key={protocol} variant="outline" className="px-1.5 py-0 text-[10px]">
-                              {shortProtocolLabel(protocol)}
-                            </Badge>
+                            <ProtocolBadge key={protocol} protocol={protocol} />
                           ))}
                         </span>
                       </button>

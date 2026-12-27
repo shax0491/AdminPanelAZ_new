@@ -14,12 +14,13 @@ import {
 } from 'recharts'
 import { ChartResponsive } from '@/components/monitoring/ChartResponsive'
 import { formatTime } from '@/lib/datetime'
+import { protocolLabel } from '@/lib/vpnTypes'
 import { isWireGuardOnline } from '@/lib/wireguardStatus'
 import MonitoringChartCard, { MonitoringChartEmpty } from '@/components/monitoring/MonitoringChartCard'
 import {
   MONITORING_CHART_HEIGHT,
+  MONITORING_LEGEND_LABEL_STYLE,
   MONITORING_PROTOCOL_COLORS,
-  monitoringChartTooltipProps,
   getProtocolBarColor,
 } from '@/components/monitoring/monitoringChartTheme'
 import {
@@ -47,6 +48,7 @@ interface MonitoringChartsProps {
   historyPeriod?: '1h' | '6h' | '24h'
   onHistoryPeriodChange?: (period: '1h' | '6h' | '24h') => void
   historyLoading?: boolean
+  historyError?: string | null
 }
 
 export default function MonitoringCharts({
@@ -55,6 +57,7 @@ export default function MonitoringCharts({
   historyPeriod = '1h',
   onHistoryPeriodChange,
   historyLoading = false,
+  historyError,
 }: MonitoringChartsProps) {
   const { isEnabled } = useFeatureModules()
   const showAwg2 = isEnabled('awg2')
@@ -101,20 +104,20 @@ export default function MonitoringCharts({
     const awg2Active = (data.amneziawg2_peers ?? []).filter(isWireGuardOnline).length
     const awg3Active = (data.amneziawg3_peers ?? []).filter(isWireGuardOnline).length
     const bars = [
-      { name: 'OpenVPN', count: data.openvpn_clients.length },
-      { name: 'WireGuard', count: wgActive },
+      { id: 'openvpn', name: protocolLabel('openvpn'), count: data.openvpn_clients.length },
+      { id: 'wireguard', name: protocolLabel('wireguard'), count: wgActive },
     ]
     if (showAwg2) {
-      bars.push({ name: 'AWG 2', count: awg2Active })
+      bars.push({ id: 'amneziawg2', name: protocolLabel('amneziawg2'), count: awg2Active })
     }
     if (showAwg3) {
-      bars.push({ name: 'AWG 3', count: awg3Active })
+      bars.push({ id: 'amneziawg3', name: protocolLabel('amneziawg3'), count: awg3Active })
     }
     return bars
   }, [data, showAwg2, showAwg3])
 
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
+    <div className="grid min-w-0 gap-4 lg:grid-cols-2">
       <MonitoringChartCard
         title="Подключения во времени"
         description={
@@ -143,6 +146,8 @@ export default function MonitoringCharts({
       >
         {historyLoading && serverPoints.length < 2 ? (
           <MonitoringChartEmpty>Загрузка истории...</MonitoringChartEmpty>
+        ) : historyError && serverPoints.length < 2 ? (
+          <MonitoringChartEmpty>{historyError}</MonitoringChartEmpty>
         ) : history.length < 2 ? (
           <MonitoringChartEmpty>Ожидание данных... (минимум 2 точки)</MonitoringChartEmpty>
         ) : (
@@ -152,12 +157,12 @@ export default function MonitoringCharts({
                 <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
                 <XAxis dataKey="time" tick={{ fontSize: 11 }} />
                 <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
-                <Tooltip {...monitoringChartTooltipProps} />
-                <Legend />
+                <Tooltip />
+                <Legend labelStyle={MONITORING_LEGEND_LABEL_STYLE} />
                 <Line
                   type="monotone"
                   dataKey="ovpn"
-                  name="OpenVPN"
+                  name={protocolLabel('openvpn')}
                   stroke={MONITORING_PROTOCOL_COLORS.openvpn}
                   strokeWidth={2}
                   dot={false}
@@ -165,7 +170,7 @@ export default function MonitoringCharts({
                 <Line
                   type="monotone"
                   dataKey="wg"
-                  name="WireGuard"
+                  name={protocolLabel('wireguard')}
                   stroke={MONITORING_PROTOCOL_COLORS.wireguard}
                   strokeWidth={2}
                   dot={false}
@@ -174,7 +179,7 @@ export default function MonitoringCharts({
                   <Line
                     type="monotone"
                     dataKey="awg2"
-                    name="AWG 2"
+                    name={protocolLabel('amneziawg2')}
                     stroke={MONITORING_PROTOCOL_COLORS.amneziawg2}
                     strokeWidth={2}
                     dot={false}
@@ -184,7 +189,7 @@ export default function MonitoringCharts({
                   <Line
                     type="monotone"
                     dataKey="awg3"
-                    name="AWG 3"
+                    name={protocolLabel('amneziawg3')}
                     stroke={MONITORING_PROTOCOL_COLORS.amneziawg3}
                     strokeWidth={2}
                     dot={false}
@@ -211,10 +216,10 @@ export default function MonitoringCharts({
               <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
               <XAxis dataKey="name" tick={{ fontSize: 11 }} />
               <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
-              <Tooltip {...monitoringChartTooltipProps} />
+              <Tooltip />
               <Bar dataKey="count" name="Клиенты" radius={[4, 4, 0, 0]}>
                 {connectionsBar.map((entry) => (
-                  <Cell key={entry.name} fill={getProtocolBarColor(entry.name)} />
+                  <Cell key={entry.id} fill={getProtocolBarColor(entry.id)} />
                 ))}
               </Bar>
             </BarChart>

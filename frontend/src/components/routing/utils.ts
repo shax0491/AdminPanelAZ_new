@@ -1,30 +1,52 @@
-import { formatDateTime } from '@/lib/datetime'
+import { formatDateTime, formatRelative } from '@/lib/datetime'
+import { pluralRu } from '@/lib/plural'
 
 export function formatDt(value?: string | null) {
   if (!value) return '—'
   return formatDateTime(value, undefined, value)
 }
 
-export function statusBadgeVariant(status?: string | null) {
-  if (status === 'ok') return 'default' as const
-  if (status === 'partial') return 'secondary' as const
-  if (status === 'error') return 'destructive' as const
-  if (status === 'running') return 'secondary' as const
-  return 'outline' as const
+export type StatusBadgeVariant = 'default' | 'secondary' | 'destructive' | 'outline' | 'success' | 'warning'
+
+interface StatusMeta {
+  label: string
+  badge: StatusBadgeVariant
 }
 
-export function statusLabel(status?: string | null) {
-  const map: Record<string, string> = {
-    ok: 'OK',
-    partial: 'Частично',
-    error: 'Ошибка',
-    running: 'Выполняется',
-    never: 'Нет данных',
-    queued: 'В очереди',
-    completed: 'Завершено',
-    failed: 'Сбой',
-  }
-  return map[status ?? ''] ?? status ?? '—'
+/**
+ * Единый маппинг статусов задач, развёртывания и провайдеров.
+ * Значения совпадают с ответами бэкенда: ok/partial/error/never для refresh,
+ * queued/running/completed/failed/cancelled для задач, success/skipped для узлов.
+ */
+const TASK_STATUS_META: Record<string, StatusMeta> = {
+  ok: { label: 'OK', badge: 'default' },
+  success: { label: 'Успех', badge: 'success' },
+  partial: { label: 'Частично', badge: 'warning' },
+  warning: { label: 'Предупреждение', badge: 'warning' },
+  queued: { label: 'В очереди', badge: 'secondary' },
+  running: { label: 'Выполняется', badge: 'secondary' },
+  completed: { label: 'Завершено', badge: 'success' },
+  failed: { label: 'Ошибка', badge: 'destructive' },
+  error: { label: 'Ошибка', badge: 'destructive' },
+  cancelled: { label: 'Отменено', badge: 'outline' },
+  skipped: { label: 'Пропущен', badge: 'secondary' },
+  never: { label: 'Нет данных', badge: 'outline' },
+}
+
+const UNKNOWN_STATUS_META: StatusMeta = { label: 'Неизвестно', badge: 'outline' }
+
+function statusMeta(status?: string | null): StatusMeta {
+  const key = String(status ?? '').trim()
+  if (!key) return { label: '—', badge: 'outline' }
+  return TASK_STATUS_META[key] ?? UNKNOWN_STATUS_META
+}
+
+export function statusBadgeVariant(status?: string | null): StatusBadgeVariant {
+  return statusMeta(status).badge
+}
+
+export function statusLabel(status?: string | null): string {
+  return statusMeta(status).label
 }
 
 export function isPipelineRunning(task: { status: string } | null) {
@@ -41,13 +63,13 @@ export type PipelinePendingAction = {
 }
 
 const STAGE_TASK_TYPES: Record<PipelineStage, readonly string[]> = {
-  1: ['cidr_db_refresh', 'cidr_db_refresh_dry_run', 'antifilter_refresh'],
+  1: ['cidr_db_refresh', 'cidr_db_refresh_dry_run', 'cidr_db_snapshot', 'antifilter_refresh'],
   2: ['cidr_generate_from_db', 'cidr_estimate_from_db', 'cidr_rollback'],
   3: ['cidr_deploy'],
 }
 
 const INGEST_TASK_TYPES: Record<IngestKind, readonly string[]> = {
-  providers: ['cidr_db_refresh', 'cidr_db_refresh_dry_run'],
+  providers: ['cidr_db_refresh', 'cidr_db_refresh_dry_run', 'cidr_db_snapshot'],
   antifilter: ['antifilter_refresh'],
 }
 
@@ -62,8 +84,8 @@ export function getIngestKind(taskType: string | undefined | null): IngestKind |
 export function getPipelineStage(taskType: string | undefined | null): PipelineStage | null {
   const normalized = String(taskType || '').trim()
   if (!normalized) return null
-  for (const [stage, types] of Object.entries(STAGE_TASK_TYPES) as unknown as [PipelineStage, readonly string[]][]) {
-    if (types.includes(normalized)) return stage
+  for (const stage of [1, 2, 3] as const) {
+    if (STAGE_TASK_TYPES[stage].includes(normalized)) return stage
   }
   return null
 }
@@ -91,21 +113,6 @@ export function pendingMatchesStage(
   return true
 }
 
-export function pipelineTaskStatusLabel(status: string): string {
-  switch (status) {
-    case 'queued':
-      return 'В очереди'
-    case 'running':
-      return 'Выполняется'
-    case 'completed':
-      return 'Завершено'
-    case 'failed':
-      return 'Ошибка'
-    default:
-      return status
-  }
-}
-
 /** Internal list key, e.g. digitalocean-ips.txt → digitalocean */
 export function providerSlug(filename: string): string {
   if (filename.endsWith('-ips.txt')) return filename.slice(0, -'-ips.txt'.length)
@@ -125,35 +132,87 @@ export function providerCategoryLabel(category: string): string {
 
 export function formatCompactCount(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
-  if (value >= 10_000) return `${Math.round(value / 1000)}k`
+  if (value >= 10_000) {
+    const rounded = Math.round(value / 1000)
+    return rounded >= 1000 ? '1M' : `${rounded}k`
+  }
   if (value >= 1_000) return `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k`
   return value.toLocaleString('ru-RU')
 }
 
+type ProviderGeoSourceProvider = 'dbip' | 'ripe'
+
+interface ProviderGeoSourceInfo {
+  provider: ProviderGeoSourceProvider
+  /** Дата версии DB-IP (YYYY-MM-DD), если источник — DB-IP. */
+  version: string | null
+  fromSnapshot: boolean
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function isValidIsoDate(value: string): boolean {
+  if (!ISO_DATE_RE.test(value)) return false
+  const year = Number(value.slice(0, 4))
+  const month = Number(value.slice(5, 7))
+  const day = Number(value.slice(8, 10))
+  if (year < 1000) return false
+  const date = new Date(Date.UTC(year, month - 1, day))
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  )
+}
+
+/**
+ * Разбирает `source_used` провайдера: локальный `dbip:YYYY-MM-DD; ...`,
+ * снимок `snapshot:dbip:YYYY-MM-DD; ...` и явный RIPE geo-источник.
+ * Пустое/устаревшее поле и неизвестные источники дают null.
+ */
+export function parseProviderGeoSource(source?: string | null): ProviderGeoSourceInfo | null {
+  if (typeof source !== 'string') return null
+  let text = source.trim()
+  if (!text) return null
+
+  let fromSnapshot = false
+  while (text.startsWith('snapshot:')) {
+    fromSnapshot = true
+    text = text.slice('snapshot:'.length).trimStart()
+  }
+
+  if (text.startsWith('dbip:')) {
+    const version = text.slice('dbip:'.length).split(/[;,]/u, 1)[0].trim()
+    if (!isValidIsoDate(version)) return null
+    return { provider: 'dbip', version, fromSnapshot }
+  }
+
+  const tokens = text.split(/[;,]/u).map((token) => token.trim())
+  if (tokens.some((token) => /^ripe-as\d+-geo$/i.test(token))) {
+    return { provider: 'ripe', version: null, fromSnapshot }
+  }
+  return null
+}
+
+export function providerGeoSourceTitle(info: ProviderGeoSourceInfo): string {
+  if (info.provider === 'dbip') {
+    const snapshotNote = info.fromSnapshot ? ' · из снимка' : ''
+    return (
+      `DB-IP Country Lite (${info.version}): адаптированное сопоставление стран, ` +
+      `зеркало sapics/ip-location-db${snapshotNote}`
+    )
+  }
+  return 'Гео-данные RIPE Stat'
+}
+
 /** «1 провайдер», «2 провайдера», «5 провайдеров» */
 export function pluralProviders(count: number): string {
-  const abs = Math.abs(count)
-  const mod100 = abs % 100
-  const mod10 = abs % 10
-  let word = 'провайдеров'
-  if (mod100 < 11 || mod100 > 14) {
-    if (mod10 === 1) word = 'провайдер'
-    else if (mod10 >= 2 && mod10 <= 4) word = 'провайдера'
-  }
-  return `${count} ${word}`
+  return `${count} ${pluralRu(count, ['провайдер', 'провайдера', 'провайдеров'])}`
 }
 
 /** «1 файл», «2 файла», «5 файлов» */
 export function pluralFiles(count: number): string {
-  const abs = Math.abs(count)
-  const mod100 = abs % 100
-  const mod10 = abs % 10
-  let word = 'файлов'
-  if (mod100 < 11 || mod100 > 14) {
-    if (mod10 === 1) word = 'файл'
-    else if (mod10 >= 2 && mod10 <= 4) word = 'файла'
-  }
-  return `${count} ${word}`
+  return `${count} ${pluralRu(count, ['файл', 'файла', 'файлов'])}`
 }
 
 const BACKUP_STAMP_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/
@@ -183,13 +242,7 @@ export function formatBackupLabel(stamp: string, mtime?: number): string {
 
 export function formatBackupRelative(stamp: string, mtime?: number): string {
   const date = parseBackupDate(stamp, mtime)
-  if (!date) return ''
-  const diffMin = Math.floor((Date.now() - date.getTime()) / 60_000)
-  if (diffMin < 1) return 'только что'
-  if (diffMin < 60) return `${diffMin} мин. назад`
-  const diffH = Math.floor(diffMin / 60)
-  if (diffH < 24) return `${diffH} ч. назад`
-  return `${Math.floor(diffH / 24)} дн. назад`
+  return date ? formatRelative(date) : ''
 }
 
 export function providerStatusTone(status?: string | null): 'ok' | 'warn' | 'error' | 'muted' {
@@ -197,4 +250,30 @@ export function providerStatusTone(status?: string | null): 'ok' | 'warn' | 'err
   if (status === 'partial') return 'warn'
   if (status === 'error') return 'error'
   return 'muted'
+}
+
+export function taskWarnings(task: { result?: unknown } | null | undefined): string[] {
+  if (!task || typeof task.result !== 'object' || task.result === null) return []
+  const raw = (task.result as { warnings?: unknown }).warnings
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.map((item) => String(item ?? '').trim()).filter(Boolean))]
+}
+
+export function isReplicaTaskTerminal(status?: string | null): boolean {
+  return status === 'completed' || status === 'failed'
+}
+
+export function replicaTaskWarning(task: {
+  task_id?: string
+  node_name?: string | null
+  status?: string | null
+  error?: string | null
+  message?: string | null
+}): string | null {
+  if (task.status !== 'failed') return null
+  const name = (task.node_name || '').trim() || task.task_id || '—'
+  const reason = (task.error || task.message || '').trim()
+  return reason
+    ? `HA-реплика «${name}»: не удалось применить маршрутизацию — ${reason}`
+    : `HA-реплика «${name}»: не удалось применить маршрутизацию`
 }

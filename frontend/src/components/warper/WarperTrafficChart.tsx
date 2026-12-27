@@ -11,6 +11,7 @@ import {
   YAxis,
 } from 'recharts'
 import { ChartResponsive } from '@/components/monitoring/ChartResponsive'
+import { MONITORING_LEGEND_LABEL_STYLE } from '@/components/monitoring/monitoringChartTheme'
 import EmptyState from '@/components/ui/EmptyState'
 import { formatBytes } from './utils'
 
@@ -26,7 +27,6 @@ export interface WarperTrafficChartPoint {
 
 interface WarperTrafficChartProps {
   points: WarperTrafficChartPoint[]
-  embedded?: boolean
 }
 
 function chartLegend(value: string) {
@@ -37,14 +37,14 @@ function chartTooltip(value: unknown, name: unknown) {
   return [formatBytes(Number(value ?? 0)), name === 'tx' ? 'Исходящий ↑' : 'Входящий ↓']
 }
 
-export default function WarperTrafficChart({ points, embedded = false }: WarperTrafficChartProps) {
+export default function WarperTrafficChart({ points }: WarperTrafficChartProps) {
   if (points.length === 0) {
     return (
       <EmptyState
         icon={BarChart3}
         title="Нет данных для графика"
         description="Статистика накапливается по часам в traffic.json на узле. Появится после работы sing-box."
-        className={embedded ? 'py-8' : 'py-10'}
+        className="py-8"
       />
     )
   }
@@ -79,7 +79,7 @@ export default function WarperTrafficChart({ points, embedded = false }: WarperT
               width={64}
             />
             <Tooltip formatter={chartTooltip} labelFormatter={(label) => `Период: ${label}`} />
-            <Legend formatter={chartLegend} />
+            <Legend formatter={chartLegend} labelStyle={MONITORING_LEGEND_LABEL_STYLE} />
             <Bar dataKey="rx" fill={CHART_RX} name="rx" radius={[4, 4, 0, 0]} maxBarSize={48} />
             <Bar dataKey="tx" fill={CHART_TX} name="tx" radius={[4, 4, 0, 0]} maxBarSize={48} />
           </BarChart>
@@ -116,7 +116,7 @@ export default function WarperTrafficChart({ points, embedded = false }: WarperT
               width={64}
             />
             <Tooltip formatter={chartTooltip} labelFormatter={(label) => `Период: ${label}`} />
-            <Legend formatter={chartLegend} />
+            <Legend formatter={chartLegend} labelStyle={MONITORING_LEGEND_LABEL_STYLE} />
             <Area
               type="monotone"
               dataKey="rx"

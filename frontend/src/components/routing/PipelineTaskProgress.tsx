@@ -2,33 +2,19 @@ import BackgroundTaskProgress from '@/components/ui/BackgroundTaskProgress'
 import { Badge } from '@/components/ui/badge'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { CidrDeployPerNodeResult, CidrPipelineTask } from '@/types'
+import { statusBadgeVariant, statusLabel, taskWarnings } from './utils'
 
 interface PipelineTaskProgressProps {
   task: CidrPipelineTask | null
 }
 
-function nodeStatusVariant(status: CidrDeployPerNodeResult['status']): 'default' | 'destructive' | 'secondary' {
-  switch (status) {
-    case 'success':
-      return 'default'
-    case 'failed':
-      return 'destructive'
-    default:
-      return 'secondary'
+function deployDetails(entry: CidrDeployPerNodeResult): string {
+  const updated = entry.updated_files?.length ?? 0
+  if (entry.noop || updated === 0) {
+    const deployed = (entry.synced_files?.length ?? entry.pushed_files?.length ?? 0) > 0
+    return deployed ? 'без изменений' : '—'
   }
-}
-
-function nodeStatusLabel(status: CidrDeployPerNodeResult['status']): string {
-  switch (status) {
-    case 'success':
-      return 'Успех'
-    case 'failed':
-      return 'Ошибка'
-    case 'skipped':
-      return 'Пропущен'
-    default:
-      return status
-  }
+  return `изменено: ${updated}`
 }
 
 function DeployPerNodeResults({ perNode }: { perNode: CidrDeployPerNodeResult[] }) {
@@ -52,16 +38,18 @@ function DeployPerNodeResults({ perNode }: { perNode: CidrDeployPerNodeResult[] 
                   {entry.node_name ?? `Узел #${entry.node_id}`}
                 </TableCell>
                 <TableCell>
-                  <Badge variant={nodeStatusVariant(entry.status)}>{nodeStatusLabel(entry.status)}</Badge>
+                  <Badge variant={statusBadgeVariant(entry.status)}>{statusLabel(entry.status)}</Badge>
                 </TableCell>
                 <TableCell className="text-right font-mono text-sm">
-                  {entry.pushed_files?.length ?? 0}
+                  {entry.status === 'warning'
+                    ? '—'
+                    : entry.synced_files?.length ?? entry.pushed_files?.length ?? 0}
                 </TableCell>
                 <TableCell className="text-xs text-muted-foreground">
                   {entry.error ??
                     (entry.failed?.length
                       ? entry.failed.map((f) => `${f.file}: ${f.error}`).join('; ')
-                      : '—')}
+                      : deployDetails(entry))}
                 </TableCell>
               </TableRow>
             ))}
@@ -75,10 +63,23 @@ function DeployPerNodeResults({ perNode }: { perNode: CidrDeployPerNodeResult[] 
 export default function PipelineTaskProgress({ task }: PipelineTaskProgressProps) {
   const perNode = task?.result?.per_node
   const showPerNode = perNode && perNode.length > 0 && task && ['completed', 'failed'].includes(task.status)
+  const warnings = taskWarnings(task)
 
   return (
     <div className="space-y-4">
       <BackgroundTaskProgress task={task} />
+      {warnings.length > 0 && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 space-y-1 text-sm">
+          <div className="font-medium">Предупреждения</div>
+          <ul className="list-disc pl-5 space-y-0.5 text-xs text-amber-800 dark:text-amber-200">
+            {warnings.map((warning) => (
+              <li key={warning} className="break-words">
+                {warning}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {showPerNode && <DeployPerNodeResults perNode={perNode} />}
     </div>
   )

@@ -1,24 +1,30 @@
 import { useEffect, useRef } from 'react'
-import { HashRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
+import { HashRouter, Route, Routes, useNavigate } from 'react-router-dom'
+import LazyPage from '@/components/LazyPage'
+import { lazyWithRetry } from '@/lib/lazyWithRetry'
+import AdminGate from '@/tg-mini/AdminGate'
 import FeatureGate from '@/tg-mini/FeatureGate'
 import { TgAuthProvider, useTgAuth } from '@/tg-mini/context/TgAuthContext'
 import MiniShell from '@/tg-mini/layout/MiniShell'
-import { mapTelegramStartParam } from '@/tg-mini/lib/startParam'
-import AccessRequests from '@/tg-mini/pages/AccessRequests'
-import Clients from '@/tg-mini/pages/Clients'
-import Awg from '@/tg-mini/pages/Awg'
-import Mtproxy from '@/tg-mini/pages/Mtproxy'
-import Configs from '@/tg-mini/pages/Configs'
-import Cidr from '@/tg-mini/pages/Cidr'
-import Dashboard from '@/tg-mini/pages/Dashboard'
-import Nodes from '@/tg-mini/pages/Nodes'
-import UnlockCodes from '@/tg-mini/pages/UnlockCodes'
-import Settings from '@/tg-mini/pages/Settings'
-import Warper from '@/tg-mini/pages/Warper'
+
+// Only the shell and navigation belong to the entry bundle: an anonymous visitor downloads it
+// before Telegram sign-in, so it must stay neutral (scripts/check-entry-chunks.mjs --mini-app).
+// Every screen, including the configs one, is a lazy chunk served only after sign-in
+// (backend/app/routers/tg_mini/static.py).
+const Configs = lazyWithRetry(() => import('@/tg-mini/pages/Configs'))
+const AdminScreens = lazyWithRetry(() => import('@/tg-mini/AdminScreens'))
+const AccessRequests = lazyWithRetry(() => import('@/tg-mini/pages/AccessRequests'))
+const Cidr = lazyWithRetry(() => import('@/tg-mini/pages/Cidr'))
+const Dashboard = lazyWithRetry(() => import('@/tg-mini/pages/Dashboard'))
+const Nodes = lazyWithRetry(() => import('@/tg-mini/pages/Nodes'))
+const Clients = lazyWithRetry(() => import('@/tg-mini/pages/Clients'))
+const Messages = lazyWithRetry(() => import('@/tg-mini/pages/Messages'))
+const Settings = lazyWithRetry(() => import('@/tg-mini/pages/Settings'))
+const UnlockCodes = lazyWithRetry(() => import('@/tg-mini/pages/UnlockCodes'))
 
 function HomeRoute() {
   const { isAdmin } = useTgAuth()
-  return isAdmin ? <Dashboard /> : <Configs />
+  return <LazyPage>{isAdmin ? <Dashboard /> : <Configs />}</LazyPage>
 }
 
 function StartParamRedirect() {
@@ -31,10 +37,13 @@ function StartParamRedirect() {
 
     handledRef.current = true
     const startParam = window.Telegram?.WebApp?.initDataUnsafe?.start_param
-    const target = mapTelegramStartParam(typeof startParam === 'string' ? startParam : null)
-    if (target) {
-      navigate(target, { replace: true })
-    }
+    if (typeof startParam !== 'string' || !startParam) return
+    void import('@/tg-mini/lib/startParam')
+      .then(({ mapTelegramStartParam }) => {
+        const target = mapTelegramStartParam(startParam)
+        if (target) navigate(target, { replace: true })
+      })
+      .catch(() => {})
   }, [navigate, status])
 
   return null
@@ -48,26 +57,41 @@ export default function TgMiniApp() {
         <Routes>
           <Route element={<MiniShell />}>
             <Route index element={<HomeRoute />} />
-            <Route path="configs" element={<Configs />} />
-            <Route path="clients" element={<Clients />} />
-            <Route path="requests" element={<AccessRequests />} />
-            <Route path="nodes" element={<Nodes />} />
             <Route
-              path="warper"
+              path="configs"
               element={
-                <FeatureGate featureKey="warper">
-                  <Warper />
-                </FeatureGate>
+                <LazyPage>
+                  <Configs />
+                </LazyPage>
               }
             />
-            <Route path="awg" element={<Awg />} />
-            <Route path="awg2" element={<Navigate to="/awg?v=2" replace />} />
-            <Route path="awg3" element={<Navigate to="/awg?v=3" replace />} />
             <Route
-              path="mtproxy"
+              path="clients"
               element={
-                <FeatureGate featureKey="mtproxy">
-                  <Mtproxy />
+                <AdminGate>
+                  <LazyPage>
+                    <Clients />
+                  </LazyPage>
+                </AdminGate>
+              }
+            />
+            <Route
+              path="requests"
+              element={
+                <AdminGate>
+                  <LazyPage>
+                    <AccessRequests />
+                  </LazyPage>
+                </AdminGate>
+              }
+            />
+            <Route
+              path="messages"
+              element={
+                <FeatureGate featureKey="user_messaging">
+                  <LazyPage>
+                    <Messages />
+                  </LazyPage>
                 </FeatureGate>
               }
             />
@@ -75,13 +99,52 @@ export default function TgMiniApp() {
               path="unlock-codes"
               element={
                 <FeatureGate featureKey="unlock_codes">
-                  <UnlockCodes />
+                  <AdminGate>
+                    <LazyPage>
+                      <UnlockCodes />
+                    </LazyPage>
+                  </AdminGate>
                 </FeatureGate>
               }
             />
-            <Route path="cidr" element={<Cidr />} />
-            <Route path="settings" element={<Settings />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
+            <Route
+              path="nodes"
+              element={
+                <AdminGate>
+                  <LazyPage>
+                    <Nodes />
+                  </LazyPage>
+                </AdminGate>
+              }
+            />
+            <Route
+              path="cidr"
+              element={
+                <AdminGate>
+                  <LazyPage>
+                    <Cidr />
+                  </LazyPage>
+                </AdminGate>
+              }
+            />
+            <Route
+              path="settings"
+              element={
+                <LazyPage>
+                  <Settings />
+                </LazyPage>
+              }
+            />
+            <Route
+              path="*"
+              element={
+                <AdminGate>
+                  <LazyPage>
+                    <AdminScreens />
+                  </LazyPage>
+                </AdminGate>
+              }
+            />
           </Route>
         </Routes>
       </HashRouter>

@@ -1,7 +1,8 @@
+import SettingsAlert from '@/components/settings/SettingsAlert'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import type { VisibleVpnProfilesPolicy } from '@/types'
-import { cn } from '@/lib/utils'
+import { protocolModuleLabel } from '@/lib/vpnTypes'
 
 export const FULL_VISIBLE_VPN_POLICY: VisibleVpnProfilesPolicy = {
   routes: ['az', 'vpn'],
@@ -22,11 +23,11 @@ const OPENVPN_GROUP_OPTIONS = [
 ] as const
 
 const PROTOCOL_OPTIONS = [
-  { key: 'openvpn', label: 'OpenVPN' },
-  { key: 'wireguard', label: 'WireGuard' },
-  { key: 'amneziawg', label: 'AmneziaWG' },
-  { key: 'amneziawg2', label: 'AmneziaWG 2' },
-  { key: 'amneziawg3', label: 'AmneziaWG 3' },
+  { key: 'openvpn', label: protocolModuleLabel('openvpn') },
+  { key: 'wireguard', label: protocolModuleLabel('wireguard') },
+  { key: 'amneziawg', label: protocolModuleLabel('amneziawg') },
+  { key: 'amneziawg2', label: protocolModuleLabel('amneziawg2') },
+  { key: 'amneziawg3', label: protocolModuleLabel('amneziawg3') },
 ] as const
 
 function toggleValue(list: string[], key: string, checked: boolean): string[] {
@@ -56,14 +57,12 @@ interface VpnVisibilityPolicyEditorProps {
   value: VisibleVpnProfilesPolicy
   onChange: (next: VisibleVpnProfilesPolicy) => void
   disabled?: boolean
-  className?: string
 }
 
 export default function VpnVisibilityPolicyEditor({
   value,
   onChange,
   disabled = false,
-  className,
 }: VpnVisibilityPolicyEditorProps) {
   const empty = isVisibleVpnPolicyEmpty(value)
   const awg2Enabled = value.protocols.includes('amneziawg2')
@@ -74,9 +73,9 @@ export default function VpnVisibilityPolicyEditor({
     options: readonly { key: string; label: string }[],
     axis: 'routes' | 'protocols' | 'openvpn_groups',
   ) => (
-    <div className="space-y-2">
-      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</p>
-      <div className="flex flex-wrap gap-3">
+    <div className="space-y-2 rounded-lg border border-border/70 bg-muted/15 p-3">
+      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{title}</p>
+      <div className="flex flex-wrap gap-x-4 gap-y-2">
         {options.map((option) => {
           const checked = value[axis].includes(option.key)
           return (
@@ -100,15 +99,15 @@ export default function VpnVisibilityPolicyEditor({
   )
 
   return (
-    <div className={cn('space-y-4', className)}>
+    <div className="space-y-4">
       {renderGroup('Маршруты', ROUTE_OPTIONS, 'routes')}
       {renderGroup('OpenVPN группы', OPENVPN_GROUP_OPTIONS, 'openvpn_groups')}
       {renderGroup('Протоколы', PROTOCOL_OPTIONS, 'protocols')}
-      <div className="space-y-2">
-        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-          AmneziaWG 2.0 файлы
+      <div className="space-y-2 rounded-lg border border-border/70 bg-muted/15 p-3">
+        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+          {protocolModuleLabel('amneziawg2')} файлы
         </p>
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap gap-x-4 gap-y-2">
           <label className="inline-flex items-center gap-2 text-sm text-muted-foreground">
             <Checkbox checked={awg2Enabled} disabled />
             .conf
@@ -124,14 +123,14 @@ export default function VpnVisibilityPolicyEditor({
         </div>
         {!awg2Enabled && (
           <p className="text-xs text-muted-foreground">
-            Включите протокол AmneziaWG 2.0, чтобы настроить файлы.
+            Включите протокол {protocolModuleLabel('amneziawg2')}, чтобы настроить файлы.
           </p>
         )}
       </div>
       {empty && (
-        <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+        <SettingsAlert variant="warning" title="Профили скрыты">
           Пользователь не увидит ни одного профиля. Отметьте хотя бы маршрут и протокол.
-        </p>
+        </SettingsAlert>
       )}
       {value.protocols.includes('openvpn') && value.openvpn_groups.length === 0 && (
         <p className="text-xs text-muted-foreground">

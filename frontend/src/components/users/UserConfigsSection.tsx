@@ -1,29 +1,35 @@
 import { useEffect, useState } from 'react'
-import { Copy, Download, FileKey, KeyRound, Loader2, QrCode, Trash2 } from 'lucide-react'
+import { Download, KeyRound, Loader2, Trash2 } from 'lucide-react'
 import {
   deleteUserConfig,
   downloadUserConfigFile,
-  fetchUserConfigQrBlob,
   getUserConfigFiles,
   setUserConfigAccessOp,
   type UserConfigFile,
-  type UserQrContentMode,
 } from '@/api/users'
 import { ProvisioningConfigNode, UserProvisioningCard } from '@/types'
 import { useNotifications } from '@/context/NotificationContext'
 import { Badge } from '@/components/ui/badge'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import EmptyState from '@/components/ui/EmptyState'
 import { parseContentDispositionFilename } from '@/lib/profileDownloadName'
+import { pluralRu } from '@/lib/plural'
 import { triggerFileDownload } from '@/lib/triggerFileDownload'
+import { protocolLabel } from '@/lib/vpnTypes'
 import UserSection from './UserSection'
 import UserAccessSection from './UserAccessSection'
 import ConfirmDialog from '@/components/shared/ConfirmDialog'
@@ -42,24 +48,14 @@ interface UserConfigsSectionProps {
 
 type ConfigSegment = 'issued' | 'plan'
 
-type FilePickMode = 'download' | 'qr'
-
 type FilePickState = {
   entry: ConfigEntry
-  mode: FilePickMode
   files: UserConfigFile[]
-}
-
-type QrPreviewState = {
-  url: string
-  filename: string
-  contentMode: UserQrContentMode
-  downloadUrl?: string
 }
 
 function fileLabel(file: UserConfigFile): string {
   const variant = (file.variant || '').trim()
-  if (!variant) return file.protocol || 'Профиль'
+  if (!variant) return file.protocol ? protocolLabel(file.protocol) : 'Профиль'
   if (variant === 'vpn' || variant === 'antizapret') {
     return variant === 'vpn' ? 'VPN профиль' : 'AntiZapret'
   }
@@ -72,6 +68,12 @@ function fileLabel(file: UserConfigFile): string {
 
 function fileDisplayName(file: UserConfigFile): string {
   return file.download_filename || file.filename || file.path.split('/').pop() || 'config'
+}
+
+const ACCESS_OP_MESSAGES: Record<'block_temp' | 'block_perm' | 'unblock', string> = {
+  block_temp: 'Доступ к конфигу заблокирован на 7 дней',
+  block_perm: 'Доступ к конфигу заблокирован навсегда',
+  unblock: 'Доступ к конфигу разблокирован',
 }
 
 export default function UserConfigsSection({
@@ -105,17 +107,16 @@ export default function UserConfigsSection({
   const [deleteLoading, setDeleteLoading] = useState(false)
   const [actionLoading, setActionLoading] = useState<Set<string>>(new Set())
   const [filePick, setFilePick] = useState<FilePickState | null>(null)
-  const [qrPreview, setQrPreview] = useState<QrPreviewState | null>(null)
 
   const configKey = (entry: ConfigEntry) => String(entry.config_id ?? entry.node_id)
   const isLoading = (key: string) => actionLoading.has(key) || filesLoading.has(key)
 
-  const loadFiles = async (entry: ConfigEntry): Promise<UserConfigFile[]> => {
+  const loadFiles = async (entry: ConfigEntry): Promise<UserConfigFile[] | null> => {
     if (!entry.config_id) return []
     const key = configKey(entry)
     const cached = filesByEntry[key]
     if (cached?.length) return cached
-    if (filesLoading.has(key)) return []
+    if (filesLoading.has(key)) return null
     setFilesLoading((prev) => new Set([...prev, key]))
     try {
       const data = await getUserConfigFiles(userId, entry.config_id)
@@ -124,7 +125,7 @@ export default function UserConfigsSection({
       return files
     } catch (err) {
       notifyError(err instanceof Error ? err.message : 'Не удалось получить файлы профиля')
-      return []
+      return null
     } finally {
       setFilesLoading((prev) => {
         const next = new Set(prev)
@@ -136,7 +137,7 @@ export default function UserConfigsSection({
 
   const runDownload = async (entry: ConfigEntry, file: UserConfigFile) => {
     if (!entry.config_id) return
-    const key = `dl-${configKey(entry)}`
+    const key = configKey(entry)
     setActionLoading((prev) => new Set([...prev, key]))
     try {
       const res = await downloadUserConfigFile(userId, entry.config_id, file.path)
@@ -157,83 +158,40 @@ export default function UserConfigsSection({
     }
   }
 
-  const runQr = async (entry: ConfigEntry, file: UserConfigFile) => {
-    if (!entry.config_id) return
-    const key = `qr-${configKey(entry)}`
-    setActionLoading((prev) => new Set([...prev, key]))
-    try {
-      const { blob, contentMode, downloadUrl } = await fetchUserConfigQrBlob(
-        userId,
-        entry.config_id,
-        file.path,
-      )
-      const url = URL.createObjectURL(blob)
-      setQrPreview({
-        url,
-        filename: fileDisplayName(file),
-        contentMode,
-        downloadUrl,
-      })
-    } catch (err) {
-      notifyError(err instanceof Error ? err.message : 'Ошибка QR')
-    } finally {
-      setActionLoading((prev) => {
-        const next = new Set(prev)
-        next.delete(key)
-        return next
-      })
-    }
-  }
-
-  const openFileAction = async (entry: ConfigEntry, mode: FilePickMode) => {
+  const openFileAction = async (entry: ConfigEntry) => {
     if (!entry.config_id) return
     const files = await loadFiles(entry)
+    // null — ошибка узла уже показана; «нет файлов» значило бы другое.
+    if (files === null) return
     if (!files.length) {
       notifyError('Нет файлов профиля на узле')
       return
     }
     if (files.length === 1) {
-      if (mode === 'download') {
-        await runDownload(entry, files[0])
-      } else {
-        await runQr(entry, files[0])
-      }
+      await runDownload(entry, files[0])
       return
     }
-    setFilePick({ entry, mode, files })
+    setFilePick({ entry, files })
   }
 
   const pickFile = async (file: UserConfigFile) => {
     if (!filePick) return
-    const { entry, mode } = filePick
+    const { entry } = filePick
     setFilePick(null)
-    if (mode === 'download') {
-      await runDownload(entry, file)
-    } else {
-      await runQr(entry, file)
-    }
-  }
-
-  const copyQrDownloadUrl = async () => {
-    if (!qrPreview?.downloadUrl) return
-    try {
-      await navigator.clipboard.writeText(qrPreview.downloadUrl)
-      success('Ссылка скопирована в буфер')
-    } catch {
-      notifyError('Не удалось скопировать ссылку')
-    }
+    await runDownload(entry, file)
   }
 
   const handleAccessToggle = async (entry: ConfigEntry, op: 'block_temp' | 'block_perm' | 'unblock') => {
     if (!entry.config_id) return
-    const key = `acc-${configKey(entry)}-${op}`
+    const key = configKey(entry)
     setActionLoading((prev) => new Set([...prev, key]))
     try {
       await setUserConfigAccessOp(userId, entry.config_id, {
         op,
         days: op === 'block_temp' ? 7 : undefined,
       })
-      success(`Доступ обновлён: ${op}`)
+      success(ACCESS_OP_MESSAGES[op])
+      onRefresh?.()
     } catch (err) {
       notifyError(err instanceof Error ? err.message : 'Ошибка изменения доступа')
     } finally {
@@ -261,12 +219,15 @@ export default function UserConfigsSection({
         delete next[configKey(deleteTarget)]
         return next
       })
+      onRefresh?.()
     } catch (err) {
       notifyError(err instanceof Error ? err.message : 'Ошибка удаления')
     } finally {
       setDeleteLoading(false)
     }
   }
+
+  const nodesTotal = card.configs.reduce((total, group) => total + group.nodes.length, 0)
 
   return (
     <div className="space-y-4">
@@ -316,8 +277,8 @@ export default function UserConfigsSection({
           description="По имени и узлу. Действия выполняются на узле конфига."
           actions={
             <Badge variant="secondary">
-              {card.configs.length} имён ·{' '}
-              {card.configs.reduce((total, group) => total + group.nodes.length, 0)} узлов
+              {card.configs.length} {pluralRu(card.configs.length, ['имя', 'имени', 'имён'])} ·{' '}
+              {nodesTotal} {pluralRu(nodesTotal, ['узел', 'узла', 'узлов'])}
             </Badge>
           }
         >
@@ -377,9 +338,7 @@ export default function UserConfigsSection({
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
                                   <span className="text-sm font-medium">{entry.node_label}</span>
-                                  <Badge variant="outline" className="text-[10px]">
-                                    {entry.vpn_type}
-                                  </Badge>
+                                  <ProtocolBadge protocol={entry.vpn_type} />
                                 </div>
                                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                                   узел ID {entry.node_id}
@@ -392,7 +351,7 @@ export default function UserConfigsSection({
                                   size="sm"
                                   title="Скачать"
                                   disabled={!created || isLoading(loadingKey)}
-                                  onClick={() => void openFileAction(configEntry, 'download')}
+                                  onClick={() => void openFileAction(configEntry)}
                                 >
                                   {filesLoading.has(loadingKey) ? (
                                     <Loader2 size={13} className="animate-spin" />
@@ -400,34 +359,42 @@ export default function UserConfigsSection({
                                     <Download size={13} />
                                   )}
                                 </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  title="QR-код"
-                                  disabled={!created || isLoading(loadingKey)}
-                                  onClick={() => void openFileAction(configEntry, 'qr')}
-                                >
-                                  {actionLoading.has(`qr-${loadingKey}`) ||
-                                  filesLoading.has(loadingKey) ? (
-                                    <Loader2 size={13} className="animate-spin" />
-                                  ) : (
-                                    <QrCode size={13} />
-                                  )}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={!created}
-                                  onClick={() => void handleAccessToggle(configEntry, 'unblock')}
-                                >
-                                  Доступ
-                                </Button>
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger asChild>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={!created || isLoading(loadingKey)}
+                                      aria-label="Доступ к конфигу"
+                                    >
+                                      Доступ
+                                    </Button>
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align="end" className="w-56">
+                                    <DropdownMenuItem
+                                      onClick={() => void handleAccessToggle(configEntry, 'block_temp')}
+                                    >
+                                      Заблокировать на 7 дней
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem
+                                      onClick={() => void handleAccessToggle(configEntry, 'block_perm')}
+                                    >
+                                      Заблокировать навсегда
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem
+                                      onClick={() => void handleAccessToggle(configEntry, 'unblock')}
+                                    >
+                                      Разблокировать
+                                    </DropdownMenuItem>
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
                                 <Button
                                   type="button"
                                   size="sm"
                                   variant="destructive"
                                   disabled={!created || isLoading(loadingKey)}
+                                  aria-label="Удалить конфиг"
                                   onClick={() => void openDelete(configEntry)}
                                 >
                                   <Trash2 size={13} />
@@ -454,9 +421,7 @@ export default function UserConfigsSection({
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>
-              {filePick?.mode === 'qr' ? 'QR-код профиля' : 'Скачать профиль'}
-            </DialogTitle>
+            <DialogTitle>Скачать профиль</DialogTitle>
             <DialogDescription>
               {filePick
                 ? `${filePick.entry.clientName} · ${filePick.entry.node_label}`
@@ -481,60 +446,12 @@ export default function UserConfigsSection({
                   variant="outline"
                   onClick={() => void pickFile(file)}
                 >
-                  {filePick.mode === 'qr' ? <QrCode size={14} /> : <Download size={14} />}
-                  {filePick.mode === 'qr' ? 'QR' : 'Скачать'}
+                  <Download size={14} />
+                  Скачать
                 </Button>
               </div>
             ))}
           </div>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog
-        open={qrPreview != null}
-        onOpenChange={(open) => {
-          if (!open && qrPreview) {
-            URL.revokeObjectURL(qrPreview.url)
-            setQrPreview(null)
-          }
-        }}
-      >
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FileKey size={18} />
-              {qrPreview?.contentMode === 'download-link'
-                ? 'QR: ссылка для скачивания'
-                : 'QR-код профиля'}
-            </DialogTitle>
-            <DialogDescription>
-              {qrPreview?.filename}
-              {qrPreview?.contentMode === 'download-link' ? (
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  Профиль не помещается в один QR (типично для AntiZapret WG/AWG и OpenVPN).
-                  Отсканируйте камерой телефона — откроется ссылка для скачивания файла, не импорт
-                  в VPN-приложение.
-                </span>
-              ) : (
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  Отсканируйте VPN-приложением для импорта профиля.
-                </span>
-              )}
-            </DialogDescription>
-          </DialogHeader>
-          {qrPreview && (
-            <div className="flex justify-center rounded-lg border bg-muted/30 p-6">
-              <img src={qrPreview.url} alt="QR-код конфигурации" className="max-h-72 rounded-md" />
-            </div>
-          )}
-          {qrPreview?.downloadUrl && (
-            <DialogFooter className="sm:justify-center">
-              <Button type="button" variant="outline" onClick={() => void copyQrDownloadUrl()}>
-                <Copy size={14} />
-                Скопировать ссылку
-              </Button>
-            </DialogFooter>
-          )}
         </DialogContent>
       </Dialog>
 

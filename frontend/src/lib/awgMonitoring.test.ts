@@ -111,21 +111,21 @@ describe('AWG 3 in geo, counters and traffic', () => {
 
 describe('labels that list only the enabled protocols', () => {
   it('names the online metric by enabled protocols', () => {
-    expect(onlineMetricLabel(false, false)).toBe('Online OVPN / WG')
-    expect(onlineMetricLabel(true, false)).toBe('Online OVPN / WG / AWG 2')
-    expect(onlineMetricLabel(false, true)).toBe('Online OVPN / WG / AWG 3')
-    expect(onlineMetricLabel(true, true)).toBe('Online OVPN / WG / AWG 2 / AWG 3')
+    expect(onlineMetricLabel(false, false)).toBe('Online OpenVPN / WG/AWG 1.5')
+    expect(onlineMetricLabel(true, false)).toBe('Online OpenVPN / WG/AWG 1.5 / AWG 2.0')
+    expect(onlineMetricLabel(false, true)).toBe('Online OpenVPN / WG/AWG 1.5 / AWG 3')
+    expect(onlineMetricLabel(true, true)).toBe('Online OpenVPN / WG/AWG 1.5 / AWG 2.0 / AWG 3')
   })
 
   it('keeps the old page description when AWG is off and extends it otherwise', () => {
     expect(liveConnectionsDescription(false, false)).toBe(
-      'Активные VPN-подключения OpenVPN и WireGuard в реальном времени',
+      'Активные VPN-подключения OpenVPN и WG/AWG 1.5 в реальном времени',
     )
     expect(liveConnectionsDescription(true, false)).toBe(
-      'Активные VPN-подключения OpenVPN, WireGuard и AWG 2 в реальном времени',
+      'Активные VPN-подключения OpenVPN, WG/AWG 1.5 и AWG 2.0 в реальном времени',
     )
     expect(liveConnectionsDescription(true, true)).toBe(
-      'Активные VPN-подключения OpenVPN, WireGuard, AWG 2 и AWG 3 в реальном времени',
+      'Активные VPN-подключения OpenVPN, WG/AWG 1.5, AWG 2.0 и AWG 3 в реальном времени',
     )
   })
 

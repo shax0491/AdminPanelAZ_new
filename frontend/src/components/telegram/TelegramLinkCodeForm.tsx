@@ -5,15 +5,12 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
 interface TelegramLinkCodeFormProps {
-  idPrefix: string
-  disabled?: boolean
   onRequest: (currentPassword: string) => Promise<boolean>
 }
 
-export default function TelegramLinkCodeForm({ idPrefix, disabled = false, onRequest }: TelegramLinkCodeFormProps) {
+export default function TelegramLinkCodeForm({ onRequest }: TelegramLinkCodeFormProps) {
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
-  const inputId = `${idPrefix}-link-code-password`
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -29,17 +26,17 @@ export default function TelegramLinkCodeForm({ idPrefix, disabled = false, onReq
   return (
     <form className="flex flex-col gap-2 sm:flex-row sm:items-end" onSubmit={(event) => void handleSubmit(event)}>
       <div className="space-y-1.5 sm:w-64">
-        <Label htmlFor={inputId}>Текущий пароль</Label>
+        <Label htmlFor="telegram-link-code-password">Текущий пароль</Label>
         <Input
-          id={inputId}
+          id="telegram-link-code-password"
           type="password"
           autoComplete="current-password"
           value={password}
-          disabled={disabled || loading}
+          disabled={loading}
           onChange={(event) => setPassword(event.target.value)}
         />
       </div>
-      <Button type="submit" variant="secondary" className="gap-1.5" disabled={disabled || loading || !password}>
+      <Button type="submit" variant="secondary" className="gap-1.5" disabled={loading || !password}>
         <Link2 size={16} />
         {loading ? 'Создание…' : 'Получить код для привязки'}
       </Button>

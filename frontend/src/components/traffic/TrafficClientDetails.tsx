@@ -21,16 +21,19 @@ import {
   YAxis,
 } from 'recharts'
 import { ChartResponsive } from '@/components/monitoring/ChartResponsive'
-import { MONITORING_PROTOCOL_COLORS } from '@/components/monitoring/monitoringChartTheme'
-import { getTrafficClientSessions } from '@/api/client'
+import { MONITORING_LEGEND_LABEL_STYLE, MONITORING_PROTOCOL_COLORS } from '@/components/monitoring/monitoringChartTheme'
+import { getTrafficClientSessions, ApiError } from '@/api/client'
 import { formatBytes } from '@/lib/trafficFormat'
+import { protocolLabel } from '@/lib/vpnTypes'
 import TrafficPeriodControls, {
   CHART_PERIOD_PRESETS,
   type TrafficPeriodPreset,
 } from '@/components/traffic/TrafficPeriodControls'
 import EmptyState from '@/components/ui/EmptyState'
+import SettingsAlert from '@/components/settings/SettingsAlert'
 import Spinner from '@/components/ui/Spinner'
 import { Badge } from '@/components/ui/badge'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import { Button } from '@/components/ui/button'
 import {
   Table,
@@ -47,36 +50,16 @@ import { formatHaBadgeLabel, haBadgeTitle } from '@/lib/haBadgeLabel'
 import { COL_VPN_IP } from '@/lib/uiLabels'
 import type { ClientAccessPolicy, TrafficChartData, TrafficClientRow, TrafficClientSessions } from '@/types'
 
-const CHART_VPN = 'hsl(187, 72%, 45%)'
-const CHART_ANTIZAPRET = 'hsl(38, 92%, 50%)'
+// VPN/AntiZapret — классы трафика, не протоколы: нейтральная пара,
+// чтобы не читались как OpenVPN/AWG 2.0.
+const CHART_VPN = '#8A94A6'
+const CHART_ANTIZAPRET = '#5D8AA8'
 
 const RANGE_LABELS: Record<TrafficPeriodPreset, string> = {
   '1h': '1 час',
   '1d': '24 часа',
   '7d': '7 дней',
   '30d': '30 дней',
-}
-
-function getProtocolLabel(protocol: string) {
-  const p = protocol.toLowerCase()
-  if (p === 'wireguard') return 'WireGuard'
-  if (p === 'openvpn') return 'OpenVPN'
-  if (p === 'amneziawg2') return 'AWG 2'
-  if (p === 'amneziawg3') return 'AWG 3'
-  return protocol
-}
-
-function getProtocolVariant(protocol: string): 'default' | 'secondary' | 'outline' {
-  const p = protocol.toLowerCase()
-  if (p === 'openvpn') return 'default'
-  if (p === 'wireguard') return 'secondary'
-  if (p === 'amneziawg2') return 'outline'
-  return 'outline'
-}
-
-function formatLastSeen(value?: string | null) {
-  if (!value) return '—'
-  return formatDateTime(value)
 }
 
 function formatTrafficChartLabel(ts: string | undefined, fallback: string, bucket: string) {
@@ -88,6 +71,12 @@ function formatTrafficChartLabel(ts: string | undefined, fallback: string, bucke
     return formatDate(ts, { day: '2-digit', month: '2-digit' })
   }
   return formatDate(ts, { year: 'numeric', month: '2-digit' })
+}
+
+function seriesLabel(key: string) {
+  if (key === 'vpn') return 'VPN'
+  if (key === 'antizapret') return 'AntiZapret'
+  return protocolLabel(key)
 }
 
 type SourceSortKey = 'sessions' | 'last_seen'
@@ -177,7 +166,7 @@ function SplitBar({ label, value, total, variant }: SplitBarProps) {
         value={value}
         max={total}
         className="h-2"
-        barClassName={variant === 'vpn' ? 'fill-[hsl(187,72%,45%)]' : 'fill-[hsl(38,92%,50%)]'}
+        barClassName={variant === 'vpn' ? 'fill-[#8A94A6]' : 'fill-[#5D8AA8]'}
       />
     </div>
   )
@@ -227,6 +216,8 @@ export default function TrafficClientDetails({
   const [sourceSortDir, setSourceSortDir] = useState<SourceSortDir>('desc')
   const [sessions, setSessions] = useState<TrafficClientSessions | null>(null)
   const [sessionsLoading, setSessionsLoading] = useState(false)
+  const [sessionsError, setSessionsError] = useState<string | null>(null)
+  const [sessionsReloadKey, setSessionsReloadKey] = useState(0)
 
   const chartIdSuffix = row.common_name.replace(/[^a-zA-Z0-9]/g, '_')
 
@@ -235,11 +226,15 @@ export default function TrafficClientDetails({
     setSourceSortKey('last_seen')
     setSourceSortDir('desc')
     setSessionsLoading(true)
-    void getTrafficClientSessions(row.common_name, 1)
+    setSessionsError(null)
+    void getTrafficClientSessions(row.common_name)
       .then(setSessions)
-      .catch(() => setSessions(null))
+      .catch((err) => {
+        setSessions(null)
+        setSessionsError(err instanceof ApiError ? err.message : 'Не удалось загрузить сессии')
+      })
       .finally(() => setSessionsLoading(false))
-  }, [row.common_name])
+  }, [row.common_name, sessionsReloadKey])
 
   const toggleSourceSort = (key: SourceSortKey) => {
     if (key === sourceSortKey) {
@@ -294,7 +289,7 @@ export default function TrafficClientDetails({
         </TableCell>
         <TableCell className="text-right font-mono text-xs">{formatBytes(source.total_bytes)}</TableCell>
         <TableCell className="font-mono text-xs">{source.virtual_addresses.join(', ') || '—'}</TableCell>
-        <TableCell className="text-xs text-muted-foreground">{formatLastSeen(source.last_seen_at)}</TableCell>
+        <TableCell className="text-xs text-muted-foreground">{formatDateTime(source.last_seen_at)}</TableCell>
         <TableCell>
           <Badge variant={source.is_active ? 'success' : 'secondary'} className="text-[10px]">
             {source.is_active ? 'Сейчас' : 'Был'}
@@ -324,15 +319,6 @@ export default function TrafficClientDetails({
   const showAwg3 = isEnabled('awg3')
   const showProtocolSeries = showAwg2 || showAwg3
 
-  const SERIES_LABELS: Record<string, string> = {
-    vpn: 'VPN',
-    antizapret: 'AntiZapret',
-    openvpn: 'OpenVPN',
-    wireguard: 'WireGuard',
-    amneziawg2: 'AWG 2',
-    amneziawg3: 'AWG 3',
-  }
-
   const limitPercent =
     policy?.traffic_limit_bytes && policy.traffic_limit_bytes > 0
       ? Math.min(((policy.traffic_consumed_bytes ?? 0) / policy.traffic_limit_bytes) * 100, 100)
@@ -351,11 +337,11 @@ export default function TrafficClientDetails({
           <UserRound size={16} />
           Мониторинг клиента
         </p>
-        <Badge variant={getProtocolVariant(row.protocol_type)}>{getProtocolLabel(row.protocol_type)}</Badge>
+        <ProtocolBadge protocol={row.protocol_type} />
         <Badge variant={row.is_active ? 'success' : 'secondary'}>
           {row.is_active ? 'Онлайн' : 'Офлайн'}
         </Badge>
-        {policy?.traffic_limit_exceeded && (
+        {policy?.traffic_limit_exceeded && !policyLoading && (
           <Badge variant="destructive" className="gap-1">
             <Gauge size={12} />
             Лимит превышен
@@ -448,11 +434,11 @@ export default function TrafficClientDetails({
             </span>
             <span className="inline-flex items-center gap-1">
               <Clock size={12} />
-              Последний раз: <strong className="text-foreground">{formatLastSeen(row.last_seen_at)}</strong>
+              Последний раз: <strong className="text-foreground">{formatDateTime(row.last_seen_at)}</strong>
             </span>
             {row.first_seen_at && (
               <span className="col-span-2">
-                Первое появление: <strong className="text-foreground">{formatLastSeen(row.first_seen_at)}</strong>
+                Первое появление: <strong className="text-foreground">{formatDateTime(row.first_seen_at)}</strong>
               </span>
             )}
             {sessionHint && (
@@ -499,7 +485,7 @@ export default function TrafficClientDetails({
               {policy?.traffic_consumed_human ? ` · использовано ${policy.traffic_consumed_human}` : ''}
             </p>
           )}
-          {policy?.is_blocked && (
+          {!policyLoading && policy?.is_blocked && (
             <Badge variant="destructive">Заблокирован ({policy.block_mode})</Badge>
           )}
         </div>
@@ -521,6 +507,20 @@ export default function TrafficClientDetails({
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 size={14} className="animate-spin" />
             Анализ сессий...
+          </div>
+        ) : sessionsError ? (
+          <div className="space-y-3">
+            <SettingsAlert variant="danger" title="Не удалось загрузить сессии">
+              {sessionsError}
+            </SettingsAlert>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => setSessionsReloadKey((prev) => prev + 1)}
+            >
+              Повторить
+            </Button>
           </div>
         ) : !sessions || sessions.by_source.length === 0 ? (
           <p className="text-sm text-muted-foreground">Нет сохранённых сессий для разбивки по адресам</p>
@@ -589,6 +589,12 @@ export default function TrafficClientDetails({
                 <TableBody>{renderSourceRows(visibleSources)}</TableBody>
               </Table>
             </div>
+            {sessions && sessions.sources_truncated > 0 && (
+              <p className="text-xs text-muted-foreground">
+                Показаны {sessions.by_source.length} из {sessions.sources_total} адресов; ещё{' '}
+                {sessions.sources_truncated} не показано.
+              </p>
+            )}
             {inactiveSources.length > 0 && (
               <Button
                 variant="ghost"
@@ -621,7 +627,6 @@ export default function TrafficClientDetails({
             presets={CHART_PERIOD_PRESETS}
             customFrom={chartCustomFrom}
             customTo={chartCustomTo}
-            showApply
             onPresetChange={onChartPresetChange}
             onCustomChange={onChartCustomChange}
             onApplyCustom={onChartApplyCustom}
@@ -687,11 +692,11 @@ export default function TrafficClientDetails({
                   <Tooltip
                     formatter={(v, name) => {
                       const key = String(name)
-                      return [formatBytes(Number(v ?? 0)), SERIES_LABELS[key] ?? key]
+                      return [formatBytes(Number(v ?? 0)), seriesLabel(key)]
                     }}
                     labelFormatter={(label) => `Период: ${label}`}
                   />
-                  <Legend formatter={(value) => SERIES_LABELS[value] ?? value} />
+                  <Legend formatter={(value) => seriesLabel(String(value))} labelStyle={MONITORING_LEGEND_LABEL_STYLE} />
                   {showProtocolSeries ? (
                     <>
                       {/* Unstacked: stacked areas put the top series stroke at the total

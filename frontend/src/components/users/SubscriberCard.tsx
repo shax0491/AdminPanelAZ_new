@@ -23,6 +23,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { PercentBar } from '@/components/ui/percent-bar'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import { useNode } from '@/context/NodeContext'
 import { formatRelative, parseTimestamp } from '@/lib/datetime'
 import { nodeLabelMap, userNodeLabels } from '@/lib/nodeLabels'
@@ -76,18 +77,7 @@ function MetaLine({ row }: { row: MetaRow }) {
   )
 }
 
-function protocolChipClass(protocol: string): string {
-  const p = protocol.toLowerCase()
-  if (p.includes('openvpn') || p === 'ovpn') {
-    return 'border-sky-500/40 text-sky-600 dark:text-sky-300'
-  }
-  if (p.includes('wireguard') || p === 'wg' || p.includes('amnezia') || p.includes('awg')) {
-    return 'border-orange-500/40 text-orange-600 dark:text-orange-300'
-  }
-  return 'border-border text-muted-foreground'
-}
-
-export interface SubscriberCardProps {
+interface SubscriberCardProps {
   user: User
   selected?: boolean
   showSelect?: boolean
@@ -123,12 +113,10 @@ export default function SubscriberCard({
   const status = resolveCardState(user)
   const StatusIcon = status.icon
   const access = accessParts(user)
-  const protocols = user.plan_protocols?.length
-    ? user.plan_protocols
-    : (user.desired_protocols ?? [])
+  const protocols = user.plan_protocols ?? []
   const { nodes } = useNode()
   const nodeLabels = userNodeLabels(user, nodeLabelMap(nodes))
-  const nameCount = user.plan_config_count ?? user.plan_config_indexes?.length ?? 0
+  const nameCount = user.plan_config_count ?? 0
   const activityTone: MetaTone =
     user.last_seen_at && isStaleActivity(user.last_seen_at) ? 'warning' : 'default'
   const fields = viewPrefs.fields
@@ -233,19 +221,27 @@ export default function SubscriberCard({
             />
           ) : null}
           <div className="min-w-0 flex-1">
-            <div className="flex items-start justify-between gap-2">
+            {/* На телефоне бейджи уходят на вторую строку: логин — единственное,
+                чем карточки различаются, и он не должен усекаться. С md+ строка
+                возвращается к прежнему виду в одну линию с усечением логина. */}
+            <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1 md:flex-nowrap md:gap-y-0">
               <CardTitle className="flex min-w-0 items-center gap-1.5 text-sm font-semibold leading-tight">
-                <span className="truncate">{user.username}</span>
+                <span
+                  title={user.username}
+                  className="break-words [overflow-wrap:anywhere] md:truncate md:[overflow-wrap:normal]"
+                >
+                  {user.username}
+                </span>
                 <button
                   type="button"
                   title="Копировать логин"
                   onClick={(e) => void copyName(e)}
-                  className="shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:text-primary"
+                  className="inline-flex shrink-0 items-center justify-center rounded p-0.5 text-muted-foreground transition-colors hover:text-primary max-md:min-h-[44px] max-md:min-w-[44px] touch-manipulation"
                 >
                   <Copy size={13} />
                 </button>
               </CardTitle>
-              <div className="flex shrink-0 items-center gap-1">
+              <div className="flex shrink-0 flex-wrap items-center gap-1 md:flex-nowrap">
                 {user.online ? (
                   <Badge
                     variant="success"
@@ -276,15 +272,7 @@ export default function SubscriberCard({
             {user.role === 'admin' ? 'Админ' : 'Абонент'}
           </Badge>
           {protocols.map((protocol) => (
-            <span
-              key={protocol}
-              className={cn(
-                'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium',
-                protocolChipClass(protocol),
-              )}
-            >
-              {protocol}
-            </span>
+            <ProtocolBadge key={protocol} protocol={protocol} />
           ))}
           {user.traffic_limit_blocked ? (
             <Badge variant="destructive" className="h-5 px-1.5 text-[10px]">

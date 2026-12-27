@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { BellOff, BellRing, Plus, Trash2 } from 'lucide-react'
+import { BellOff, BellRing, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import {
   ApiError,
   createAlertRule,
@@ -11,12 +11,17 @@ import {
 } from '@/api/client'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
 import SettingsAlert from '@/components/settings/SettingsAlert'
-import { SettingsToolbar } from '@/components/settings/SettingsChrome'
+import {
+  SettingsCard as Card,
+  SettingsCardContent as CardContent,
+  SettingsCardDescription as CardDescription,
+  SettingsCardHeader as CardHeader,
+  SettingsCardTitle as CardTitle,
+} from '@/components/settings/SettingsCard'
 import Spinner from '@/components/ui/Spinner'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -34,12 +39,14 @@ import { LABEL_COOLDOWN_MIN } from '@/lib/uiLabels'
 import { cn } from '@/lib/utils'
 import type { AlertMetricInfo, AlertRule, Node } from '@/types'
 
+const MAX_THRESHOLD = 1_000_000_000
+
 const OPERATORS = [
-  { id: 'gt', label: '>' },
-  { id: 'gte', label: '≥' },
-  { id: 'lt', label: '<' },
-  { id: 'lte', label: '≤' },
-  { id: 'eq', label: '=' },
+  { id: 'gt', label: '>', name: 'больше' },
+  { id: 'gte', label: '≥', name: 'больше или равно' },
+  { id: 'lt', label: '<', name: 'меньше' },
+  { id: 'lte', label: '≤', name: 'меньше или равно' },
+  { id: 'eq', label: '=', name: 'равно' },
 ] as const
 
 const COOLDOWN_PRESETS = [15, 30, 60, 120] as const
@@ -48,7 +55,7 @@ const controlBtnClass = (active: boolean) =>
   cn(
     'inline-flex h-10 min-w-10 items-center justify-center rounded-lg border px-3 text-sm font-medium transition-all',
     active
-      ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary'
+      ? 'border-primary/40 bg-primary/5 text-primary ring-1 ring-primary/20'
       : 'hover:border-muted-foreground/30 [@media(hover:hover)]:hover:bg-muted/50',
   )
 
@@ -56,15 +63,13 @@ function FormField({
   label,
   htmlFor,
   children,
-  className,
 }: {
   label: string
   htmlFor?: string
   children: ReactNode
-  className?: string
 }) {
   return (
-    <div className={cn('space-y-2', className)}>
+    <div className="space-y-2">
       <Label htmlFor={htmlFor} className="text-sm">
         {label}
       </Label>
@@ -74,7 +79,7 @@ function FormField({
 }
 function ListRow({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return (
-    <div className="flex flex-col gap-3 rounded-xl border bg-card/50 p-3 transition-colors [@media(hover:hover)]:hover:bg-muted/30 sm:flex-row sm:items-center sm:justify-between">
+    <div className="flex flex-col gap-3 rounded-lg border bg-card/50 p-3 transition-colors [@media(hover:hover)]:hover:bg-muted/30 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0 flex-1">{children}</div>
       {action && <div className="flex shrink-0 flex-wrap items-center gap-2">{action}</div>}
     </div>
@@ -91,7 +96,7 @@ function PanelEmpty({
   description: string
 }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-muted-foreground/20 bg-muted/10 px-4 py-10 text-center">
+    <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-muted-foreground/20 bg-muted/10 px-4 py-10 text-center">
       <Icon className="mb-2 h-8 w-8 text-muted-foreground/70" />
       <p className="text-sm font-medium">{title}</p>
       <p className="mt-1 max-w-md text-xs text-muted-foreground">{description}</p>
@@ -103,6 +108,7 @@ export default function AlertRulesCard() {
   const { success, error: notifyError } = useNotifications()
   const { confirm, dialogProps } = useConfirmDialog()
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [rules, setRules] = useState<AlertRule[]>([])
   const [metrics, setMetrics] = useState<AlertMetricInfo[]>([])
@@ -110,7 +116,7 @@ export default function AlertRulesCard() {
   const [name, setName] = useState('')
   const [metric, setMetric] = useState('ovpn_online_total')
   const [operator, setOperator] = useState('gt')
-  const [threshold, setThreshold] = useState(50)
+  const [threshold, setThreshold] = useState('50')
   const [nodeId, setNodeId] = useState<string>('')
   const [cooldownMinutes, setCooldownMinutes] = useState(30)
 
@@ -123,6 +129,7 @@ export default function AlertRulesCard() {
 
   const loadData = useCallback(async () => {
     setLoading(true)
+    setLoadError(null)
     try {
       const [rulesData, metricsData, nodesData] = await Promise.all([
         getAlertRules(),
@@ -132,15 +139,19 @@ export default function AlertRulesCard() {
       setRules(rulesData)
       setMetrics(metricsData)
       setNodes(nodesData)
-      if (metricsData.length > 0 && !metricsData.some((item) => item.id === metric)) {
-        setMetric(metricsData[0].id)
-      }
+      setMetric((current) =>
+        metricsData.length > 0 && !metricsData.some((item) => item.id === current)
+          ? metricsData[0].id
+          : current,
+      )
     } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Не удалось загрузить правила уведомлений')
+      const message = err instanceof ApiError ? err.message : 'Не удалось загрузить правила уведомлений'
+      setLoadError(message)
+      notifyError(message)
     } finally {
       setLoading(false)
     }
-  }, [metric, notifyError])
+  }, [notifyError])
 
   useEffect(() => {
     void loadData()
@@ -153,6 +164,13 @@ export default function AlertRulesCard() {
     return nodes.find((n) => n.id === id)?.name || `узел #${id}`
   }
 
+  const handleMetricChange = (value: string) => {
+    setMetric(value)
+    if (!metrics.find((item) => item.id === value)?.requires_node) {
+      setNodeId('')
+    }
+  }
+
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault()
     if (!name.trim()) {
@@ -163,15 +181,20 @@ export default function AlertRulesCard() {
       notifyError('Выберите узел для этой метрики')
       return
     }
+    const thresholdValue = threshold.trim() === '' ? Number.NaN : Number(threshold)
+    if (!(thresholdValue >= 0 && thresholdValue <= MAX_THRESHOLD)) {
+      notifyError('Порог: число от 0 до 1 000 000 000')
+      return
+    }
     setSaving(true)
     try {
       const created = await createAlertRule({
         name: name.trim(),
         metric,
         operator,
-        threshold,
+        threshold: thresholdValue,
         cooldown_minutes: cooldownMinutes,
-        node_id: nodeId ? Number(nodeId) : null,
+        node_id: selectedMetric?.requires_node && nodeId ? Number(nodeId) : null,
       })
       setRules((prev) => [...prev, created])
       setName('')
@@ -214,25 +237,53 @@ export default function AlertRulesCard() {
     return <Spinner label="Загрузка правил уведомлений..." className="py-12" />
   }
 
+  if (loadError) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>Правила уведомлений</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <SettingsAlert variant="danger" title="Не удалось загрузить правила уведомлений">
+            <div className="space-y-3">
+              <p>{loadError}</p>
+              <Button type="button" variant="outline" size="sm" onClick={() => void loadData()}>
+                <RefreshCw size={14} aria-hidden />
+                Повторить
+              </Button>
+            </div>
+          </SettingsAlert>
+        </CardContent>
+      </Card>
+    )
+  }
+
   return (
     <div className="space-y-4">
       <ConfirmDialogHost dialogProps={dialogProps} />
 
-      <SettingsToolbar
-        title="Правила уведомлений"
-        meta="Свои условия поверх порогов CPU и RAM — число клиентов, недоступность узла и т.д. Срабатывание уходит в Telegram, как и при высокой нагрузке."
-        actions={
-          <Badge variant={enabledCount > 0 ? 'default' : 'secondary'} className="shrink-0">
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <BellRing size={16} aria-hidden />
+            </span>
+            <div className="min-w-0">
+              <CardTitle>Правила уведомлений</CardTitle>
+              <CardDescription className="mt-1">
+                Свои условия поверх порогов CPU и RAM — число клиентов, недоступность узла и т.д.
+                Срабатывание уходит в Telegram, как и при высокой нагрузке.
+              </CardDescription>
+            </div>
+          </div>
+          <Badge variant={enabledCount > 0 ? 'default' : 'secondary'} className="shrink-0 tabular-nums">
             {enabledCount} / {rules.length} вкл.
           </Badge>
-        }
-      />
-
-      <Card className="shadow-sm">
-        <CardContent className="space-y-5 pt-4">
+        </CardHeader>
+        <CardContent className="space-y-5">
           <InlineProgressBar active={saving} label="Создание правила..." />
 
-          <form onSubmit={handleCreate} className="space-y-4 rounded-xl border bg-muted/15 p-4">
+          <form onSubmit={handleCreate} className="space-y-4 rounded-lg border bg-muted/15 p-4">
             <p className="text-sm font-medium">Новое правило</p>
 
             <FormField label="Название" htmlFor="alert-name">
@@ -252,7 +303,7 @@ export default function AlertRulesCard() {
               )}
             >
               <FormField label="Что отслеживать">
-                <Select value={metric} onValueChange={setMetric}>
+                <Select value={metric} onValueChange={handleMetricChange}>
                   <SelectTrigger className="h-10">
                     <SelectValue placeholder="Выберите метрику" />
                   </SelectTrigger>
@@ -285,30 +336,34 @@ export default function AlertRulesCard() {
             </div>
 
             <FormField label="Условие срабатывания">
-              <div className="flex flex-wrap items-center gap-3 rounded-xl border bg-background/60 p-3">
-                <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-background/60 p-3">
+                <fieldset
+                  className="m-0 flex min-w-0 flex-wrap gap-2 border-0 p-0"
+                  aria-label="Оператор сравнения"
+                >
                   {OPERATORS.map((item) => (
                     <button
                       key={item.id}
                       type="button"
                       onClick={() => setOperator(item.id)}
                       className={controlBtnClass(operator === item.id)}
-                      aria-label={`Сравнение: ${item.label}`}
+                      aria-pressed={operator === item.id}
+                      aria-label={item.name}
                     >
                       {item.label}
                     </button>
                   ))}
-                </div>
+                </fieldset>
                 <div className="flex items-center gap-2 border-border sm:border-l sm:pl-3">
-                  <Label htmlFor="alert-threshold" className="shrink-0 text-xs text-muted-foreground">
-                    порог
+                  <Label htmlFor="alert-threshold" className="shrink-0 text-sm">
+                    Порог
                   </Label>
                   <Input
                     id="alert-threshold"
                     type="number"
                     className="h-10 w-24"
                     value={threshold}
-                    onChange={(e) => setThreshold(Number(e.target.value))}
+                    onChange={(e) => setThreshold(e.target.value)}
                   />
                 </div>
               </div>
@@ -317,7 +372,7 @@ export default function AlertRulesCard() {
               </p>
             </FormField>
 
-            <FormField label={LABEL_COOLDOWN_MIN}>
+            <FormField label={LABEL_COOLDOWN_MIN} htmlFor="alert-cooldown">
               <div className="flex flex-wrap items-center gap-2">
                 {COOLDOWN_PRESETS.map((value) => (
                   <button
@@ -325,6 +380,7 @@ export default function AlertRulesCard() {
                     type="button"
                     onClick={() => setCooldownMinutes(value)}
                     className={controlBtnClass(cooldownMinutes === value)}
+                    aria-pressed={cooldownMinutes === value}
                   >
                     {value} мин
                   </button>

@@ -1,16 +1,22 @@
-import { apiFetch } from './http'
+import { apiFetch, SERVER_UNREACHABLE_MESSAGE } from './http'
+import { apiBase } from '@/lib/panelBase'
+import type { PortalAppLinks } from '@/lib/portalAppDownloads'
 import type { ClosedAccessView, PortalLinkResponse } from '@/types'
 
 export interface PortalFileMeta {
-  path: string
+  file_id: string
   label: string
   filename: string
   vpn_type: string
   download_url: string
   openvpn_import_url?: string
+  /** Имя клиента-владельца файла; нет у старого бэкенда. */
+  client_name?: string
+  /** Транспорт OpenVPN-профиля; нет у старого бэкенда и у не-OpenVPN файлов. */
+  transport?: 'both' | 'udp' | 'tcp'
 }
 
-export interface PortalStatusMeta {
+interface PortalStatusMeta {
   status: 'active' | 'expired' | 'blocked' | string
   status_label: string
   expires_at: string | null
@@ -26,6 +32,7 @@ export interface PortalClientEntry {
   protocols: string[]
   files: PortalFileMeta[]
   status?: PortalStatusMeta
+  status_by_protocol?: Record<string, PortalStatusMeta>
 }
 
 export interface PortalNodeEntry {
@@ -34,10 +41,12 @@ export interface PortalNodeEntry {
   clients: PortalClientEntry[]
 }
 
-export interface ClientPortalMetaResponse extends PortalClientEntry {
+interface ClientPortalMetaResponse extends PortalClientEntry {
   kind?: 'client'
   brand_title: string
   unlock_codes_enabled: boolean
+  /** Переопределения ссылок на приложения из настроек панели (Fider #41). */
+  app_links?: PortalAppLinks
 }
 
 export interface PortalBanner {
@@ -45,10 +54,12 @@ export interface PortalBanner {
   created_at: string | null
 }
 
-export interface UserPortalMetaResponse {
+interface UserPortalMetaResponse {
   kind: 'user'
   brand_title: string
   unlock_codes_enabled: boolean
+  /** Переопределения ссылок на приложения из настроек панели (Fider #41). */
+  app_links?: PortalAppLinks
   /** Состояние закрытого доступа (спека 7.4); null — доступ открыт. */
   closed_access: ClosedAccessView | null
   /** Баннер портала (Stage 4) — уведомление о массовой операции с серверами. */
@@ -101,62 +112,80 @@ export async function rotateUserPortalLink(userId: number) {
   })
 }
 
-export async function revokeUserPortalLink(userId: number) {
-  return apiFetch<{ ok: boolean; user_id: number }>(`/portal/users/${userId}/revoke`, {
-    method: 'POST',
-  })
+/** Публичные вызовы портала без auth: сетевой обрыв приводим к русскому тексту. */
+async function publicFetch(path: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(`${apiBase}${path}`, init)
+  } catch {
+    throw new Error(SERVER_UNREACHABLE_MESSAGE)
+  }
+}
+
+async function publicFetchJson<T>(path: string, init: RequestInit, fallback: string): Promise<T> {
+  const res = await publicFetch(path, init)
+  if (!res.ok) {
+    let detail = fallback
+    try {
+      const body = await res.json()
+      if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : fallback
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail)
+  }
+  return (await res.json()) as T
 }
 
 /** Public portal meta — called from /p/:token without auth. */
 export async function fetchPublicPortalMeta(token: string) {
-  const { apiBase } = await import('../lib/panelBase')
-  const res = await fetch(`${apiBase}/public/portal/${encodeURIComponent(token)}`, {
-    headers: { Accept: 'application/json' },
-  })
-  if (!res.ok) {
-    let detail = 'Не удалось загрузить страницу'
-    try {
-      const body = await res.json()
-      if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : detail
-    } catch {
-      /* ignore */
-    }
-    throw new Error(detail)
-  }
-  return (await res.json()) as PortalMetaResponse
+  return publicFetchJson<PortalMetaResponse>(
+    `/public/portal/${encodeURIComponent(token)}`,
+    { headers: { Accept: 'application/json' } },
+    'Не удалось загрузить страницу',
+  )
 }
 
 export async function redeemPublicPortalCode(token: string, code: string) {
-  const { apiBase } = await import('../lib/panelBase')
-  const res = await fetch(`${apiBase}/public/portal/${encodeURIComponent(token)}/redeem`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
+  return publicFetchJson<PortalRedeemResponse>(
+    `/public/portal/${encodeURIComponent(token)}/redeem`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code }),
     },
-    body: JSON.stringify({ code }),
-  })
-  if (!res.ok) {
-    let detail = 'Не удалось активировать ключ'
-    try {
-      const body = await res.json()
-      if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : detail
-    } catch {
-      /* ignore */
-    }
-    throw new Error(detail)
-  }
-  return (await res.json()) as PortalRedeemResponse
+    'Не удалось активировать ключ',
+  )
 }
 
 /** Скрыть баннер портала (Stage 4) — уведомление о массовой операции с серверами. */
 export async function dismissPublicPortalBanner(token: string) {
-  const { apiBase } = await import('../lib/panelBase')
-  const res = await fetch(`${apiBase}/public/portal/${encodeURIComponent(token)}/banner/dismiss`, {
-    method: 'POST',
-    headers: { Accept: 'application/json' },
-  })
+  const res = await publicFetch(
+    `/public/portal/${encodeURIComponent(token)}/banner/dismiss`,
+    { method: 'POST', headers: { Accept: 'application/json' } },
+  )
   if (!res.ok) {
     throw new Error('Не удалось скрыть уведомление')
   }
+}
+
+interface PortalAppLinksState {
+  /** Переопределения админа (пустая ячейка = официальная ссылка). */
+  links: PortalAppLinks
+  /** Официальные ссылки для плейсхолдеров карточки настроек. */
+  defaults: PortalAppLinks
+  warnings: string[]
+}
+
+export async function getPortalAppLinks() {
+  return apiFetch<PortalAppLinksState>('/portal/app-links')
+}
+
+export async function updatePortalAppLinks(links: PortalAppLinks) {
+  return apiFetch<PortalAppLinksState>('/portal/app-links', {
+    method: 'PUT',
+    body: JSON.stringify({ links }),
+  })
 }

@@ -1,10 +1,12 @@
+import type { CSSProperties } from 'react'
 import { Search, X } from 'lucide-react'
 import { Input } from '@/components/ui/input'
+import { PROTOCOL_ORDER, protocolKey, protocolLabel, type Protocol } from '@/lib/vpnTypes'
 import { cn } from '@/lib/utils'
 import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
 import { isVpnTypeEnabled } from '@/tg-mini/lib/vpnVisibility'
 
-export type ProtocolFilter = 'all' | 'openvpn' | 'wireguard' | 'amneziawg2' | 'amneziawg3'
+export type ProtocolFilter = 'all' | Protocol
 
 type ProtocolCounts = Partial<Record<ProtocolFilter, number>>
 
@@ -17,15 +19,11 @@ interface MiniListToolbarProps {
   protocolCounts?: ProtocolCounts
   /** When set, only these protocol chips are shown (plus any implied by counts). */
   protocolOptions?: ProtocolFilter[]
-  className?: string
 }
 
 const PROTOCOL_OPTIONS: Array<{ value: ProtocolFilter; label: string }> = [
   { value: 'all', label: 'Все' },
-  { value: 'openvpn', label: 'OpenVPN' },
-  { value: 'wireguard', label: 'WG/AWG 1.5' },
-  { value: 'amneziawg2', label: 'AWG 2' },
-  { value: 'amneziawg3', label: 'AWG 3' },
+  ...PROTOCOL_ORDER.map((protocol) => ({ value: protocol, label: protocolLabel(protocol) })),
 ]
 
 export function matchesSearchQuery(value: string, query: string): boolean {
@@ -36,7 +34,9 @@ export function matchesSearchQuery(value: string, query: string): boolean {
 
 export function matchesProtocolFilter(vpnType: string, filter: ProtocolFilter): boolean {
   if (filter === 'all') return true
-  return vpnType === filter
+  const key = protocolKey(vpnType)
+  // AmneziaWG 1.5 — та же категория WG/AWG 1.5, что и WireGuard.
+  return key === filter || (filter === 'wireguard' && key === 'amneziawg')
 }
 
 export default function MiniListToolbar({
@@ -47,17 +47,16 @@ export default function MiniListToolbar({
   onProtocolChange,
   protocolCounts,
   protocolOptions,
-  className,
 }: MiniListToolbarProps) {
   const { features } = useTgAuth()
   const showProtocol = protocol != null && onProtocolChange != null
   const options = PROTOCOL_OPTIONS.filter(
     (option) =>
-      isVpnTypeEnabled(option.value, features) && (protocolOptions == null || protocolOptions.includes(option.value)),
+      (option.value === 'all' || isVpnTypeEnabled(option.value, features)) && (protocolOptions == null || protocolOptions.includes(option.value)),
   )
 
   return (
-    <div className={cn('tg-mini-list-toolbar', className)}>
+    <div className="tg-mini-list-toolbar">
       <div className="tg-mini-search-wrap">
         <Search size={15} className="tg-mini-search-icon" aria-hidden />
         <Input
@@ -80,7 +79,13 @@ export default function MiniListToolbar({
       </div>
 
       {showProtocol && options.length > 1 && (
-        <div className="tg-mini-segmented" role="tablist" aria-label="Фильтр протокола">
+        <div
+          className="tg-mini-segmented"
+          role="tablist"
+          aria-label="Фильтр протокола"
+          data-cols={options.length}
+          style={{ '--tg-mini-segment-cols': options.length } as CSSProperties}
+        >
           {options.map((option) => {
             const count = protocolCounts?.[option.value]
             const active = protocol === option.value

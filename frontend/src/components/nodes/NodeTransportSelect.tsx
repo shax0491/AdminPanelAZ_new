@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
+import { Settings } from 'lucide-react'
 import { listNodeTransports } from '@/api/nodes'
+import { Button } from '@/components/ui/button'
 import {
   Select,
   SelectContent,
@@ -9,6 +11,7 @@ import {
 } from '@/components/ui/select'
 import { cn } from '@/lib/utils'
 import type { Node, NodeTransportId, NodeTransportOption } from '@/types'
+import { nodeTransportId } from './nodeHelpers'
 
 const DEFAULT_ITEMS: NodeTransportOption[] = [
   { id: 'http', label: 'HTTP', available: true },
@@ -16,51 +19,60 @@ const DEFAULT_ITEMS: NodeTransportOption[] = [
   { id: 'ssh', label: 'SSH tunnel', available: false },
 ]
 
-function resolveTransport(node: Node): NodeTransportId {
-  const raw = (node.transport || (node.mtls_enabled ? 'mtls' : 'http')).toLowerCase()
-  if (raw === 'mtls' || raw === 'ssh') return raw
-  return 'http'
+let transportsRequest: Promise<NodeTransportOption[]> | null = null
+
+/** Один запрос на все карточки узлов: селектов на странице столько же, сколько узлов. */
+function loadTransports(): Promise<NodeTransportOption[]> {
+  if (!transportsRequest) {
+    transportsRequest = listNodeTransports()
+      .then((res) =>
+        Array.isArray(res.items) && res.items.length > 0 ? res.items : DEFAULT_ITEMS,
+      )
+      .catch(() => DEFAULT_ITEMS)
+      .finally(() => {
+        transportsRequest = null
+      })
+  }
+  return transportsRequest
 }
 
 type NodeTransportSelectProps = {
   node: Node
   compact?: boolean
-  disabled?: boolean
   onChange: (transport: NodeTransportId) => void
+  onConfigureSsh?: () => void
 }
 
 export default function NodeTransportSelect({
   node,
   compact = false,
-  disabled = false,
   onChange,
+  onConfigureSsh,
 }: NodeTransportSelectProps) {
   const [items, setItems] = useState<NodeTransportOption[]>(DEFAULT_ITEMS)
-  const current = resolveTransport(node)
+  const current = nodeTransportId(node)
   const currentFallback = DEFAULT_ITEMS.find((item) => item.id === current)
   const allItems = items.some((item) => item.id === current) || !currentFallback ? items : [...items, currentFallback]
   const visibleItems = allItems.filter((item) => item.available || item.id === current)
 
   useEffect(() => {
     let cancelled = false
-    listNodeTransports()
-      .then((res) => {
-        if (!cancelled && Array.isArray(res.items) && res.items.length > 0) {
-          setItems(res.items)
-        }
+    loadTransports()
+      .then((items) => {
+        if (!cancelled) setItems(items)
       })
       .catch(() => {
-        /* keep defaults */
+        // keep defaults
       })
     return () => {
       cancelled = true
     }
   }, [])
 
-  return (
+  const select = (
     <Select
       value={current}
-      disabled={disabled || node.is_local}
+      disabled={node.is_local}
       onValueChange={(value) => {
         const next = value as NodeTransportId
         const opt = items.find((i) => i.id === next)
@@ -90,4 +102,26 @@ export default function NodeTransportSelect({
       </SelectContent>
     </Select>
   )
+
+  if (current === 'ssh' && onConfigureSsh && !node.is_local) {
+    return (
+      <div className="inline-flex items-center gap-1">
+        {select}
+        <Button
+          type="button"
+          variant="outline"
+          size={compact ? 'icon' : 'sm'}
+          className={compact ? 'h-8 w-8' : 'h-9'}
+          title="Настроить SSH"
+          aria-label="Настроить SSH"
+          onClick={onConfigureSsh}
+        >
+          <Settings size={14} />
+          {!compact && 'Настроить SSH'}
+        </Button>
+      </div>
+    )
+  }
+
+  return select
 }

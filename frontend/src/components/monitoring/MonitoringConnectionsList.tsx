@@ -5,9 +5,11 @@ import {
   ArrowDownToLine,
   ArrowUp,
   ArrowUpFromLine,
+  ChevronDown,
   Clock,
   Laptop,
   MapPin,
+  MoreHorizontal,
   Unplug,
 } from 'lucide-react'
 import { formatBytes } from '@/lib/trafficFormat'
@@ -19,6 +21,7 @@ import {
 import EmptyState from '@/components/ui/EmptyState'
 import ResponsiveDataView from '@/components/shared/ResponsiveDataView'
 import { Badge } from '@/components/ui/badge'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -38,16 +41,16 @@ import {
 import { formatDateTime, parseTimestamp } from '@/lib/datetime'
 import { formatBitrate, formatDurationShort, sessionDurationSeconds } from '@/lib/formatTraffic'
 import { formatHaBadgeLabel, haBadgeTitle } from '@/lib/haBadgeLabel'
-import { formatProxyViaBadgeLabel } from '@/lib/proxyViaBadgeLabel'
 import { COL_CONNECTED_SINCE, COL_HANDSHAKE, COL_VPN_IP } from '@/lib/uiLabels'
 import { cn } from '@/lib/utils'
 import type { HaNodePresence, OpenVpnClient, VpnConfigHaInfo, WireGuardPeer } from '@/types'
-import type { NocSortKey } from '@/components/noc/NocConnectionFilters'
+import type { NocSortDir, NocSortKey } from '@/components/noc/NocConnectionFilters'
+import { NOC_SORT_LABELS } from '@/components/noc/NocConnectionFilters'
 
 const PAGE_SIZE = 25
 
 type SortKey = NocSortKey
-type SortDir = 'asc' | 'desc'
+type SortDir = NocSortDir
 
 export type MonitoringConnectionProtocol = 'openvpn' | 'wireguard' | 'amneziawg2' | 'amneziawg3'
 
@@ -86,13 +89,6 @@ export type MonitoringConnectionRow = {
   nodeId?: number | null
 }
 
-function protocolLabel(protocol: MonitoringConnectionProtocol) {
-  if (protocol === 'openvpn') return 'OpenVPN'
-  if (protocol === 'amneziawg2') return 'AWG 2'
-  if (protocol === 'amneziawg3') return 'AWG 3'
-  return 'WireGuard'
-}
-
 /** AEAD ciphers are the only ones OpenVPN 2.7 should negotiate; others are a warning. */
 function isAeadCipher(cipher: string) {
   return /^(AES-\d+-GCM|CHACHA20-POLY1305)/i.test(cipher.trim())
@@ -103,6 +99,7 @@ export type DeviceDisconnectTarget = {
   clientId: string
   nodeId?: number | null
   clientName: string
+  address?: string
 }
 
 /** Блокировка действует на клиента целиком (banned_clients по common name), не на устройство. */
@@ -124,11 +121,16 @@ function DeviceDisconnectMenu({
           type="button"
           variant={labeled ? 'outline' : 'ghost'}
           size="sm"
-          className={labeled ? 'gap-1.5' : undefined}
-          title={`Отключить устройство (Client ID ${target.clientId})`}
+          className={labeled ? 'gap-1.5 max-md:min-h-[44px]' : undefined}
+          title={`Отключить устройство${target.address ? ` (${target.address})` : ` (Client ID ${target.clientId})`}`}
         >
           <Laptop size={14} />
-          {labeled ? 'Устройство' : null}
+          {labeled ? (
+            <>
+              Отключить устройство
+              <ChevronDown size={12} aria-hidden />
+            </>
+          ) : null}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
@@ -144,10 +146,70 @@ function DeviceDisconnectMenu({
   )
 }
 
-function protocolBadgeVariant(protocol: MonitoringConnectionProtocol): 'default' | 'secondary' | 'outline' {
-  if (protocol === 'openvpn') return 'default'
-  if (protocol === 'amneziawg2' || protocol === 'amneziawg3') return 'outline'
-  return 'secondary'
+function ConnectionRowActions({
+  row,
+  onDisconnectOpenVpn,
+  onDisconnectDevice,
+}: {
+  row: MonitoringConnectionRow
+  onDisconnectOpenVpn?: (clientName: string, nodeId?: number | null) => void
+  onDisconnectDevice?: (target: DeviceDisconnectTarget, blockMinutes?: number) => void
+}) {
+  if (row.protocol !== 'openvpn') return null
+  const deviceTarget: DeviceDisconnectTarget | null =
+    row.clientId && row.profile
+      ? {
+          profile: row.profile,
+          clientId: row.clientId,
+          nodeId: row.nodeId,
+          clientName: row.clientName,
+          address: row.address,
+        }
+      : null
+
+  if ((!deviceTarget || !onDisconnectDevice) && !onDisconnectOpenVpn) return null
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-8 w-8 p-0"
+          aria-label="Действия с подключением"
+        >
+          <MoreHorizontal size={16} />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {deviceTarget && onDisconnectDevice && (
+          <>
+            <DropdownMenuItem onSelect={() => onDisconnectDevice(deviceTarget)}>
+              <Laptop size={14} /> Отключить устройство
+            </DropdownMenuItem>
+            {DEVICE_BLOCK_MINUTES.map((minutes) => (
+              <DropdownMenuItem
+                key={minutes}
+                onSelect={() => onDisconnectDevice(deviceTarget, minutes)}
+              >
+                <Laptop size={14} /> Отключить устройство и заблокировать на {minutes} мин
+              </DropdownMenuItem>
+            ))}
+          </>
+        )}
+        {deviceTarget && onDisconnectDevice && onDisconnectOpenVpn && <DropdownMenuSeparator />}
+        {onDisconnectOpenVpn && (
+          <DropdownMenuItem
+            className="text-destructive focus:text-destructive"
+            onSelect={() => onDisconnectOpenVpn(row.clientName, row.nodeId)}
+          >
+            <Unplug size={14} /> Отключить все устройства клиента
+          </DropdownMenuItem>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
 }
 
 function parseTime(value?: string | null): number {
@@ -178,7 +240,7 @@ function pushWireGuardStyleRows(
 ) {
   for (const peer of peers) {
     const online = options.isOnline(peer)
-    const key = `${options.keyPrefix}-${peer.ha?.sync_group_id ?? peer.active_node_id ?? peer.node_id ?? 'node'}-${peer.interface}-${peer.public_key}`
+    const key = `${options.keyPrefix}-${peer.active_node_id ?? peer.node_id ?? peer.ha?.sync_group_id ?? 'node'}-${peer.interface}-${peer.public_key}`
     const rate = options.rates?.get(key)
     rows.push({
       key,
@@ -232,7 +294,7 @@ export function buildMonitoringConnectionRows(
 
   if (options.showOpenVpn) {
     for (const client of openvpnClients) {
-      const key = `ovpn-${client.ha?.sync_group_id ?? client.active_node_id ?? client.node_id ?? 'node'}-${client.common_name}-${client.real_address}`
+      const key = `ovpn-${client.active_node_id ?? client.node_id ?? client.ha?.sync_group_id ?? 'node'}-${client.common_name}-${client.real_address}`
       const rate = rates?.get(key)
       rows.push({
         key,
@@ -307,7 +369,6 @@ type AddressBlockProps = {
   geoLabel: string | null
   viaProxy?: boolean
   proxyResolved?: boolean
-  size?: 'sm' | 'md'
 }
 
 function AddressBlock({
@@ -315,14 +376,13 @@ function AddressBlock({
   geoLabel,
   viaProxy,
   proxyResolved,
-  size = 'md',
 }: AddressBlockProps) {
   return (
     <div className="min-w-0">
       <div
         className={cn(
           'flex flex-wrap items-center gap-1.5 font-mono leading-snug text-foreground',
-          size === 'md' ? 'text-sm' : 'text-xs',
+          'text-sm',
         )}
       >
         <span>{address}</span>
@@ -336,7 +396,7 @@ function AddressBlock({
                 : 'Сессия через прокси-узел; домашний IP не восстановлен'
             }
           >
-            {formatProxyViaBadgeLabel(proxyResolved)}
+            {proxyResolved ? 'через прокси' : 'через прокси · IP не восстановлен'}
           </Badge>
         )}
       </div>
@@ -344,10 +404,10 @@ function AddressBlock({
         <div
           className={cn(
             'mt-1 inline-flex items-start gap-1.5 leading-snug text-foreground/75',
-            size === 'md' ? 'text-xs' : 'text-[11px]',
+            'text-xs',
           )}
         >
-          <MapPin size={size === 'md' ? 13 : 11} className="mt-0.5 shrink-0 opacity-80" />
+          <MapPin size={13} className="mt-0.5 shrink-0 opacity-80" />
           <span>{geoLabel}</span>
         </div>
       )}
@@ -359,7 +419,7 @@ function NodeCell({ row }: { row: MonitoringConnectionRow }) {
   const nodeLabel = row.activeNodeName || row.nodeName || '—'
   const haTitle =
     row.haNodes && row.haNodes.length
-      ? row.haNodes.map((n) => `${n.node_name}${n.online ? '' : ' (off)'}`).join(', ')
+      ? row.haNodes.map((n) => `${n.node_name}${n.online ? '' : ' (офлайн)'}`).join(', ')
       : row.ha
         ? haBadgeTitle(row.ha)
         : undefined
@@ -383,7 +443,7 @@ type MonitoringConnectionsListProps = {
   sortKey?: SortKey
   sortDir?: SortDir
   onSortChange?: (key: SortKey, dir: SortDir) => void
-  onDisconnectOpenVpn?: (clientName: string) => void
+  onDisconnectOpenVpn?: (clientName: string, nodeId?: number | null) => void
   onDisconnectDevice?: (target: DeviceDisconnectTarget, blockMinutes?: number) => void
 }
 
@@ -395,7 +455,7 @@ function ConnectionCard({
 }: {
   row: MonitoringConnectionRow
   showNodeColumn: boolean
-  onDisconnectOpenVpn?: (clientName: string) => void
+  onDisconnectOpenVpn?: (clientName: string, nodeId?: number | null) => void
   onDisconnectDevice?: (target: DeviceDisconnectTarget, blockMinutes?: number) => void
 }) {
   return (
@@ -408,7 +468,7 @@ function ConnectionCard({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 space-y-1">
           <Link
-            to={`/traffic?client=${encodeURIComponent(row.clientName)}`}
+            to={`/monitoring?tab=traffic&client=${encodeURIComponent(row.clientName)}`}
             className="truncate text-base font-semibold text-primary hover:underline"
           >
             {row.clientName}
@@ -417,9 +477,7 @@ function ConnectionCard({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {showNodeColumn && <NodeCell row={row} />}
-          <Badge variant={protocolBadgeVariant(row.protocol)} className="text-xs">
-            {protocolLabel(row.protocol)}
-          </Badge>
+          <ProtocolBadge protocol={row.protocol} />
           <Badge variant={row.online ? 'success' : 'secondary'} className="text-xs">
             {row.online ? 'Онлайн' : 'Офлайн'}
           </Badge>
@@ -476,6 +534,7 @@ function ConnectionCard({
                 clientId: row.clientId,
                 nodeId: row.nodeId,
                 clientName: row.clientName,
+                address: row.address,
               }}
               onDisconnect={onDisconnectDevice}
               labeled
@@ -486,11 +545,11 @@ function ConnectionCard({
               type="button"
               variant="outline"
               size="sm"
-              className="gap-1.5 text-destructive"
-              onClick={() => onDisconnectOpenVpn(row.clientName)}
+              className="gap-1.5 text-destructive max-md:min-h-[44px]"
+              onClick={() => onDisconnectOpenVpn(row.clientName, row.nodeId)}
             >
               <Unplug size={14} />
-              Отключить клиента
+              Отключить все устройства клиента
             </Button>
           )}
         </div>
@@ -519,7 +578,7 @@ function SortHeader({
       type="button"
       onClick={() => onSort(sortKey)}
       className={cn(
-        'inline-flex items-center gap-1 transition-colors hover:text-foreground',
+        'inline-flex w-full items-center gap-1 transition-colors hover:text-foreground',
         active ? 'text-foreground' : 'text-muted-foreground',
         className,
       )}
@@ -580,6 +639,8 @@ export default function MonitoringConnectionsList({
 
   const visibleRows = sortedRows.slice(0, visible)
   const hasMore = visibleRows.length < sortedRows.length
+  const ariaSort = (key: SortKey): 'ascending' | 'descending' | undefined =>
+    sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined
 
   if (rows.length === 0) {
     return (
@@ -594,36 +655,30 @@ export default function MonitoringConnectionsList({
 
   return (
     <>
-      <div className="mb-3 flex items-center justify-between gap-2 text-xs text-muted-foreground lg:hidden">
-        <span>
-          Показано {visibleRows.length} из {sortedRows.length}
-        </span>
-        <div className="inline-flex gap-1">
-          {(['traffic', 'rate', 'duration', 'time', 'client'] as SortKey[]).map((key) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => handleSort(key)}
-              className={cn(
-                'inline-flex items-center gap-1 rounded-md border px-2 py-1 transition-colors',
-                sortKey === key ? 'border-primary/40 bg-primary/5 text-foreground' : 'hover:text-foreground',
-              )}
-            >
-              {key === 'traffic'
-                ? 'Трафик'
-                : key === 'rate'
-                  ? 'Mbps'
-                  : key === 'duration'
-                    ? 'Время'
-                    : key === 'time'
-                      ? 'Активность'
-                      : 'Имя'}
-              {sortKey === key &&
-                (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
-            </button>
-          ))}
+      {!onSortChange && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground lg:hidden">
+          <span>
+            Показано {visibleRows.length} из {sortedRows.length}
+          </span>
+          <div className="flex flex-wrap gap-1">
+            {(['traffic', 'rate', 'duration', 'time', 'client'] as SortKey[]).map((key) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => handleSort(key)}
+                className={cn(
+                  'inline-flex min-h-[44px] items-center gap-1 rounded-md border px-2 py-1 transition-colors',
+                  sortKey === key ? 'border-primary/40 bg-primary/5 text-foreground' : 'hover:text-foreground',
+                )}
+              >
+                {NOC_SORT_LABELS[key]}
+                {sortKey === key &&
+                  (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       <ResponsiveDataView
         mobile={visibleRows.map((row) => (
@@ -636,32 +691,33 @@ export default function MonitoringConnectionsList({
           />
         ))}
         desktop={
-          <Table className="min-w-[1280px]">
-            <TableHeader>
+          <Table
+            className="w-full table-fixed"
+            containerClassName="max-h-[70vh] overflow-auto rounded-xl border"
+            caption="Активные VPN-подключения"
+          >
+            <TableHeader className="sticky top-0 z-10 bg-card">
               <TableRow className="hover:bg-transparent">
-                <TableHead className="w-[120px] text-xs uppercase tracking-wide">Протокол</TableHead>
-                {showNodeColumn && <TableHead className="min-w-[120px]">Узел</TableHead>}
-                <TableHead className="min-w-[160px]">
-                  <SortHeader label="Клиент" sortKey="client" active={sortKey === 'client'} dir={sortDir} onSort={handleSort} />
+                <TableHead className="w-[86px] text-xs uppercase tracking-wide">Протокол</TableHead>
+                {showNodeColumn && <TableHead className="w-[90px]">Узел</TableHead>}
+                <TableHead className="w-[140px] xl:w-[200px]" aria-sort={ariaSort('client')}>
+                  <SortHeader label={NOC_SORT_LABELS.client} sortKey="client" active={sortKey === 'client'} dir={sortDir} onSort={handleSort} />
                 </TableHead>
-                <TableHead className="min-w-[240px]">Адрес / локация</TableHead>
-                <TableHead className="min-w-[140px]">{COL_VPN_IP}</TableHead>
-                <TableHead className="min-w-[110px]">Шифр</TableHead>
-                <TableHead className="min-w-[110px] text-right">
-                  <SortHeader label="RX" sortKey="traffic" active={sortKey === 'traffic'} dir={sortDir} onSort={handleSort} className="justify-end" />
+                <TableHead className="w-[140px]">Адрес / локация</TableHead>
+                <TableHead className="w-[90px]">{COL_VPN_IP}</TableHead>
+                <TableHead className="w-[120px] text-right" aria-sort={ariaSort('traffic')}>
+                  <SortHeader label={NOC_SORT_LABELS.traffic} sortKey="traffic" active={sortKey === 'traffic'} dir={sortDir} onSort={handleSort} className="justify-end" />
                 </TableHead>
-                <TableHead className="min-w-[110px] text-right">TX</TableHead>
-                <TableHead className="min-w-[100px] text-right">
-                  <SortHeader label="↓ Mbps" sortKey="rate" active={sortKey === 'rate'} dir={sortDir} onSort={handleSort} className="justify-end" />
+                <TableHead className="w-[110px] text-right" aria-sort={ariaSort('rate')}>
+                  <SortHeader label={NOC_SORT_LABELS.rate} sortKey="rate" active={sortKey === 'rate'} dir={sortDir} onSort={handleSort} className="justify-end" />
                 </TableHead>
-                <TableHead className="min-w-[100px] text-right">↑ Mbps</TableHead>
-                <TableHead className="min-w-[100px]">
-                  <SortHeader label="Длительность" sortKey="duration" active={sortKey === 'duration'} dir={sortDir} onSort={handleSort} />
+                <TableHead className="w-[84px]" aria-sort={ariaSort('duration')}>
+                  <SortHeader label={NOC_SORT_LABELS.duration} sortKey="duration" active={sortKey === 'duration'} dir={sortDir} onSort={handleSort} />
                 </TableHead>
-                <TableHead className="min-w-[160px]">
-                  <SortHeader label="Активность" sortKey="time" active={sortKey === 'time'} dir={sortDir} onSort={handleSort} />
+                <TableHead className="w-[120px]" aria-sort={ariaSort('time')}>
+                  <SortHeader label={NOC_SORT_LABELS.time} sortKey="time" active={sortKey === 'time'} dir={sortDir} onSort={handleSort} />
                 </TableHead>
-                <TableHead className="w-[100px]" />
+                <TableHead className="w-[52px]"><span className="sr-only">Действия</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -670,16 +726,14 @@ export default function MonitoringConnectionsList({
                   key={row.key}
                   className={cn(
                     'align-top',
-                    row.online && row.protocol === 'wireguard' && 'bg-emerald-500/5',
-                    row.online && row.protocol === 'amneziawg2' && 'bg-amber-500/5',
+                    row.online && row.protocol === 'wireguard' && 'monitoring-row-wg',
+                    row.online && row.protocol === 'amneziawg2' && 'monitoring-row-awg2',
                     row.online && row.protocol === 'amneziawg3' && 'bg-violet-500/5',
                   )}
                 >
                   <TableCell>
                     <div className="flex flex-col gap-1.5">
-                      <Badge variant={protocolBadgeVariant(row.protocol)} className="w-fit text-xs">
-                        {protocolLabel(row.protocol)}
-                      </Badge>
+                      <ProtocolBadge protocol={row.protocol} />
                       <Badge variant={row.online ? 'success' : 'secondary'} className="w-fit text-xs">
                         {row.online ? 'Онлайн' : 'Офлайн'}
                       </Badge>
@@ -691,21 +745,33 @@ export default function MonitoringConnectionsList({
                     </TableCell>
                   )}
                   <TableCell>
-                    <div className="space-y-1">
+                    <div className="min-w-0 space-y-1">
                       <Link
-                        to={`/traffic?client=${encodeURIComponent(row.clientName)}`}
-                        className="text-sm font-semibold text-primary hover:underline"
+                        to={`/monitoring?tab=traffic&client=${encodeURIComponent(row.clientName)}`}
+                        className="block truncate text-sm font-semibold text-primary hover:underline lg:whitespace-normal lg:overflow-visible lg:break-words"
+                        title={row.clientName}
                       >
                         {row.clientName}
                       </Link>
-                      {row.interfaceName && (
-                        <p className="font-mono text-xs text-muted-foreground">{row.interfaceName}</p>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {row.interfaceName && (
+                          <span className="font-mono text-xs text-muted-foreground">{row.interfaceName}</span>
+                        )}
+                        {row.cipher && (
+                          <Badge
+                            variant={isAeadCipher(row.cipher) ? 'secondary' : 'destructive'}
+                            className="w-fit font-mono text-[10px]"
+                            title={isAeadCipher(row.cipher) ? row.cipher : `${row.cipher} — не AEAD`}
+                          >
+                            {row.cipher}
+                          </Badge>
+                        )}
+                      </div>
                       {(row.clientId || row.peerId) && (
                         <p className="font-mono text-[11px] text-muted-foreground">
-                          {row.clientId ? `CID ${row.clientId}` : ''}
+                          {row.clientId ? `ID клиента ${row.clientId}` : ''}
                           {row.clientId && row.peerId ? ' · ' : ''}
-                          {row.peerId ? `peer ${row.peerId}` : ''}
+                          {row.peerId ? `пир ${row.peerId}` : ''}
                         </p>
                       )}
                     </div>
@@ -719,36 +785,19 @@ export default function MonitoringConnectionsList({
                     />
                   </TableCell>
                   <TableCell className="font-mono text-sm">{row.vpnIp}</TableCell>
-                  <TableCell>
-                    {row.cipher ? (
-                      <Badge
-                        variant={isAeadCipher(row.cipher) ? 'secondary' : 'destructive'}
-                        className="w-fit font-mono text-[10px]"
-                        title={isAeadCipher(row.cipher) ? row.cipher : `${row.cipher} — не AEAD`}
-                      >
-                        {row.cipher}
-                      </Badge>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
-                  </TableCell>
                   <TableCell className="text-right font-mono text-sm tabular-nums">
-                    <span className="inline-flex items-center justify-end gap-1">
+                    <div className="flex items-center justify-end gap-1">
                       <ArrowDownToLine size={13} className="text-primary" />
                       {formatBytes(row.rx)}
-                    </span>
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-sm tabular-nums">
-                    <span className="inline-flex items-center justify-end gap-1">
+                    </div>
+                    <div className="mt-0.5 flex items-center justify-end gap-1">
                       <ArrowUpFromLine size={13} className="text-amber-500" />
                       {formatBytes(row.tx)}
-                    </span>
+                    </div>
                   </TableCell>
                   <TableCell className="text-right font-mono text-sm tabular-nums">
-                    {formatBitrate(row.rxBps, { pending: row.ratePending })}
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-sm tabular-nums">
-                    {formatBitrate(row.txBps, { pending: row.ratePending })}
+                    <div>↓ {formatBitrate(row.rxBps, { pending: row.ratePending })}</div>
+                    <div className="mt-0.5">↑ {formatBitrate(row.txBps, { pending: row.ratePending })}</div>
                   </TableCell>
                   <TableCell className="text-sm tabular-nums">{formatDurationShort(row.durationSec)}</TableCell>
                   <TableCell className="text-sm text-muted-foreground">
@@ -758,33 +807,11 @@ export default function MonitoringConnectionsList({
                     </span>
                   </TableCell>
                   <TableCell>
-                    {row.protocol === 'openvpn' && ((row.clientId && row.profile && onDisconnectDevice) || onDisconnectOpenVpn) ? (
-                      <div className="flex items-center gap-1">
-                        {row.clientId && row.profile && onDisconnectDevice && (
-                          <DeviceDisconnectMenu
-                            target={{
-                              profile: row.profile,
-                              clientId: row.clientId,
-                              nodeId: row.nodeId,
-                              clientName: row.clientName,
-                            }}
-                            onDisconnect={onDisconnectDevice}
-                          />
-                        )}
-                        {onDisconnectOpenVpn && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="gap-1 text-destructive"
-                            onClick={() => onDisconnectOpenVpn(row.clientName)}
-                            title="Отключить клиента полностью (все устройства)"
-                          >
-                            <Unplug size={14} />
-                          </Button>
-                        )}
-                      </div>
-                    ) : null}
+                    <ConnectionRowActions
+                      row={row}
+                      onDisconnectOpenVpn={onDisconnectOpenVpn}
+                      onDisconnectDevice={onDisconnectDevice}
+                    />
                   </TableCell>
                 </TableRow>
               ))}
@@ -792,7 +819,6 @@ export default function MonitoringConnectionsList({
           </Table>
         }
         mobileClassName="space-y-3"
-        desktopClassName="overflow-x-auto rounded-xl border"
       />
 
       {hasMore && (

@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import MiniPageHeader from '@/tg-mini/components/MiniPageHeader'
-import { getTgMtproxyStatus } from '@/tg-mini/api'
+import { getTgMtproxyStatus } from '@/tg-mini/adminApi'
 import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
 import type { TgMiniMtproxyNode } from '@/types'
 

@@ -7,6 +7,7 @@ import {
   wgSetTrafficLimit,
 } from '@/api/vpnAccess'
 import type { VpnType } from '@/types'
+import { protocolLabel } from '@/lib/vpnTypes'
 
 const PROFILE_VPN_ORDER: VpnType[] = ['openvpn', 'wireguard', 'amneziawg2']
 
@@ -90,13 +91,7 @@ export async function clearProfileTrafficLimits(
 }
 
 export function formatProfileProtocols(protocols: Iterable<VpnType>): string {
-  const labels: Record<VpnType, string> = {
-    openvpn: 'OpenVPN',
-    wireguard: 'WireGuard',
-    amneziawg2: 'AmneziaWG 2',
-    amneziawg3: 'AmneziaWG 3',
-  }
   return orderedProfileProtocols(protocols)
-    .map((protocol) => labels[protocol])
+    .map(protocolLabel)
     .join(', ')
 }

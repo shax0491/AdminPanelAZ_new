@@ -1,10 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError } from '@/api/client'
 import { isDocumentHidden } from '@/hooks/useIntervalWhenVisible'
+import { setActiveTimeZone } from '@/lib/datetime'
 import { applyThemeClass, normalizeTheme } from '@/lib/theme'
+import { getFeatureModules } from '@/api/settings'
 import {
   clearTgToken,
-  getTgFeatureModules,
   getTgSettings,
   getTgToken,
   refreshTgSessionFromInitData,
@@ -26,8 +27,6 @@ interface TgAuthContextValue {
   featuresReady: boolean
   isAdmin: boolean
   retryAuth: () => Promise<void>
-  refreshSettings: () => Promise<void>
-  refreshFeatures: () => Promise<void>
 }
 
 const TgAuthContext = createContext<TgAuthContextValue | null>(null)
@@ -45,6 +44,7 @@ export function TgAuthProvider({ children }: { children: ReactNode }) {
     const data = await getTgSettings({ retry: opts?.retry ?? true })
     setSettings(data)
     applyThemeClass(normalizeTheme(data.theme))
+    if (data.timezone) setActiveTimeZone(data.timezone)
     return data
   }, [])
 
@@ -62,7 +62,7 @@ export function TgAuthProvider({ children }: { children: ReactNode }) {
     let scheduledRetry = false
 
     try {
-      const data = await getTgFeatureModules()
+      const data = await getFeatureModules()
       setFeatures(data.features || {})
     } catch {
       if (opts?.allowRetry !== false) {
@@ -153,10 +153,6 @@ export function TgAuthProvider({ children }: { children: ReactNode }) {
     clearFeatureRetry()
   }, [clearFeatureRetry])
 
-  const refreshSettings = useCallback(async () => {
-    await loadSettings()
-  }, [loadSettings])
-
   const value = useMemo(
     () => ({
       status,
@@ -166,10 +162,8 @@ export function TgAuthProvider({ children }: { children: ReactNode }) {
       featuresReady,
       isAdmin: settings?.role === 'admin',
       retryAuth: authenticate,
-      refreshSettings,
-      refreshFeatures,
     }),
-    [authenticate, error, features, featuresReady, refreshFeatures, refreshSettings, settings, status],
+    [authenticate, error, features, featuresReady, settings, status],
   )
 
   return <TgAuthContext.Provider value={value}>{children}</TgAuthContext.Provider>

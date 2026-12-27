@@ -6,9 +6,8 @@ import type {
   BulkNodesRequest,
   BulkUsersRequest,
   BulkUsersResult,
-  PresetCreate,
+  PresetBase,
   PresetResponse,
-  PresetUpdate,
   RejectRequest,
   TelegramLinkCodeResponse,
   User,
@@ -17,24 +16,35 @@ import type {
   UserHistoryEntry,
   UserProvisionedCreate,
   UserProvisionedResponse,
-  UserProvisioningApply,
   UserProvisioningCard,
   UserProvisioningUpdate,
+  UserProvisionSummary,
+  UserRole,
   UserStatsResponse,
+  UserUpdatePayload,
 } from '../types'
 
-export interface UserProvisionSummary {
-  id: number
+export async function getUsers(options?: { includeDeleting?: boolean }) {
+  const qs = options?.includeDeleting ? '?include_deleting=true' : ''
+  return apiFetch<User[]>(`/users${qs}`)
+}
+
+export async function createUser(data: {
   username: string
-  role: string
-  client_base_name: string | null
-  plan_config_indexes: number[] | null
-  desired_protocols: string[] | null
-  panel_login_enabled: boolean
-  provision_state: string
-  access_until: string | null
-  node_ids: number[]
-  config_quota: number | null
+  password: string
+  role: UserRole
+}) {
+  return apiFetch<User>('/users', {
+    method: 'POST',
+    body: JSON.stringify({ ...data, theme: 'dark', is_active: true }),
+  })
+}
+
+export async function updateUser(id: number, data: UserUpdatePayload) {
+  return apiFetch<User>(`/users/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  })
 }
 
 /** POST /users/provisioned — создать абонента с планом и поставить задачу применения. */
@@ -62,14 +72,6 @@ export async function getProvisioning(userId: number) {
 export async function updateProvisioning(userId: number, data: UserProvisioningUpdate) {
   return apiFetch<UserProvisionedResponse>(`/users/${userId}/provisioning`, {
     method: 'PUT',
-    body: JSON.stringify(data),
-  })
-}
-
-/** POST /users/{id}/provisioning/apply — применить/повторить план. */
-export async function applyProvisioning(userId: number, data: UserProvisioningApply) {
-  return apiFetch<{ task_id: string }>(`/users/${userId}/provisioning/apply`, {
-    method: 'POST',
     body: JSON.stringify(data),
   })
 }
@@ -115,25 +117,7 @@ export async function downloadUserConfigFile(userId: number, configId: number, p
   )
 }
 
-export async function qrUserConfigFile(userId: number, configId: number, path: string) {
-  return apiFetchResponse(`/users/${userId}/configs/${configId}/qr?path=${encodeURIComponent(path)}`)
-}
-
-export type UserQrContentMode = 'profile' | 'download-link'
-
-export async function fetchUserConfigQrBlob(
-  userId: number,
-  configId: number,
-  path: string,
-): Promise<{ blob: Blob; contentMode: UserQrContentMode; downloadUrl?: string }> {
-  const response = await qrUserConfigFile(userId, configId, path)
-  const contentMode: UserQrContentMode =
-    response.headers.get('X-Qr-Content') === 'download-link' ? 'download-link' : 'profile'
-  const downloadUrl = response.headers.get('X-Qr-Download-Url') ?? undefined
-  return { blob: await response.blob(), contentMode, downloadUrl }
-}
-
-export interface ConfigAccessOp {
+interface ConfigAccessOp {
   op: 'block_temp' | 'block_perm' | 'unblock'
   days?: number
 }
@@ -213,37 +197,30 @@ export async function createUserTelegramLinkCode(userId: number) {
 
 /* ------------------------- удаление пользователя ------------------------- */
 
-export async function deleteProvisionedUser(userId: number) {
-  return apiFetch<{ message: string }>(`/users/${userId}`, { method: 'DELETE' })
+export async function deleteProvisionedUser(userId: number, deleteConfigs = true) {
+  const qs = deleteConfigs ? '' : '?delete_configs=false'
+  return apiFetch<{ message: string; task_id?: string | null }>(`/users/${userId}${qs}`, {
+    method: 'DELETE',
+  })
 }
 
 /* ------------------------- пресеты предоставления доступа ------------------------- */
-
-export interface PresetSummary {
-  id: number
-  name: string
-  node_ids: number[]
-  protocols: string[]
-  config_count: number
-  config_quota: number | null
-  traffic_limit_bytes: number | null
-  access_days: number | null
-  is_default: boolean
-  created_at: string
-}
 
 /** GET /users/presets — список шаблонов (только если модуль включён). */
 export async function listPresets() {
   return apiFetch<PresetResponse[]>('/users/presets')
 }
 
-/** POST /users/presets — создать шаблон. */
-export async function createPreset(data: PresetCreate) {
-  return apiFetch<PresetResponse>('/users/presets', { method: 'POST', body: JSON.stringify(data) })
+/** POST /users/presets — создать шаблон (is_default снимается с остальных). */
+export async function createPreset(data: PresetBase) {
+  return apiFetch<PresetResponse>('/users/presets', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  })
 }
 
-/** PUT /users/presets/{id} — обновить шаблон. */
-export async function updatePreset(presetId: number, data: PresetUpdate) {
+/** PUT /users/presets/{id} — обновить шаблон (передаются только заполненные поля). */
+export async function updatePreset(presetId: number, data: Partial<PresetBase>) {
   return apiFetch<PresetResponse>(`/users/presets/${presetId}`, {
     method: 'PUT',
     body: JSON.stringify(data),
@@ -343,7 +320,7 @@ export async function getUserHistory(userId: number, limit = 50) {
 
 /* ------------------- Массовое уведомление в Telegram (D5) ------------------- */
 
-export interface BulkNotifyPayload {
+interface BulkNotifyPayload {
   user_ids: number[]
   text: string
 }

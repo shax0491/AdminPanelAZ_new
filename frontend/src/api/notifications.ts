@@ -4,13 +4,13 @@ import { openTicketEventSource, type StreamHandle } from './streamTicket'
 export type NotificationCategory = 'requests' | 'security' | 'nodes' | 'services' | 'tasks'
 export type NotificationLevel = 'info' | 'warning' | 'error'
 
-export interface NotificationState {
+interface NotificationState {
   read: boolean
   hidden: boolean
   snoozed_until: string | null
 }
 
-export interface NotificationDetailsEntry {
+interface NotificationDetailsEntry {
   label: string
   value: string
 }
@@ -28,7 +28,7 @@ export interface NotificationItem {
   state: NotificationState
 }
 
-export interface NotificationCategoryCount {
+interface NotificationCategoryCount {
   total: number
   unread: number
 }
@@ -41,14 +41,14 @@ export interface NotificationCounts {
   by_category: Record<string, NotificationCategoryCount>
 }
 
-export interface NotificationsResponse {
+interface NotificationsResponse {
   items: NotificationItem[]
   unread_count: number
   pending_requests_count: number
   counts: NotificationCounts
 }
 
-export interface NotificationPreferences {
+interface NotificationPreferences {
   categories: Record<NotificationCategory, boolean>
 }
 
@@ -77,16 +77,7 @@ export async function fetchNotificationPreferences(): Promise<NotificationPrefer
   return apiFetch<NotificationPreferences>('/notifications/preferences')
 }
 
-export async function saveNotificationPreferences(
-  prefs: NotificationPreferences,
-): Promise<NotificationPreferences> {
-  return apiFetch<NotificationPreferences>('/notifications/preferences', {
-    method: 'PUT',
-    body: JSON.stringify(prefs),
-  })
-}
-
-export interface NotificationFilters {
+interface NotificationFilters {
   category?: NotificationCategory
   level?: NotificationLevel
   unread_only?: boolean
@@ -125,21 +116,61 @@ export async function setNotificationState(
   })
 }
 
-export async function markNotificationsRead(up_to_id: number) {
+export interface NotificationReadParams {
+  up_to_id?: number
+  category?: NotificationCategory
+  level?: NotificationLevel
+  unread_only?: boolean
+  q?: string
+  hidden_only?: boolean
+  all_enabled?: boolean
+}
+
+export async function markNotificationsRead(params: NotificationReadParams) {
   return apiFetch('/notifications/read', {
     method: 'POST',
-    body: JSON.stringify({ up_to_id }),
+    body: JSON.stringify(params),
   })
 }
 
-export function openNotificationsStream(onUpdate: (data: unknown) => void): StreamHandle {
+export interface NotificationsStreamOptions {
+  onError?: (message: string) => void
+  onOpen?: () => void
+}
+
+export function openNotificationsStream(
+  onUpdate: (data: unknown) => void,
+  options: NotificationsStreamOptions = {},
+): StreamHandle {
+  let parseFailures = 0
+  let serverErrors = 0
   return openTicketEventSource({
     stream: 'notifications',
     path: '/notifications/stream',
     reconnectDelayMs: 3000,
+    onError: options.onError,
+    onOpen: options.onOpen,
     attach: (source) => {
       source.addEventListener('update', (ev) => {
-        if (ev instanceof MessageEvent) onUpdate(JSON.parse(String(ev.data)))
+        if (!(ev instanceof MessageEvent)) return
+        try {
+          onUpdate(JSON.parse(String(ev.data)))
+        } catch {
+          parseFailures += 1
+          if (parseFailures === 1) {
+            console.error('Поток уведомлений: битый кадр пропущен')
+          }
+        }
+      })
+      source.addEventListener('error', (ev) => {
+        // Серверный `event: error` приходит как MessageEvent (сбой тика БД);
+        // обрыв соединения — обычный Event, его ведёт openTicketEventSource.
+        if (!(ev instanceof MessageEvent)) return
+        serverErrors += 1
+        if (serverErrors === 1) {
+          console.error('Поток уведомлений: ошибка сервера')
+        }
+        options.onError?.('Ошибка обновления уведомлений')
       })
     },
   })

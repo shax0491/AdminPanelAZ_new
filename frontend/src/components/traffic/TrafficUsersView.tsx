@@ -1,8 +1,9 @@
-import { Fragment, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { ChevronDown, Clock, User } from 'lucide-react'
 import ResponsiveDataView from '@/components/shared/ResponsiveDataView'
+import ShareBar from '@/components/shared/ShareBar'
 import { Badge } from '@/components/ui/badge'
-import { PercentBar } from '@/components/ui/percent-bar'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import {
   Table,
   TableBody,
@@ -12,7 +13,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { formatDateTime } from '@/lib/datetime'
-import { formatBytes, protocolBadgeVariant, protocolLabel } from '@/lib/trafficFormat'
+import { formatBytes } from '@/lib/trafficFormat'
 import type { TrafficUserGroup } from '@/lib/userGrouping'
 import { cn } from '@/lib/utils'
 import type { TrafficClientRow } from '@/types'
@@ -26,21 +27,6 @@ type TrafficUsersViewProps = {
   selectedProtocol: string
   onToggleClient: (clientName: string, protocol: string) => void
   renderDetails: (row: TrafficClientRow) => ReactNode
-}
-
-function formatLastSeen(value?: string | null) {
-  return value ? formatDateTime(value) : '—'
-}
-
-function ShareBar({ value, max }: { value: number; max: number }) {
-  return (
-    <div className="flex min-w-0 items-center gap-2">
-      <PercentBar value={value} max={max} className="h-1.5 min-w-0 flex-1" />
-      <span className="mono w-10 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground">
-        {max > 0 ? Math.min((value / max) * 100, 100).toFixed(0) : '0'}%
-      </span>
-    </div>
-  )
 }
 
 function UserSummary({ group, open }: { group: TrafficUserGroup; open: boolean }) {
@@ -60,14 +46,12 @@ function UserSummary({ group, open }: { group: TrafficUserGroup; open: boolean }
               {group.activeConfigsCount}/{group.configsCount} конфигов
             </Badge>
             {group.protocols.map((protocol) => (
-              <Badge key={protocol} variant={protocolBadgeVariant(protocol)} className="text-[10px]">
-                {protocolLabel(protocol)}
-              </Badge>
+              <ProtocolBadge key={protocol} protocol={protocol} />
             ))}
           </div>
           <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
             <Clock size={11} className="shrink-0" />
-            {formatLastSeen(group.lastSeenAt)}
+            {formatDateTime(group.lastSeenAt)}
           </p>
         </div>
       </div>
@@ -112,8 +96,17 @@ export default function TrafficUsersView({
     [groups, selectedClient, selectedProtocol],
   )
 
-  const isGroupOpen = (group: TrafficUserGroup) =>
-    expanded.has(group.key) || group.key === selectedGroupKey
+  const isGroupOpen = (group: TrafficUserGroup) => expanded.has(group.key)
+
+  useEffect(() => {
+    if (!selectedGroupKey) return
+    setExpanded((prev) => {
+      if (prev.has(selectedGroupKey)) return prev
+      const next = new Set(prev)
+      next.add(selectedGroupKey)
+      return next
+    })
+  }, [selectedGroupKey])
 
   const toggleGroup = (key: string) => {
     setExpanded((prev) => {
@@ -167,9 +160,7 @@ export default function TrafficUsersView({
                       >
                         <div className="min-w-0">
                           <p className="truncate text-sm font-medium">{row.common_name}</p>
-                          <Badge variant={protocolBadgeVariant(row.protocol_type)} className="mt-1 text-[10px]">
-                            {protocolLabel(row.protocol_type)}
-                          </Badge>
+                          <ProtocolBadge protocol={row.protocol_type} className="mt-1" />
                         </div>
                         <div className="shrink-0 text-right">
                           <p className="mono text-sm tabular-nums">{formatBytes(row.total_bytes)}</p>
@@ -270,9 +261,7 @@ function UserGroupRows({
         <TableCell>
           <div className="flex flex-wrap gap-1">
             {group.protocols.map((protocol) => (
-              <Badge key={protocol} variant={protocolBadgeVariant(protocol)} className="text-[10px]">
-                {protocolLabel(protocol)}
-              </Badge>
+              <ProtocolBadge key={protocol} protocol={protocol} />
             ))}
           </div>
         </TableCell>
@@ -294,7 +283,7 @@ function UserGroupRows({
         <TableCell className="text-xs text-muted-foreground">
           <span className="inline-flex items-center gap-1">
             <Clock size={12} className="shrink-0" />
-            {formatLastSeen(group.lastSeenAt)}
+            {formatDateTime(group.lastSeenAt)}
           </span>
         </TableCell>
         <TableCell>
@@ -323,9 +312,7 @@ function UserGroupRows({
                 </TableCell>
                 <TableCell className="pl-6 text-sm">{row.common_name}</TableCell>
                 <TableCell>
-                  <Badge variant={protocolBadgeVariant(row.protocol_type)} className="text-[10px]">
-                    {protocolLabel(row.protocol_type)}
-                  </Badge>
+                  <ProtocolBadge protocol={row.protocol_type} />
                 </TableCell>
                 <TableCell className="whitespace-nowrap text-right font-mono text-xs">
                   {formatBytes(row.total_received)}
@@ -345,7 +332,7 @@ function UserGroupRows({
                 <TableCell className="text-xs text-muted-foreground">
                   <span className="inline-flex items-center gap-1">
                     <Clock size={12} className="shrink-0" />
-                    {formatLastSeen(row.last_seen_at)}
+                    {formatDateTime(row.last_seen_at)}
                   </span>
                 </TableCell>
                 <TableCell>

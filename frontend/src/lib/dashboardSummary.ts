@@ -2,7 +2,7 @@ import { isWireGuardOnline } from '@/lib/wireguardStatus'
 import type { DashboardSummary, MonitoringOverview, VpnConfig } from '@/types'
 
 /** Config counts for dashboard metric cards (DB list; no live VPN probe). */
-export function dashboardSummaryFromConfigs(
+function dashboardSummaryFromConfigs(
   configs: VpnConfig[],
   nodeName?: string | null,
 ): DashboardSummary {
@@ -10,8 +10,10 @@ export function dashboardSummaryFromConfigs(
     total_configs: configs.length,
     openvpn_configs: configs.filter((c) => c.vpn_type === 'openvpn').length,
     wireguard_configs: configs.filter((c) => c.vpn_type === 'wireguard').length,
+    amneziawg2_configs: configs.filter((c) => c.vpn_type === 'amneziawg2').length,
     connected_openvpn: 0,
     connected_wireguard: 0,
+    connected_amneziawg2: 0,
     active_services: 0,
     total_services: 0,
     server_ip: '',
@@ -20,7 +22,7 @@ export function dashboardSummaryFromConfigs(
 }
 
 /** Merge live connection/service fields from /monitoring/overview into config counts. */
-export function mergeDashboardSummaryMonitoring(
+function mergeDashboardSummaryMonitoring(
   base: DashboardSummary,
   overview: MonitoringOverview | null | undefined,
 ): DashboardSummary {
@@ -30,6 +32,9 @@ export function mergeDashboardSummaryMonitoring(
   const connectedWireguard =
     overview.total_connected_wireguard ??
     overview.wireguard_peers.filter(isWireGuardOnline).length
+  const connectedAmneziawg2 =
+    overview.total_connected_amneziawg2 ??
+    (overview.amneziawg2_peers ?? []).filter(isWireGuardOnline).length
   const services = overview.services ?? []
   // scope=all отдаёт services=[] (агрегат без служб), но nodes_summary знает каждый узел.
   // Карточка говорит «активных на узле», поэтому берём активный узел, а не сумму по кластеру.
@@ -41,9 +46,10 @@ export function mergeDashboardSummaryMonitoring(
     ...base,
     connected_openvpn: connectedOpenvpn,
     connected_wireguard: connectedWireguard,
+    connected_amneziawg2: connectedAmneziawg2,
     active_services: activeServices,
     total_services: totalServices,
-    server_ip: overview.server_ip || base.server_ip || '',
+    server_ip: activeNodeSummary?.server_ip || overview.server_ip || base.server_ip || '',
     node_name: overview.node_name || base.node_name || '',
   }
 }

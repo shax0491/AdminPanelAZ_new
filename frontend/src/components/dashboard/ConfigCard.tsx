@@ -14,7 +14,6 @@ import {
   Loader2,
   MoreHorizontal,
   Network,
-  QrCode,
   Shield,
   Trash2,
   Unlock,
@@ -25,6 +24,7 @@ import {
 import type { LucideIcon } from 'lucide-react'
 import type { ClientAccessPolicy, UserRole, VpnConfig } from '@/types'
 import {
+  accessTone,
   buildAccessMeta,
   formatAccessExpiryBadge,
   formatCertExpiry,
@@ -57,12 +57,13 @@ import { PercentBar } from '@/components/ui/percent-bar'
 import { cn } from '@/lib/utils'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
 
-type ActionKey = 'download' | 'qr' | 'block' | 'unblock' | 'delete' | 'portal-copy'
+type ActionKey = 'download' | 'block' | 'unblock' | 'delete' | 'portal-copy'
 
 interface ConfigCardProps {
   config: VpnConfig
   tab: ProtocolTab
   policy?: ClientAccessPolicy
+  policyUnavailable?: boolean
   openvpnGroup?: string | null
   userRole: UserRole
   filesLoading?: boolean
@@ -74,11 +75,9 @@ interface ConfigCardProps {
   onCopyName: () => void
   onCopyPortalLink?: () => void
   onDownload: (path: string, filename: string) => void
-  onQr: (path: string, filename: string) => void
   onBlock?: () => void
   onUnblock?: () => void
   onDelete?: () => void
-  showQrDownloads?: boolean
   showTrafficLink?: boolean
   isOnline?: boolean | null
   /** Live VPN IP from monitoring; falls back to config.local_ip. */
@@ -99,8 +98,11 @@ interface MetaRow {
   label: string
   value: string
   tone?: 'default' | 'warning' | 'danger' | 'success'
-  wide?: boolean
   mono?: boolean
+  /** Значение — единый токен (IP, дата, статус): не переносится внутри. */
+  nowrap?: boolean
+  /** Длинное значение (дата со сроком, лимит): строка на всю ширину карточки, а не в колонке. */
+  wide?: boolean
   /** Ссылка, если значение должно быть кликабельным (например, владелец → /users/:id). */
   href?: string
 }
@@ -123,11 +125,11 @@ function metaRow(
   label: string,
   value: string,
   tone: MetaRow['tone'] = 'default',
-  wide = false,
   mono = false,
   href?: string,
+  nowrap = false,
 ): MetaRow {
-  return { key, icon, label, value, tone, wide, mono, href }
+  return { key, icon, label, value, tone, mono, nowrap, href }
 }
 
 function isNoiseMetaLine(
@@ -167,27 +169,30 @@ function formatTrafficMeta(
     if (policy.traffic_bytes_left_human) {
       value += ` · осталось ${policy.traffic_bytes_left_human}`
     }
-    return metaRow(
-      'traffic',
-      Gauge,
-      'Трафик',
-      value,
-      policy.traffic_limit_exceeded ? 'danger' : 'default',
-    )
+    return {
+      ...metaRow('traffic', Gauge, 'Трафик', value, policy.traffic_limit_exceeded ? 'danger' : 'default'),
+      wide: true,
+    }
   }
 
   const consumed = displayed.human && displayed.bytes > 0 ? displayed.human : '0 B'
-  return metaRow('traffic', Gauge, 'Трафик', `${consumed} · без лимита`, 'default')
+  return metaRow('traffic', Gauge, 'Трафик', consumed, 'default')
 }
 
 function formatBlockMeta(policy: ClientAccessPolicy | undefined): MetaRow {
   const block = formatBlockStatus(policy)
-  return metaRow('block', Shield, 'Блокировка', block.value, block.tone)
+  // Короткие статусы ('нет', 'да', 'временная') живут в колонке; длинные
+  // (с датой/причиной разблокировки) — на всю ширину карточки, иначе
+  // многоточие съедает хвост даже на настольной ширине.
+  return {
+    ...metaRow('block', Shield, 'Блокировка', block.value, block.tone, false, undefined, true),
+    wide: block.value.length > 16,
+  }
 }
 
 function formatConnectionMeta(online: boolean | null): MetaRow {
   if (online === null) {
-    return metaRow('connection', Wifi, 'Подключение', '—')
+    return metaRow('connection', Wifi, 'Подключение', '—', 'default', false, undefined, true)
   }
   return metaRow(
     'connection',
@@ -195,12 +200,15 @@ function formatConnectionMeta(online: boolean | null): MetaRow {
     'Подключение',
     online ? 'онлайн' : 'офлайн',
     online ? 'success' : 'default',
+    false,
+    undefined,
+    true,
   )
 }
 
 function formatLocalIpMeta(localIp?: string | null): MetaRow {
   const value = (localIp || '').trim()
-  return metaRow('localIp', Network, 'Локальный IP', value || '—', 'default', false, true)
+  return metaRow('localIp', Network, 'Локальный IP', value || '—', 'default', true, undefined, true)
 }
 
 function buildCompactMeta(
@@ -215,19 +223,26 @@ function buildCompactMeta(
   localIp?: string | null,
 ): MetaRow[] {
   const rows: MetaRow[] = [
-    metaRow('created', Calendar, 'Создан', formatCreatedAt(config.created_at)),
+    {
+      ...metaRow('created', Calendar, 'Создан', formatCreatedAt(config.created_at), 'default', false, undefined, true),
+      wide: true,
+    },
   ]
 
   if (config.vpn_type === 'openvpn') {
-    rows.push(
-      metaRow(
+    rows.push({
+      ...metaRow(
         'cert',
         KeyRound,
         'Сертификат',
         formatCertExpiry(config),
         tone === 'expired' ? 'danger' : tone === 'expiring' ? 'warning' : 'default',
+        false,
+        undefined,
+        true,
       ),
-    )
+      wide: true,
+    })
   }
 
   if (isAdmin && config.owner_username) {
@@ -239,8 +254,8 @@ function buildCompactMeta(
         config.owner_username,
         undefined,
         undefined,
-        undefined,
         provisioningOn && config.owner_id != null ? `/users/${config.owner_id}` : undefined,
+        true,
       ),
     )
   }
@@ -259,15 +274,19 @@ function buildCompactMeta(
     if (isNoiseMetaLine(line.text, tone, { hideTraffic: true, hideBlock: true })) continue
     const parsed = splitMetaText(line.text)
     if (!parsed.value && !parsed.label) continue
-    rows.push(
-      metaRow(
+    rows.push({
+      ...metaRow(
         line.text,
         line.text.startsWith('Трафик') || line.text.startsWith('Лимит') ? Gauge : Shield,
         parsed.label,
         parsed.value || parsed.label,
         tone === 'expired' ? 'danger' : tone === 'expiring' ? 'warning' : 'default',
+        false,
+        undefined,
+        true,
       ),
-    )
+      wide: true,
+    })
   }
 
   return rows
@@ -279,17 +298,21 @@ function MetaLine({ row }: { row: MetaRow }) {
     <div
       className={cn(
         'flex min-w-0 items-baseline gap-1.5 text-xs leading-snug',
-        row.wide && 'sm:col-span-2',
+        row.wide && 'col-span-full',
         row.tone === 'danger' && 'text-destructive',
         row.tone === 'warning' && 'text-amber-700 dark:text-amber-300',
-        row.tone === 'success' && 'text-emerald-600 dark:text-emerald-400',
+        row.tone === 'success' && 'text-emerald-700 dark:text-emerald-400',
       )}
     >
       <Icon size={12} className="mt-0.5 shrink-0 text-muted-foreground" />
       <span className="shrink-0 text-muted-foreground">{row.label}</span>
       <span
+        title={row.nowrap ? row.value : undefined}
         className={cn(
-          'min-w-0 font-medium [overflow-wrap:anywhere]',
+          'min-w-0 font-medium',
+          // Токены (IP, дата, статус) не рвутся посреди значения: хвост длинного
+          // значения усекается, полный текст — в подсказке.
+          row.nowrap ? 'truncate' : 'break-words',
           row.mono && 'font-mono text-[11px]',
         )}
       >
@@ -437,6 +460,7 @@ export default function ConfigCard({
   config,
   tab,
   policy,
+  policyUnavailable = false,
   openvpnGroup = null,
   userRole,
   filesLoading = false,
@@ -448,20 +472,21 @@ export default function ConfigCard({
   onCopyName,
   onCopyPortalLink,
   onDownload,
-  onQr,
   onBlock,
   onUnblock,
   onDelete,
-  showQrDownloads = true,
   showTrafficLink = false,
   isOnline = null,
   localIp = null,
   viewPrefs = DEFAULT_CONFIG_CARD_VIEW_PREFS,
 }: ConfigCardProps) {
-  const status = getConfigStatus(config, tab, policy)
+  const status =
+    policyUnavailable && !policy
+      ? { label: 'Не загружено', variant: 'secondary' as const }
+      : getConfigStatus(config, policy)
   const StatusIcon = statusIcons[status.variant]
   const trafficGroup = tab === 'openvpn' ? openvpnGroup : null
-  const { tone } = buildAccessMeta(config, tab, policy, trafficGroup)
+  const tone = accessTone(config, policy)
   const vpnFile = pickVpnFile(config, tab)
   const azFile = pickAzFile(config, tab)
   const primaryFile = pickPrimaryFile(config, tab)
@@ -496,8 +521,7 @@ export default function ConfigCard({
     return true
   })
   const actionBusy = loadingAction != null
-  const showDownloads = fields.downloadButtons && showQrDownloads
-  const showQr = fields.qrButtons && showQrDownloads
+  const showDownloads = fields.downloadButtons
   const showTraffic = fields.trafficLink && showTrafficLink
   const showDanger = fields.dangerActions
   const displayedTraffic = resolveDisplayedTraffic(policy, trafficGroup)
@@ -514,15 +538,15 @@ export default function ConfigCard({
   )
   const azDownloadAccent = applyAccent(
     unifiedButtonAccent,
-    'border-amber-500/40 text-amber-600 hover:bg-amber-500/10 dark:text-amber-400',
+    'border-amber-500/40 text-amber-700 hover:bg-amber-500/10 dark:text-amber-400',
   )
   const actionAccent = unifiedButtonAccent
     ? applyAccent(unifiedButtonAccent, '')
     : null
-  const vpnBadgeAccent = applyAccent(unifiedBadgeAccent, 'border-primary/25 bg-primary/10 text-primary')
+  const vpnBadgeAccent = applyAccent(unifiedBadgeAccent, 'border-primary/40 text-primary')
   const azBadgeAccent = applyAccent(
     unifiedBadgeAccent,
-    'border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-400',
+    'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-400',
   )
 
   const runFileAction = (
@@ -581,7 +605,7 @@ export default function ConfigCard({
                     e.stopPropagation()
                     onCopyName()
                   }}
-                  className="shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:text-primary"
+                  className="flex shrink-0 items-center justify-center rounded p-0.5 text-muted-foreground transition-colors hover:text-primary max-md:min-h-[44px] max-md:min-w-[44px] touch-manipulation"
                 >
                   <Copy size={13} />
                 </button>
@@ -645,7 +669,9 @@ export default function ConfigCard({
 
       <CardContent className="flex flex-1 flex-col space-y-2.5 p-4 pt-0">
         {metaRows.length > 0 && (
-          <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
+          // Колонки по ширине самой карточки, а не экрана: две — только когда в каждую
+          // помещается подпись со значением (13rem), иначе одна; длинные строки — wide.
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(13rem,1fr))] gap-x-4 gap-y-1.5">
             {metaRows.map((row) => (
               <MetaLine key={row.key} row={row} />
             ))}
@@ -707,55 +733,12 @@ export default function ConfigCard({
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              {primaryFile && showQr && (
-                <>
-                  {hasBothProfiles ? (
-                    <>
-                      <IconActionButton
-                        title={`QR VPN: ${getDownloadFilename(config, vpnFile!)}`}
-                        label="QR VPN"
-                        disabled={actionBusy}
-                        loading={loadingAction === 'qr'}
-                        className={(actionAccent ?? vpnDownloadAccent).className}
-                        style={(actionAccent ?? vpnDownloadAccent).style}
-                        onClick={() => runFileAction(vpnFile, onQr)}
-                      >
-                        <QrCode size={14} className="shrink-0" />
-                      </IconActionButton>
-                      <IconActionButton
-                        title={`QR AntiZapret: ${getDownloadFilename(config, azFile!)}`}
-                        label="QR AZ"
-                        disabled={actionBusy}
-                        loading={loadingAction === 'qr'}
-                        className={(actionAccent ?? azDownloadAccent).className}
-                        style={(actionAccent ?? azDownloadAccent).style}
-                        onClick={() => runFileAction(azFile, onQr)}
-                      >
-                        <QrCode size={14} className="shrink-0" />
-                      </IconActionButton>
-                    </>
-                  ) : (
-                    <IconActionButton
-                      title={`QR: ${getDownloadFilename(config, primaryFile)}`}
-                      label="QR-код"
-                      disabled={actionBusy}
-                      loading={loadingAction === 'qr'}
-                      className={(actionAccent ?? vpnDownloadAccent).className}
-                      style={(actionAccent ?? vpnDownloadAccent).style}
-                      onClick={() => runFileAction(primaryFile, onQr)}
-                    >
-                      <QrCode size={14} className="shrink-0" />
-                    </IconActionButton>
-                  )}
-                </>
-              )}
-
+            <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5">
               {showTraffic && (
                 <IconActionLink
                   title="Статистика трафика"
                   label="Трафик"
-                  to={`/traffic?client=${encodeURIComponent(config.client_name)}`}
+                  to={`/monitoring?tab=traffic&client=${encodeURIComponent(config.client_name)}`}
                   className={actionAccent?.className}
                   style={actionAccent?.style}
                 >
@@ -789,7 +772,7 @@ export default function ConfigCard({
             </div>
 
             {showDanger && (onBlock || onUnblock || onDelete) && (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="ml-auto flex flex-nowrap items-center gap-1.5">
                 {isAdmin && !isBlocked && onBlock && (
                   <IconActionButton
                     title="Заблокировать"

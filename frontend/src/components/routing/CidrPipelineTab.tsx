@@ -1,6 +1,7 @@
-import { ArrowRight, CloudDownload, Info, PlusCircle, Rocket, Shield, Sparkles, Trash2 } from 'lucide-react'
+import { ArrowRight, CloudDownload, Download, Gauge, Info, PlusCircle, Rocket, Shield, Sparkles, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import ProviderFileSelection from '@/components/routing/ProviderFileSelection'
+import { PIPELINE_STAGES } from '@/components/routing/routingWorkflow'
 import type { RoutingWorkflowState } from '@/components/routing/routingWorkflow'
 import StatusPanel from '@/components/noc/StatusPanel'
 import PipelineStageProgress from '@/components/routing/PipelineStageProgress'
@@ -14,8 +15,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { parseTimestamp } from '@/lib/datetime'
 import { cn } from '@/lib/utils'
 import type { AntifilterStatus, CidrDbStatus, CidrDeployPreview, CidrPipelineTask, CidrProviderInfo, Node } from '@/types'
-import { STAGE_BUILD, STAGE_DEPLOY, STAGE_LOAD, nodeStatusRu } from './routingLabels'
-import { formatDt, getPipelineStage, isPipelineRunning, pendingMatchesStage, statusBadgeVariant, statusLabel, type PipelinePendingAction } from './utils'
+import { STAGE_DEPLOY, nodeStatusRu } from './routingLabels'
+import { formatDt, getPipelineStage, isPipelineRunning, pendingMatchesStage, statusBadgeVariant, statusLabel, type PipelinePendingAction, type PipelineStage } from './utils'
 
 interface CidrPipelineTabProps {
   providers: CidrProviderInfo[]
@@ -31,15 +32,20 @@ interface CidrPipelineTabProps {
   selectedProviderFiles: string[]
   filterAntifilter: boolean
   pipelineBusy: boolean
+  /** HA replica: этапы только для просмотра, мутации недоступны. */
+  readonly?: boolean
   onFilterAntifilterChange: (v: boolean) => void
   onDeployAllOnlineChange: (v: boolean) => void
   onDeployTargetNodeIdsChange: (ids: number[]) => void
   onSelectedProviderFilesChange: (files: string[]) => void
   onRefreshDb: () => void
+  onDownloadSnapshot: () => void
   onRetryFailedProviders: () => void
   onRefreshOne?: (filename: string) => void
   onRefreshAntifilter: () => void
   onGenerate: () => void
+  /** Dry-run: оценить бюджет маршрутов по локальной БД без записи файлов. */
+  onEstimate: () => void
   onDeploy: () => void
   onClearDb: () => void | Promise<void>
   onOpenCustomWizard: () => void
@@ -51,17 +57,11 @@ interface CidrPipelineTabProps {
   workflow?: RoutingWorkflowState
 }
 
-const pipelineStageNav = [
-  { id: 'pipeline-stage-1', num: 1, label: STAGE_LOAD, icon: CloudDownload },
-  { id: 'pipeline-stage-2', num: 2, label: STAGE_BUILD, icon: Sparkles },
-  { id: 'pipeline-stage-3', num: 3, label: STAGE_DEPLOY, icon: Rocket },
-] as const
-
-const workflowSteps = [
-  { num: 1, text: 'Данные на контроллер (SQLite)' },
-  { num: 2, text: 'Списки на контроллере' },
-  { num: 3, text: 'Списки на узел' },
-]
+const STAGE_ICONS: Record<PipelineStage, typeof CloudDownload> = {
+  1: CloudDownload,
+  2: Sparkles,
+  3: Rocket,
+}
 
 function nodeCheckboxLabel(node: Node, replicaNodeIds?: ReadonlySet<number>): string {
   const status = nodeStatusRu(node.status)
@@ -72,6 +72,47 @@ function nodeCheckboxLabel(node: Node, replicaNodeIds?: ReadonlySet<number>): st
         ? ' (реплика)'
         : ''
   return `${node.name}${node.is_local ? ' (локальная)' : ''}${role} — ${status}`
+}
+
+interface SnapshotOutcome {
+  status: 'partial' | 'error'
+  message: string
+  problems: { key: string; status: string; reason: string }[]
+}
+
+function snapshotOutcome(task: CidrPipelineTask | null): SnapshotOutcome | null {
+  if (!task || task.task_type !== 'cidr_db_snapshot') return null
+  if (!['completed', 'failed'].includes(task.status)) return null
+  const result = task.result
+  const rawStatus = typeof result?.status === 'string' ? result.status : null
+  const rawMessage = typeof result?.message === 'string' ? result.message.trim() : ''
+  const status: SnapshotOutcome['status'] | null =
+    rawStatus === 'partial'
+      ? 'partial'
+      : rawStatus === 'error' || task.status === 'failed' || result?.success === false
+        ? 'error'
+        : null
+  if (!status) return null
+
+  const problems: SnapshotOutcome['problems'] = []
+  const perProvider = result?.per_provider
+  if (perProvider && typeof perProvider === 'object' && !Array.isArray(perProvider)) {
+    for (const [key, value] of Object.entries(perProvider as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue
+      const entry = value as { status?: unknown; error?: unknown }
+      const providerStatus = typeof entry.status === 'string' ? entry.status : ''
+      if (providerStatus === 'ok' || providerStatus === 'partial') continue
+      problems.push({
+        key,
+        status: providerStatus || 'error',
+        reason: typeof entry.error === 'string' ? entry.error : '',
+      })
+    }
+  }
+
+  const message = rawMessage || task.error || task.message || ''
+  if (!message && problems.length === 0) return null
+  return { status, message, problems }
 }
 
 export default function CidrPipelineTab({
@@ -87,15 +128,18 @@ export default function CidrPipelineTab({
   selectedProviderFiles,
   filterAntifilter,
   pipelineBusy,
+  readonly = false,
   onFilterAntifilterChange,
   onDeployAllOnlineChange,
   onDeployTargetNodeIdsChange,
   onSelectedProviderFilesChange,
   onRefreshDb,
+  onDownloadSnapshot,
   onRetryFailedProviders,
   onRefreshOne,
   onRefreshAntifilter,
   onGenerate,
+  onEstimate,
   onDeploy,
   onClearDb,
   onOpenCustomWizard,
@@ -107,7 +151,9 @@ export default function CidrPipelineTab({
   workflow,
 }: CidrPipelineTabProps) {
   const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmSnapshot, setConfirmSnapshot] = useState(false)
   const [clearing, setClearing] = useState(false)
+  const [loadStage, buildStage, deployStage] = PIPELINE_STAGES
 
   const scrollToStage = (anchorId: string) => {
     document.getElementById(anchorId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -115,9 +161,10 @@ export default function CidrPipelineTab({
   const onlineNodes = nodes.filter((n) => n.status === 'online')
   const deployDisabled =
     pipelineBusy ||
+    readonly ||
     selectedProviderFiles.length === 0 ||
     (!deployAllOnline && deployTargetNodeIds.length === 0 && onlineNodes.length === 0)
-  const refreshDisabled = pipelineBusy || selectedProviderFiles.length === 0
+  const refreshDisabled = pipelineBusy || readonly || selectedProviderFiles.length === 0
   const failedProviderCount = providers.filter(
     (p) => cidrDb?.providers?.[p.filename]?.refresh_status === 'error',
   ).length
@@ -129,6 +176,7 @@ export default function CidrPipelineTab({
   const activeStage =
     pipelineTask && isPipelineRunning(pipelineTask) ? getPipelineStage(pipelineTask.task_type) : null
   const highlightedStage = activeStage ?? pendingPipelineAction?.stage ?? null
+  const snapshot = snapshotOutcome(pipelineTask)
 
   const toggleNode = (nodeId: number, checked: boolean) => {
     if (checked) {
@@ -158,11 +206,18 @@ export default function CidrPipelineTab({
 
   return (
     <div className="space-y-6">
+      {readonly && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-950 dark:text-amber-100">
+          HA-реплика: изменения только на главном узле. Этапы доступны только для просмотра.
+        </div>
+      )}
+
       <div className="sticky top-14 z-20 -mx-1 rounded-lg border bg-background/95 px-3 py-2 backdrop-blur supports-[backdrop-filter]:bg-background/80">
         <div className="flex flex-wrap items-center gap-2">
-          {pipelineStageNav.map((item) => {
-            const step = workflow?.steps.find((s) => s.stage === item.num)
-            const isCurrent = workflow?.currentStage === item.num
+          {PIPELINE_STAGES.map((item) => {
+            const step = workflow?.steps.find((s) => s.stage === item.stage)
+            const isCurrent = workflow?.currentStage === item.stage
+            const Icon = STAGE_ICONS[item.stage]
             return (
               <button
                 key={item.id}
@@ -174,8 +229,8 @@ export default function CidrPipelineTab({
                   step?.status === 'done' && !isCurrent && 'border-emerald-500/30 text-emerald-700 dark:text-emerald-400',
                 )}
               >
-                <item.icon size={13} />
-                <span className="font-medium">{item.num}. {item.label}</span>
+                <Icon size={13} />
+                <span className="font-medium">{item.stage}. {item.shortLabel}</span>
               </button>
             )
           })}
@@ -189,11 +244,11 @@ export default function CidrPipelineTab({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 p-4 text-sm">
-        {workflowSteps.map((step, i) => {
-          const isActive = highlightedStage === step.num
-          const isPast = highlightedStage != null && step.num < highlightedStage
+        {PIPELINE_STAGES.map((step, i) => {
+          const isActive = highlightedStage === step.stage
+          const isPast = highlightedStage != null && step.stage < highlightedStage
           return (
-            <div key={step.num} className="flex items-center gap-2">
+            <div key={step.stage} className="flex items-center gap-2">
               <span
                 className={cn(
                   'flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold transition-colors',
@@ -204,10 +259,10 @@ export default function CidrPipelineTab({
                       : 'bg-muted-foreground/30 text-muted-foreground',
                 )}
               >
-                {step.num}
+                {step.stage}
               </span>
-              <span className={cn(isActive && 'font-medium text-foreground')}>{step.text}</span>
-              {i < workflowSteps.length - 1 && (
+              <span className={cn(isActive && 'font-medium text-foreground')}>{step.description}</span>
+              {i < PIPELINE_STAGES.length - 1 && (
                 <ArrowRight size={14} className="mx-1 text-muted-foreground" />
               )}
             </div>
@@ -226,11 +281,11 @@ export default function CidrPipelineTab({
         </div>
       </div>
 
-      <div id="pipeline-stage-1" className="scroll-mt-24">
-      <StatusPanel title={`Этап 1 — ${STAGE_LOAD} данных на контроллер`} icon={CloudDownload}>
+      <div id={loadStage.id} className="scroll-mt-24">
+      <StatusPanel title={`Этап ${loadStage.stage} — ${loadStage.label}`} icon={CloudDownload}>
         <p className="mb-4 text-sm text-muted-foreground">
           Загрузка из интернета в SQLite на контроллере. Можно обновить одного или нескольких провайдеров — не
-          обязательно все 12 сразу. Узлы не затрагиваются.
+          обязательно все {providers.length} сразу. Узлы не затрагиваются.
         </p>
 
         <ProviderFileSelection
@@ -238,7 +293,7 @@ export default function CidrPipelineTab({
           cidrDb={cidrDb}
           selectedFiles={selectedProviderFiles}
           onSelectedFilesChange={onSelectedProviderFilesChange}
-          disabled={pipelineBusy}
+          disabled={pipelineBusy || readonly}
           idPrefix="ingest-provider"
           onRefreshOne={onRefreshOne}
           showQuickIngest={Boolean(onRefreshOne)}
@@ -249,14 +304,14 @@ export default function CidrPipelineTab({
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-sm font-medium">CIDR провайдеров</div>
-                <div className="text-xs text-muted-foreground">RIPE, BGP и др. → таблицы cidr_* в SQLite</div>
+                <div className="text-xs text-muted-foreground">Блоки адресов провайдеров (RIPE, BGP и др.) загружаются в локальную базу CIDR</div>
               </div>
               <div className="flex flex-wrap gap-2">
                 {failedProviderCount > 0 && (
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={pipelineBusy}
+                    disabled={pipelineBusy || readonly}
                     onClick={onRetryFailedProviders}
                   >
                     Повторить ошибочные ({failedProviderCount})
@@ -269,7 +324,17 @@ export default function CidrPipelineTab({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={pipelineBusy}
+                  disabled={pipelineBusy || readonly}
+                  aria-describedby="cidr-snapshot-hint"
+                  onClick={() => setConfirmSnapshot(true)}
+                >
+                  <Download size={14} className="mr-1.5" />
+                  Готовая БД с GitHub
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={pipelineBusy || readonly}
                   onClick={onOpenCustomWizard}
                 >
                   <PlusCircle size={14} className="mr-1.5" />
@@ -279,7 +344,7 @@ export default function CidrPipelineTab({
                   size="sm"
                   variant="outline"
                   className="text-destructive hover:text-destructive"
-                  disabled={pipelineBusy}
+                  disabled={pipelineBusy || readonly || selectedProviderFiles.length === 0}
                   onClick={() => setConfirmClear(true)}
                 >
                   <Trash2 size={14} className="mr-1.5" />
@@ -287,6 +352,39 @@ export default function CidrPipelineTab({
                 </Button>
               </div>
             </div>
+            <p id="cidr-snapshot-hint" className="mb-3 text-xs text-muted-foreground">
+              «Готовая БД с GitHub» скачивает собранную на GitHub базу провайдеров и заменяет пулы всех
+              провайдеров в локальной SQLite: быстрее обхода RIPE и облаков, маршруты по своим настройкам панель
+              соберёт сама. Провайдеры, обновлённые локально позже снимка, и свои ASN/CIDR не затрагиваются.
+              Пока идёт другая операция конвейера или на HA-реплике, кнопка недоступна.
+            </p>
+            {snapshot && (
+              <div
+                className={cn(
+                  'mb-4 rounded-md border px-4 py-3 text-sm',
+                  snapshot.status === 'error'
+                    ? 'border-destructive/40 bg-destructive/10'
+                    : 'border-amber-500/40 bg-amber-500/10',
+                )}
+              >
+                <div className="font-medium">
+                  {snapshot.status === 'partial' ? 'Снимок загружен частично' : 'Снимок не загружен'}
+                </div>
+                {snapshot.message && (
+                  <div className="mt-1 text-xs break-words text-muted-foreground">{snapshot.message}</div>
+                )}
+                {snapshot.problems.length > 0 && (
+                  <ul className="mt-2 space-y-1 text-xs">
+                    {snapshot.problems.map((problem) => (
+                      <li key={problem.key}>
+                        <span className="font-medium">{problem.key}</span> — {statusLabel(problem.status)}
+                        {problem.reason ? `: ${problem.reason}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             <PipelineStageProgress
               task={pipelineTask}
               stage={1}
@@ -303,7 +401,7 @@ export default function CidrPipelineTab({
               </div>
               <div className="rounded-md border bg-muted/20 p-3">
                 <div className="text-xs text-muted-foreground">CIDR в БД</div>
-                <div className="mono text-xl font-bold">{cidrDb?.total_cidrs ?? 0}</div>
+                <div className="mono text-xl font-bold tabular-nums">{(cidrDb?.total_cidrs ?? 0).toLocaleString('ru-RU')}</div>
               </div>
               <div className="rounded-md border bg-muted/20 p-3">
                 <div className="text-xs text-muted-foreground">Инициатор</div>
@@ -320,7 +418,7 @@ export default function CidrPipelineTab({
                   Заблокированные подсети → SQLite; применяются при сборке списков (этап 2)
                 </div>
               </div>
-              <Button size="sm" variant="outline" disabled={pipelineBusy} onClick={onRefreshAntifilter}>
+              <Button size="sm" variant="outline" disabled={pipelineBusy || readonly} onClick={onRefreshAntifilter}>
                 <Shield size={14} className="mr-1.5" />
                 Обновить antifilter
               </Button>
@@ -334,7 +432,7 @@ export default function CidrPipelineTab({
             <div className="grid gap-4 sm:grid-cols-2 text-sm">
               <div className="rounded-md border bg-muted/20 p-3">
                 <div className="text-xs text-muted-foreground">Подсетей в БД</div>
-                <div className="mono text-xl font-bold">{antifilter?.cidr_count ?? 0}</div>
+                <div className="mono text-xl font-bold tabular-nums">{(antifilter?.cidr_count ?? 0).toLocaleString('ru-RU')}</div>
               </div>
               <div className="rounded-md border bg-muted/20 p-3">
                 <div className="text-xs text-muted-foreground">Последнее обновление</div>
@@ -349,8 +447,8 @@ export default function CidrPipelineTab({
       </StatusPanel>
       </div>
 
-      <div id="pipeline-stage-2" className="scroll-mt-24">
-      <StatusPanel title={`Этап 2 — ${STAGE_BUILD} списков на контроллере`} icon={Sparkles}>
+      <div id={buildStage.id} className="scroll-mt-24">
+      <StatusPanel title={`Этап ${buildStage.stage} — ${buildStage.label}`} icon={Sparkles}>
         <PipelineStageProgress
           task={pipelineTask}
           stage={2}
@@ -380,7 +478,7 @@ export default function CidrPipelineTab({
           <Button
             size="sm"
             variant="secondary"
-            disabled={pipelineBusy || selectedProviderFiles.length === 0}
+            disabled={pipelineBusy || readonly || selectedProviderFiles.length === 0}
             onClick={onGenerate}
           >
             <Sparkles size={14} className="mr-1.5" />
@@ -388,12 +486,25 @@ export default function CidrPipelineTab({
               ? `Сгенерировать (${selectedProviderFiles.length})`
               : 'Сгенерировать из БД'}
           </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={pipelineBusy || readonly || selectedProviderFiles.length === 0}
+            onClick={onEstimate}
+            title="Dry-run: оценка бюджета маршрутов без записи файлов"
+          >
+            <Gauge size={14} className="mr-1.5" />
+            Оценить
+          </Button>
         </div>
+        <p className="mt-2 text-xs text-muted-foreground">
+          Оценка (dry-run) считает бюджет маршрутов по локальной БД — файлы на контроллере и узлах не меняются.
+        </p>
 
         {(cidrDb?.runtime_backups?.length ?? 0) > 0 && (
           <RuntimeBackupsPanel
             backups={cidrDb!.runtime_backups!}
-            pipelineBusy={pipelineBusy}
+            pipelineBusy={pipelineBusy || readonly || selectedProviderFiles.length === 0}
             recentRollbackStamp={recentRollbackStamp}
             onRollback={onRollback}
           />
@@ -401,8 +512,8 @@ export default function CidrPipelineTab({
       </StatusPanel>
       </div>
 
-      <div id="pipeline-stage-3" className="scroll-mt-24">
-      <StatusPanel title={`Этап 3 — ${STAGE_DEPLOY} списков на узел`} icon={Rocket}>
+      <div id={deployStage.id} className="scroll-mt-24">
+      <StatusPanel title={`Этап ${deployStage.stage} — ${deployStage.label}`} icon={Rocket}>
         <PipelineStageProgress
           task={pipelineTask}
           stage={3}
@@ -477,61 +588,33 @@ export default function CidrPipelineTab({
             </div>
             <div className="rounded-md border p-3">
               <div className="text-xs text-muted-foreground">Узлов успешно</div>
-              <div className="mono text-xl font-bold">{cidrDb.last_deploy.nodes_deployed ?? 0}</div>
+              <div className="mono text-xl font-bold tabular-nums">{(cidrDb.last_deploy.nodes_deployed ?? 0).toLocaleString('ru-RU')}</div>
             </div>
             <div className="rounded-md border p-3">
               <div className="text-xs text-muted-foreground">Отправлено файлов</div>
-              <div className="mono text-xl font-bold">{cidrDb.last_deploy.pushed_count ?? 0}</div>
+              <div className="mono text-xl font-bold tabular-nums">{(cidrDb.last_deploy.pushed_count ?? 0).toLocaleString('ru-RU')}</div>
             </div>
             <div className="rounded-md border p-3">
               <div className="text-xs text-muted-foreground">Пропущено / ошибки</div>
-              <div className="mono text-xl font-bold">
-                {(cidrDb.last_deploy.nodes_skipped ?? 0) + (cidrDb.last_deploy.nodes_failed ?? 0)}
+              <div className="mono text-xl font-bold tabular-nums">
+                {((cidrDb.last_deploy.nodes_skipped ?? 0) + (cidrDb.last_deploy.nodes_failed ?? 0)).toLocaleString('ru-RU')}
               </div>
             </div>
           </div>
         )}
 
-        {(cidrDb?.last_deploy?.per_node?.length ?? 0) > 0 && (
-          <div className="mb-4 rounded-md border overflow-hidden">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Узел</TableHead>
-                  <TableHead>Статус</TableHead>
-                  <TableHead className="text-right">Файлов</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {cidrDb!.last_deploy!.per_node!.map((entry) => (
-                  <TableRow key={entry.node_id}>
-                    <TableCell className="text-sm">
-                      {entry.node_name ?? `Узел #${entry.node_id}`}
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={
-                          entry.status === 'success'
-                            ? 'default'
-                            : entry.status === 'failed'
-                              ? 'destructive'
-                              : 'secondary'
-                        }
-                      >
-                        {entry.status === 'success'
-                          ? 'Успех'
-                          : entry.status === 'failed'
-                            ? 'Ошибка'
-                            : 'Пропущен'}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-right font-mono text-sm">
-                      {entry.pushed_files?.length ?? 0}
-                    </TableCell>
-                  </TableRow>
+        {(cidrDb?.last_deploy?.per_node?.some((entry) => entry.status === 'warning') ?? false) && (
+          <div className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
+            <div className="font-medium">Предупреждения HA-репликации</div>
+            <ul className="mt-1 space-y-0.5 text-xs text-amber-800 dark:text-amber-200">
+              {cidrDb!.last_deploy!.per_node!
+                .filter((entry) => entry.status === 'warning')
+                .map((entry) => (
+                  <li key={`${entry.node_id}-${entry.node_name ?? ''}-${entry.error ?? ''}`}>
+                    {entry.node_name ?? `Узел #${entry.node_id}`}: {entry.error}
+                  </li>
                 ))}
-              </TableBody>
-            </Table>
+            </ul>
           </div>
         )}
 
@@ -556,8 +639,8 @@ export default function CidrPipelineTab({
           <Info size={14} className="mt-0.5 shrink-0" />
           <span>
             {STAGE_DEPLOY} только отправляет файлы на узел. После включения провайдеров на вкладке «Провайдеры»
-            выполните <strong className="text-foreground">doall + client.sh 7</strong>, чтобы применить
-            правила маршрутизации и обновить профили WireGuard/AmneziaWG.
+            примените <strong className="text-foreground">маршрутизацию</strong>, чтобы правила вступили в силу и
+            профили WireGuard/AmneziaWG обновились.
           </span>
         </div>
       </StatusPanel>
@@ -584,7 +667,7 @@ export default function CidrPipelineTab({
                     <TableCell>
                       <Badge variant={statusBadgeVariant(h.status)}>{statusLabel(h.status)}</Badge>
                     </TableCell>
-                    <TableCell className="text-right font-mono text-xs">{h.total_cidrs ?? '—'}</TableCell>
+                    <TableCell className="text-right font-mono text-xs tabular-nums">{(h.total_cidrs ?? 0).toLocaleString('ru-RU')}</TableCell>
                     <TableCell className="text-xs text-muted-foreground">{h.triggered_by ?? '—'}</TableCell>
                   </TableRow>
                 ))}
@@ -595,13 +678,33 @@ export default function CidrPipelineTab({
       )}
 
       <ConfirmDialog
+        open={confirmSnapshot}
+        onOpenChange={setConfirmSnapshot}
+        title="Загрузить готовую CIDR БД с GitHub?"
+        description="Снимок с GitHub заменит пулы всех провайдеров в локальной SQLite. Провайдеры, обновлённые локально позже даты снимка, и свои ASN/CIDR (custom-ips.txt) не затрагиваются. Файлы на узлах не изменятся до этапа 3."
+        confirmLabel="Загрузить с GitHub"
+        onConfirm={() => {
+          setConfirmSnapshot(false)
+          onDownloadSnapshot()
+        }}
+        alert={{
+          variant: 'warning',
+          title: 'Замена пулов провайдеров',
+          children:
+            'Текущие пулы провайдеров в SQLite будут заменены данными из последнего снимка на GitHub. При частичной загрузке часть провайдеров останется на прежних данных.',
+        }}
+      />
+
+      <ConfirmDialog
         open={confirmClear}
         onOpenChange={setConfirmClear}
         title="Очистить данные CIDR БД?"
         description={
-          selectedProviderFiles.length > 0 && selectedProviderFiles.length < providers.length
-            ? `Будут удалены записи SQLite для ${selectedProviderFiles.length} выбранных провайдеров. Файлы на узлах не затрагиваются.`
-            : 'Будут удалены все записи провайдеров в SQLite на контроллере. Файлы на узлах не затрагиваются.'
+          selectedProviderFiles.length === 0
+            ? 'Сначала выберите хотя бы одного провайдера на этапе 1.'
+            : selectedProviderFiles.length < providers.length
+              ? `Будут удалены записи SQLite для ${selectedProviderFiles.length} выбранных провайдеров. Файлы на узлах не затрагиваются.`
+              : 'Будут удалены все записи провайдеров в SQLite на контроллере. Файлы на узлах не затрагиваются.'
         }
         confirmLabel="Очистить"
         destructive

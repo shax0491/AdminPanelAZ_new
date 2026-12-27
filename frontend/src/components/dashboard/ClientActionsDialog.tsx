@@ -7,7 +7,6 @@ import {
   Gauge,
   Link2,
   Loader2,
-  QrCode,
   RefreshCw,
   Shield,
   Trash2,
@@ -15,32 +14,24 @@ import {
   Zap,
 } from 'lucide-react'
 import {
-  awg2PermanentBlock,
-  awg2TempBlock,
-  awg2Unblock,
-  awg3PermanentBlock,
-  awg3TempBlock,
-  awg3Unblock,
   ApiError,
-  createOneTimeLink,
   deleteConfig,
-  createPortalLink,
-  rotatePortalLink,
-  revokePortalLink,
   openvpnDisconnect,
-  openvpnPermanentBlock,
-  openvpnTempBlock,
-  openvpnUnblock,
   setConfigTags,
   updateConfig,
-  wgPermanentBlock,
   wgSetExpiry,
-  wgTempBlock,
-  wgUnblock,
 } from '@/api/client'
 import { setClientAccessUntil, syncClientAccessUntilFromOwner, type UnlockCodeProtocol } from '@/api/unlockCodes'
-import { dateInputToIso, isoToDateInput, parseAccessUntilConflict } from '@/lib/accessUntil'
-import { clientPortalActionConfirm, type ClientPortalAction } from '@/lib/clientPortalConfirm'
+import { accessDateToIso, isoToDateInput, parseAccessUntilConflict } from '@/lib/accessUntil'
+import {
+  copyConfigPortalLink,
+  permanentBlockConfig,
+  revokeConfigPortalLink,
+  rotateConfigPortalLink,
+  tempBlockConfig,
+  unblockConfig,
+} from '@/lib/configAccessOps'
+import { portalActionConfirm, type PortalAction } from '@/lib/portalConfirm'
 import {
   clearProfileTrafficLimits,
   formatProfileProtocols,
@@ -57,6 +48,7 @@ import ConfigOwnerSelect from '@/components/dashboard/ConfigOwnerSelect'
 import UnlockCodeCreateDialog from '@/components/dashboard/UnlockCodeCreateDialog'
 import ConfirmDialog, { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
 import { Badge } from '@/components/ui/badge'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -73,18 +65,16 @@ import { panelToday } from '@/lib/trafficPeriod'
 import {
   getConfigStatus,
   getDownloadFilename,
-  getProtocolBadgeVariant,
   hasAzProfiles,
   hasVpnProfiles,
   pickAzFile,
   pickVpnFile,
-  protocolLabel,
   type ProtocolTab,
 } from '@/lib/configCardUtils'
+import { protocolLabel } from '@/lib/vpnTypes'
 import { cn } from '@/lib/utils'
 import { formatDate } from '@/lib/datetime'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
-import { useNode } from '@/context/NodeContext'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
 import { useHaReplicaReadonly } from '@/hooks/useHaReplicaReadonly'
 import type {
@@ -110,11 +100,9 @@ interface ClientActionsDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   onRefresh: () => Promise<void>
-  onQr: (config: VpnConfig, path: string, filename: string) => Promise<void>
   onDownload: (config: VpnConfig, path: string, filename: string) => Promise<void>
   onNotifySuccess: (msg: string) => void
   onNotifyError: (msg: string) => void
-  showQrDownloads?: boolean
 }
 
 type PromptMode = 'number' | 'confirm' | 'renew' | 'expired-wg' | 'traffic-limit' | null
@@ -125,14 +113,12 @@ interface ActionItem {
   icon: React.ReactNode
   onClick: () => void
   hidden?: boolean
-  destructive?: boolean
   title?: string
 }
 
 interface AccessUntilConflictState {
   requestedIso: string | null
   userAccessUntil: string | null
-  clientAccessUntil: string | null
   /** Заполнено, когда конфликт пришёл из WG-флоу «Продлить срок». */
   extendDays?: number
 }
@@ -147,12 +133,10 @@ const statusIcons = {
 function ActionButton({
   action,
   busyAction,
-  fullWidth = false,
   destructive = false,
 }: {
   action: ActionItem
   busyAction: string | null
-  fullWidth?: boolean
   destructive?: boolean
 }) {
   const isBusy = busyAction === action.key
@@ -170,7 +154,6 @@ function ActionButton({
         // Override Button's default whitespace-nowrap so long RU labels wrap in the grid.
         'h-auto min-h-11 w-full min-w-0 items-start justify-center gap-1.5 !whitespace-normal px-3 py-2.5 text-left text-xs shadow-none',
         'hover:bg-accent/60',
-        fullWidth && 'col-span-full sm:col-span-2',
         destructive &&
           'border-destructive/35 text-destructive hover:bg-destructive/10 hover:text-destructive',
       )}
@@ -236,13 +219,10 @@ export default function ClientActionsDialog({
   open,
   onOpenChange,
   onRefresh,
-  onQr,
   onDownload,
   onNotifySuccess,
   onNotifyError,
-  showQrDownloads = true,
 }: ClientActionsDialogProps) {
-  const { activeNode } = useNode()
   const { isEnabled } = useFeatureModules()
   const clientPortalEnabled = isEnabled('client_portal')
   const unlockCodesEnabled = isEnabled('unlock_codes')
@@ -269,10 +249,20 @@ export default function ClientActionsDialog({
   const [descriptionValue, setDescriptionValue] = useState('')
   const [entryHostValue, setEntryHostValue] = useState('')
   const entryHosts = useEntryHosts()
+  const [tagsState, setTagsState] = useState<ConfigTag[]>(config?.tags ?? [])
   const [unlockCodeDialogOpen, setUnlockCodeDialogOpen] = useState(false)
 
+  useEffect(() => {
+    setTagsState(config?.tags ?? [])
+    setPortalUrl(null)
+    // Only a different config resets the chips: the saved set comes from the API response of
+    // the last tag click, and a parent refresh may still hand over the pre-click snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reset on config switch, not on every prop identity change
+  }, [config?.id])
+
   const isAdmin = userRole === 'admin'
-  const policyNodeName = policy?.node_name ?? activeNode?.name
+  const policyNodeName = policy?.node_name ?? null
+  const policyMissing = !policy
 
   useEffect(() => {
     if (!open) return
@@ -318,14 +308,14 @@ export default function ClientActionsDialog({
     )
     if (applied.length === 0) {
       throw new Error(
-        failed.map((item) => `${item.protocol}: ${item.message}`).join('; ') ||
+        failed.map((item) => `${protocolLabel(item.protocol)}: ${item.message}`).join('; ') ||
           'Не удалось установить лимит',
       )
     }
     if (failed.length > 0) {
       onNotifyError(
         `Лимит частично не применён: ${failed
-          .map((item) => `${item.protocol}: ${item.message}`)
+          .map((item) => `${protocolLabel(item.protocol)}: ${item.message}`)
           .join('; ')}`,
       )
     }
@@ -343,14 +333,14 @@ export default function ClientActionsDialog({
     )
     if (cleared.length === 0) {
       throw new Error(
-        failed.map((item) => `${item.protocol}: ${item.message}`).join('; ') ||
+        failed.map((item) => `${protocolLabel(item.protocol)}: ${item.message}`).join('; ') ||
           'Не удалось снять лимит',
       )
     }
     if (failed.length > 0) {
       onNotifyError(
         `Лимит частично не снят: ${failed
-          .map((item) => `${item.protocol}: ${item.message}`)
+          .map((item) => `${protocolLabel(item.protocol)}: ${item.message}`)
           .join('; ')}`,
       )
     }
@@ -361,19 +351,19 @@ export default function ClientActionsDialog({
     )
   }
 
-  const applyProfileAccessUntil = async (iso: string | null) => {
+  const applyProfileAccessUntil = async (iso: string | null, override = false) => {
     const protocols = orderedProfileProtocols(profileVpnTypes)
     if (protocols.length === 0) return
     const applied: typeof protocols = []
     const failed: Array<{ protocol: (typeof protocols)[number]; message: string }> = []
     for (const protocol of protocols) {
       try {
-        await setClientAccessUntil(protocol, config.client_name, iso, false)
+        await setClientAccessUntil(protocol, config.client_name, iso, override)
         applied.push(protocol)
       } catch (err) {
         // Конфликт со сроком владельца пробрасываем как есть — handleAccessUntilSave
         // ждёт ApiError, чтобы открыть диалог подтверждения.
-        if (parseAccessUntilConflict(err)) {
+        if (!override && parseAccessUntilConflict(err)) {
           throw err
         }
         failed.push({
@@ -384,75 +374,40 @@ export default function ClientActionsDialog({
     }
     if (applied.length === 0) {
       throw new Error(
-        failed.map((item) => `${item.protocol}: ${item.message}`).join('; ') ||
+        failed.map((item) => `${protocolLabel(item.protocol)}: ${item.message}`).join('; ') ||
           'Не удалось обновить срок доступа',
       )
     }
     if (failed.length > 0) {
       onNotifyError(
         `Срок доступа частично не обновлён: ${failed
-          .map((item) => `${item.protocol}: ${item.message}`)
+          .map((item) => `${protocolLabel(item.protocol)}: ${item.message}`)
           .join('; ')}`,
       )
     }
+    const prefix = override ? 'Срок доступа принудительно' : 'Срок доступа'
     onNotifySuccess(
       applied.length > 1
         ? iso
-          ? `Срок доступа обновлён для профиля (${formatProfileProtocols(applied)})`
-          : `Срок доступа сброшен для профиля (${formatProfileProtocols(applied)})`
+          ? `${prefix} обновлён для профиля (${formatProfileProtocols(applied)})`
+          : `${prefix} сброшен для профиля (${formatProfileProtocols(applied)})`
         : iso
-          ? 'Срок доступа обновлён'
-          : 'Срок доступа сброшен',
-    )
-  }
-
-  const applyProfileAccessUntilOverride = async (iso: string | null) => {
-    const protocols = orderedProfileProtocols(profileVpnTypes)
-    const applied: typeof protocols = []
-    const failed: Array<{ protocol: (typeof protocols)[number]; message: string }> = []
-    for (const protocol of protocols) {
-      try {
-        await setClientAccessUntil(protocol, config.client_name, iso, true)
-        applied.push(protocol)
-      } catch (err) {
-        failed.push({
-          protocol,
-          message: err instanceof ApiError ? err.message : 'ошибка',
-        })
-      }
-    }
-    if (applied.length === 0) {
-      throw new Error(
-        failed.map((item) => `${item.protocol}: ${item.message}`).join('; ') ||
-          'Не удалось обновить срок доступа',
-      )
-    }
-    if (failed.length > 0) {
-      onNotifyError(
-        `Срок доступа частично не обновлён: ${failed
-          .map((item) => `${item.protocol}: ${item.message}`)
-          .join('; ')}`,
-      )
-    }
-    onNotifySuccess(
-      applied.length > 1
-        ? iso
-          ? `Срок доступа принудительно обновлён для профиля (${formatProfileProtocols(applied)})`
-          : `Срок доступа принудительно сброшен для профиля (${formatProfileProtocols(applied)})`
-        : iso
-          ? 'Срок доступа принудительно обновлён'
-          : 'Срок доступа принудительно сброшен',
+          ? `${prefix} обновлён`
+          : `${prefix} сброшен`,
     )
   }
 
   const toggleConfigTag = async (tagId: number) => {
     if (!isAdmin) return
-    const current = new Set((config.tags ?? []).map((t) => t.id))
+    const current = new Set(tagsState.map((t) => t.id))
     if (current.has(tagId)) current.delete(tagId)
     else current.add(tagId)
     setBusyAction('tags')
     try {
-      await setConfigTags(config.id, [...current])
+      // The server replaces the whole set and returns it; use that list so a second
+      // click builds on the saved state, not on the stale snapshot passed with the dialog.
+      const saved = await setConfigTags(config.id, [...current])
+      setTagsState(Array.isArray(saved) ? saved : [])
       onNotifySuccess('Теги обновлены')
       await onRefresh()
     } catch (err) {
@@ -482,7 +437,7 @@ export default function ClientActionsDialog({
   const wgCertExpired = Boolean(policy?.expired) || blockMode === 'expired'
   const hasTrafficLimit = Boolean(policy?.traffic_limit_human || policy?.traffic_limit_bytes)
   const trafficLimitExceeded = Boolean(policy?.traffic_limit_exceeded) || blockMode === 'traffic_limit'
-  const status = getConfigStatus(config, tab, policy)
+  const status = getConfigStatus(config, policy)
   const StatusIcon = statusIcons[status.variant]
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
@@ -521,26 +476,16 @@ export default function ClientActionsDialog({
     setPromptMode('confirm')
   }
 
-  const handleOneTime = async (key: string, path: string) => {
-    setBusyAction(key)
-    try {
-      const link = await createOneTimeLink(config.id, path)
-      await navigator.clipboard.writeText(link.url)
-      onNotifySuccess('Одноразовая ссылка скопирована в буфер')
-    } catch (err) {
-      onNotifyError(err instanceof ApiError ? err.message : 'Ошибка формирования ссылки')
-    } finally {
-      setBusyAction(null)
-    }
-  }
-
   const handlePortalCopy = async () => {
     setBusyAction('portal-copy')
     try {
-      const link = await createPortalLink(config.client_name)
-      setPortalUrl(link.url)
-      await navigator.clipboard.writeText(link.url)
-      onNotifySuccess('Ссылка портала скопирована')
+      const result = await copyConfigPortalLink(config.client_name)
+      setPortalUrl(result.url)
+      onNotifySuccess(
+        result.copied
+          ? 'Ссылка портала скопирована'
+          : 'Ссылка портала создана — скопируйте её вручную',
+      )
     } catch (err) {
       onNotifyError(err instanceof ApiError ? err.message : 'Ошибка ссылки портала')
     } finally {
@@ -551,10 +496,13 @@ export default function ClientActionsDialog({
   const handlePortalRotate = async () => {
     setBusyAction('portal-rotate')
     try {
-      const link = await rotatePortalLink(config.client_name)
-      setPortalUrl(link.url)
-      await navigator.clipboard.writeText(link.url)
-      onNotifySuccess('Ссылка портала перевыпущена и скопирована')
+      const result = await rotateConfigPortalLink(config.client_name)
+      setPortalUrl(result.url)
+      onNotifySuccess(
+        result.copied
+          ? 'Ссылка портала перевыпущена и скопирована'
+          : 'Ссылка портала перевыпущена — скопируйте её вручную',
+      )
     } catch (err) {
       onNotifyError(err instanceof ApiError ? err.message : 'Ошибка перевыпуска')
     } finally {
@@ -565,7 +513,7 @@ export default function ClientActionsDialog({
   const handlePortalRevoke = async () => {
     setBusyAction('portal-revoke')
     try {
-      await revokePortalLink(config.client_name)
+      await revokeConfigPortalLink(config.client_name)
       setPortalUrl(null)
       onNotifySuccess('Ссылка портала отозвана')
     } catch (err) {
@@ -575,9 +523,9 @@ export default function ClientActionsDialog({
     }
   }
 
-  const confirmPortalAction = (action: ClientPortalAction) => {
+  const confirmPortalAction = (action: PortalAction) => {
     confirm({
-      ...clientPortalActionConfirm(action, config.client_name),
+      ...portalActionConfirm(action, config.client_name, 'клиенту'),
       destructive: true,
       onConfirm: () => (action === 'rotate' ? handlePortalRotate() : handlePortalRevoke()),
     })
@@ -589,17 +537,6 @@ export default function ClientActionsDialog({
       await onDownload(config, path, filename)
     } catch (err) {
       onNotifyError(err instanceof ApiError ? err.message : 'Ошибка скачивания')
-    } finally {
-      setBusyAction(null)
-    }
-  }
-
-  const handleFileQr = async (key: string, path: string, filename: string) => {
-    setBusyAction(key)
-    try {
-      await onQr(config, path, filename)
-    } catch (err) {
-      onNotifyError(err instanceof ApiError ? err.message : 'Ошибка QR-кода')
     } finally {
       setBusyAction(null)
     }
@@ -651,10 +588,10 @@ export default function ClientActionsDialog({
 
   const handleAccessUntilSave = async (confirmOverride = false) => {
     setBusyAction('access-until')
-    const nextIso = dateInputToIso(accessUntilValue)
+    const nextIso = accessDateToIso(accessUntilValue)
     try {
       if (confirmOverride) {
-        await applyProfileAccessUntilOverride(nextIso)
+        await applyProfileAccessUntil(nextIso, true)
         setAccessUntilConflict(null)
       } else {
         await applyProfileAccessUntil(nextIso)
@@ -666,7 +603,6 @@ export default function ClientActionsDialog({
         setAccessUntilConflict({
           requestedIso: nextIso,
           userAccessUntil: conflict.user_access_until,
-          clientAccessUntil: conflict.client_access_until,
         })
         return
       }
@@ -687,7 +623,6 @@ export default function ClientActionsDialog({
       setAccessUntilConflict({
         requestedIso: conflict.client_access_until,
         userAccessUntil: conflict.user_access_until,
-        clientAccessUntil: conflict.client_access_until,
         extendDays: days,
       })
       return
@@ -727,8 +662,9 @@ export default function ClientActionsDialog({
     }
     setPromptMode(null)
     await runAction('renew-cert', async () => {
-      await updateConfig(config.id, { cert_expire_days: days })
-      onNotifySuccess('Сертификат продлён')
+      const renewed = await updateConfig(config.id, { cert_expire_days: days })
+      if (renewed.cert_renew_warning) onNotifyError(renewed.cert_renew_warning)
+      else onNotifySuccess('Сертификат продлён')
       onOpenChange(false)
     })
   }
@@ -740,7 +676,7 @@ export default function ClientActionsDialog({
       return
     }
     await runAction('unblock', async () => {
-      await wgUnblock(config.client_name)
+      await unblockConfig(config)
       onNotifySuccess(
         wgAccessExpired
           ? 'Блокировка снята временно; при истёкшем доступе воркер снова отключит'
@@ -762,7 +698,7 @@ export default function ClientActionsDialog({
               `Укажите срок блокировки для клиента «${config.client_name}»`,
               '7',
               async (days) => {
-                await openvpnTempBlock(config.client_name, days)
+                await tempBlockConfig(config, days)
                 onNotifySuccess('Клиент временно заблокирован')
               },
             ),
@@ -774,7 +710,7 @@ export default function ClientActionsDialog({
           hidden: !canManage || !isBlocked || haReplicaReadonly,
           onClick: () =>
             runAction('unblock', async () => {
-              await openvpnUnblock(config.client_name)
+              await unblockConfig(config)
               onNotifySuccess(
                 blockMode === 'access_expired'
                   ? 'Блокировка снята временно; при истёкшем доступе воркер снова отключит'
@@ -853,7 +789,7 @@ export default function ClientActionsDialog({
                 `Укажите срок блокировки для клиента «${config.client_name}»`,
                 '7',
                 async (days) => {
-                  await (isAwg3 ? awg3TempBlock : awg2TempBlock)(config.client_name, days)
+                  await tempBlockConfig(config, days)
                   onNotifySuccess('Клиент временно заблокирован')
                 },
               ),
@@ -866,7 +802,7 @@ export default function ClientActionsDialog({
             hidden: !canManage || !['temp', 'permanent', 'access_expired'].includes(blockMode) || haReplicaReadonly,
             onClick: () =>
               runAction('unblock', async () => {
-                await (isAwg3 ? awg3Unblock : awg2Unblock)(config.client_name)
+                await unblockConfig(config)
                 onNotifySuccess(
                   blockMode === 'access_expired'
                     ? 'Блокировка снята временно; при истёкшем доступе воркер снова отключит'
@@ -921,7 +857,7 @@ export default function ClientActionsDialog({
               `Укажите срок блокировки для клиента «${config.client_name}»`,
               '7',
               async (days) => {
-                await wgTempBlock(config.client_name, days)
+                await tempBlockConfig(config, days)
                 onNotifySuccess('Клиент временно заблокирован')
               },
             ),
@@ -994,19 +930,12 @@ export default function ClientActionsDialog({
       label: 'Блокировать навсегда',
       icon: <Ban size={14} />,
           hidden: !canManage || isBlocked || haReplicaReadonly,
-      destructive: true,
       onClick: () =>
         askConfirm(
           'Бессрочная блокировка',
           `Заблокировать клиента «${config.client_name}» до ручной разблокировки?`,
           async () => {
-            if (isOpenVpn) {
-              await openvpnPermanentBlock(config.client_name)
-            } else if (isAwg2 || isAwg3) {
-              await (isAwg3 ? awg3PermanentBlock : awg2PermanentBlock)(config.client_name)
-            } else {
-              await wgPermanentBlock(config.client_name)
-            }
+            await permanentBlockConfig(config)
             onNotifySuccess('Клиент заблокирован')
           },
         ),
@@ -1016,7 +945,6 @@ export default function ClientActionsDialog({
       label: 'Удалить профиль',
       icon: <Trash2 size={14} />,
       hidden: !canDelete || haReplicaReadonly,
-      destructive: true,
       onClick: () =>
         askConfirm('Подтверждение удаления', `Удалить профиль «${config.client_name}»?`, async () => {
           await deleteConfig(config.id)
@@ -1108,7 +1036,7 @@ export default function ClientActionsDialog({
               </DialogDescription>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant={getProtocolBadgeVariant(tab)}>{protocolLabel(tab)}</Badge>
+              <ProtocolBadge protocol={tab} />
               <Badge variant={statusBadgeVariant} className="gap-1">
                 <StatusIcon size={12} />
                 {status.label}
@@ -1126,11 +1054,15 @@ export default function ClientActionsDialog({
                   AZ
                 </Badge>
               )}
-              {policyNodeName && (
+              {policyNodeName ? (
                 <Badge variant="outline" className="text-[10px]">
                   Политика: {policyNodeName}
                 </Badge>
-              )}
+              ) : policyMissing ? (
+                <Badge variant="outline" className="border-amber-500/40 text-[10px] text-amber-600 dark:text-amber-400">
+                  Политика не загружена
+                </Badge>
+              ) : null}
             </div>
           </DialogHeader>
 
@@ -1417,8 +1349,8 @@ export default function ClientActionsDialog({
               </ProfileSection>
             )}
 
-            {fileRows.length > 0 && showQrDownloads && (
-              <ProfileSection title="Файлы и доступ" description="Скачивание, QR и одноразовые ссылки.">
+            {fileRows.length > 0 && (
+              <ProfileSection title="Файлы профиля" description="Скачивание готовых файлов конфигурации.">
                 <div className="space-y-2">
                   {fileRows.map((row) => (
                     <div
@@ -1445,36 +1377,6 @@ export default function ClientActionsDialog({
                             <Download size={14} />
                           )}
                         </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="icon"
-                          className="h-8 w-8"
-                          title="QR-код"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleFileQr(`qr-${row.key}`, row.path, row.filename)}
-                        >
-                          {busyAction === `qr-${row.key}` ? (
-                            <Loader2 size={14} className="animate-spin" />
-                          ) : (
-                            <QrCode size={14} />
-                          )}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="icon"
-                          className="h-8 w-8"
-                          title="Одноразовая ссылка"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleOneTime(`link-${row.key}`, row.path)}
-                        >
-                          {busyAction === `link-${row.key}` ? (
-                            <Loader2 size={14} className="animate-spin" />
-                          ) : (
-                            <Link2 size={14} />
-                          )}
-                        </Button>
                       </div>
                     </div>
                   ))}
@@ -1486,7 +1388,7 @@ export default function ClientActionsDialog({
               <ProfileSection title="Теги" description="Метки для фильтрации и группировки.">
                 <div className="flex flex-wrap gap-2">
                   {allTags.map((tag) => {
-                    const active = (config.tags ?? []).some((t) => t.id === tag.id)
+                    const active = tagsState.some((t) => t.id === tag.id)
                     return (
                       <Button
                         key={tag.id}

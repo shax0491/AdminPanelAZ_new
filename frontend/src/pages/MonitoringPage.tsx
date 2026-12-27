@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { Navigate } from 'react-router-dom'
 import {
   Activity,
@@ -8,7 +9,9 @@ import {
   Hash,
   LayoutDashboard,
   Loader2,
+  Network,
   Radio,
+  ScrollText,
   Search,
   Server,
   Users,
@@ -28,13 +31,11 @@ import {
   type StreamHandle,
 } from '@/api/client'
 import GeoRoutingHintBanner from '@/components/dashboard/GeoRoutingHintBanner'
-import MonitoringCharts from '@/components/monitoring/MonitoringCharts'
 import { formatBytes, totalTraffic } from '@/lib/trafficFormat'
 import MonitoringConnectionsList, {
   buildMonitoringConnectionRows,
   type DeviceDisconnectTarget,
 } from '@/components/monitoring/MonitoringConnectionsList'
-import MonitoringGeoSummary from '@/components/monitoring/MonitoringGeoSummary'
 import MonitoringUsersList from '@/components/monitoring/MonitoringUsersList'
 import NodeSummaryCard from '@/components/monitoring/NodeSummaryCard'
 import { awgTransferTotal, liveConnectionsDescription, nodeOnlineSummary, onlineMetricLabel } from '@/lib/awgMonitoring'
@@ -43,18 +44,18 @@ import {
   ResourceMetricInline,
 } from '@/components/monitoring/nodeSummaryMetrics'
 import PageSectionHeader from '@/components/shared/PageSectionHeader'
+import HaReplicaBanner from '@/components/dashboard/HaReplicaBanner'
 import ViewModeToggle from '@/components/shared/ViewModeToggle'
 import { DOCS } from '@/lib/docsUrls'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
 import ResponsiveDataView from '@/components/shared/ResponsiveDataView'
 import { getConnectionDisplayAddress, getConnectionGeoLabel } from '@/components/monitoring/ConnectionAddress'
-import PanelResourceHistoryCharts from '@/components/monitoring/PanelResourceHistoryCharts'
-import ResourceHistoryCharts from '@/components/monitoring/ResourceHistoryCharts'
 import AutoRefreshControl from '@/components/noc/AutoRefreshControl'
 import NocConnectionFilters, {
   minDurationSeconds,
   NOC_FILTER_NONE,
   type MinDurationFilter,
+  type NocSortDir,
   type NocSortKey,
 } from '@/components/noc/NocConnectionFilters'
 import NocDataFreshness from '@/components/noc/NocDataFreshness'
@@ -63,6 +64,7 @@ import ServiceMatrix from '@/components/noc/ServiceMatrix'
 import { NodeBadge, NodeStatusBadge } from '@/components/NodeSelector'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import EmptyState from '@/components/ui/EmptyState'
+import Spinner from '@/components/ui/Spinner'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -93,12 +95,17 @@ import { useNode } from '@/context/NodeContext'
 import { useNotifications } from '@/context/NotificationContext'
 import { useProgress } from '@/context/ProgressContext'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
+import { useHaReplicaReadonly } from '@/hooks/useHaReplicaReadonly'
 import { useConnectionRates } from '@/hooks/useConnectionRates'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
+import { usePageTab } from '@/hooks/usePageTab'
 import { isDocumentHidden } from '@/hooks/useIntervalWhenVisible'
-import { formatDateTime } from '@/lib/datetime'
+import { formatDateTime, parseTimestamp } from '@/lib/datetime'
 import { groupConnectionsByOwner } from '@/lib/connectionUserGroups'
 import { cn } from '@/lib/utils'
 import { isWireGuardOnline } from '@/lib/wireguardStatus'
+import { createStorage } from '@/lib/safeStorage'
+import { protocolLabel } from '@/lib/vpnTypes'
 import type {
   ConnectionHistoryResponse,
   MonitoringNodeSummary,
@@ -108,33 +115,83 @@ import type {
   ResourceHistory,
 } from '@/types'
 
+// Тяжёлые вкладки и графики грузим отдельными чанками: иначе их код и recharts
+// попадают в чанк MonitoringPage и оттуда в общие чанки соседних страниц
+// (см. scripts/check-entry-chunks.mjs).
+const TrafficHubPage = lazy(() => import('@/pages/TrafficHubPage'))
+const LogsPage = lazy(() => import('@/pages/LogsPage'))
+const ServerMonitorPage = lazy(() => import('@/pages/ServerMonitorPage'))
+const MonitoringCharts = lazy(() => import('@/components/monitoring/MonitoringCharts'))
+const MonitoringGeoSummary = lazy(() => import('@/components/monitoring/MonitoringGeoSummary'))
+const ResourceHistoryCharts = lazy(() => import('@/components/monitoring/ResourceHistoryCharts'))
+const PanelResourceHistoryCharts = lazy(() => import('@/components/monitoring/PanelResourceHistoryCharts'))
+
 const REFRESH_INTERVAL = 10
+/** Один и тот же пустой список: новый на каждой перерисовке заставлял бы пересчитывать таблицу. */
+const NO_ROWS: never[] = []
+
 /** Incidents rebuild probes nodes; refresh far less often than SSE overview. */
 const INCIDENTS_REFRESH_INTERVAL_MS = 60_000
 const STORAGE_PREFIX = 'noc-monitoring'
+const storage = createStorage(STORAGE_PREFIX)
+
+function isStaleOverviewSnapshot(current?: string | null, incoming?: string | null) {
+  if (!current || !incoming) return false
+  const currentMs = parseTimestamp(current)?.getTime()
+  const incomingMs = parseTimestamp(incoming)?.getTime()
+  if (currentMs == null || incomingMs == null) return false
+  return incomingMs < currentMs
+}
 
 type MonitoringScope = 'node' | 'all'
 type ConnectionsViewMode = 'configs' | 'users'
 type ProtocolFilter = 'all' | 'openvpn' | 'wireguard' | 'amneziawg2' | 'amneziawg3'
 const PROTOCOL_FILTER_VALUES = ['all', 'openvpn', 'wireguard', 'amneziawg2', 'amneziawg3'] as const
 
-function readStored<T extends string>(key: string, allowed: readonly T[]): T | null {
-  if (typeof window === 'undefined') return null
-  try {
-    const value = window.localStorage.getItem(`${STORAGE_PREFIX}:${key}`)
-    return value && (allowed as readonly string[]).includes(value) ? (value as T) : null
-  } catch {
-    return null
-  }
+/** Вкладки «Наблюдения» (второй уровень после сайдбара). */
+type MonitoringTab = 'connections' | 'services' | 'traffic' | 'resources' | 'logs'
+/** Чипы-сегменты вкладки «Ресурсы»: что именно показываем. */
+type ResourceScopeTab = 'node' | 'panel' | 'host'
+
+const TAB_META: Record<MonitoringTab, { label: string; icon: typeof Server; docsHref: string; description: string }> = {
+  connections: {
+    label: 'Подключения',
+    icon: Wifi,
+    docsHref: DOCS.monitoring,
+    description: `Активные VPN-подключения ${protocolLabel('openvpn')} и ${protocolLabel('wireguard')} в реальном времени`,
+  },
+  services: {
+    label: 'Службы',
+    icon: Server,
+    docsHref: DOCS.monitoring,
+    description: 'Матрица служб узла и их состояние',
+  },
+  traffic: {
+    label: 'Трафик',
+    icon: Network,
+    docsHref: DOCS.traffic,
+    description: 'Накопленная статистика RX/TX по клиентам VPN и AntiZapret',
+  },
+  resources: {
+    label: 'Ресурсы',
+    icon: Cpu,
+    docsHref: DOCS.serverMonitor,
+    description: 'История CPU, RAM и диска узла, панели и хоста',
+  },
+  logs: {
+    label: 'Журналы',
+    icon: ScrollText,
+    docsHref: DOCS.logs,
+    description: 'События OpenVPN, действия администраторов, сокеты и уведомления',
+  },
 }
 
-function writeStored(key: string, value: string) {
-  if (typeof window === 'undefined') return
-  try {
-    window.localStorage.setItem(`${STORAGE_PREFIX}:${key}`, value)
-  } catch {
-    /* ignore quota / privacy mode */
-  }
+type SegmentOption<T extends string> = {
+  id: T
+  label: string
+  icon?: typeof Server
+  /** Дополнительный бейдж, виден только у активного сегмента. */
+  hint?: ReactNode
 }
 
 type SummaryCardProps = {
@@ -162,20 +219,33 @@ function SummaryCard({ label, value, icon: Icon, sub, accent }: SummaryCardProps
   )
 }
 
-type ScopeToggleProps = {
-  value: MonitoringScope
-  onChange: (scope: MonitoringScope) => void
-  nodesOnline?: number
-  nodesTotal?: number
+type ChipSegmentsProps<T extends string> = {
+  value: T
+  onChange: (value: T) => void
+  options: SegmentOption<T>[]
+  ariaLabel: string
 }
 
-function ScopeToggle({ value, onChange, nodesOnline, nodesTotal }: ScopeToggleProps) {
-  const options: { id: MonitoringScope; label: string; icon: typeof Server }[] = [
-    { id: 'node', label: 'Активный узел', icon: Server },
-    { id: 'all', label: 'Все узлы', icon: Globe },
-  ]
+/** Заглушка до подгрузки чанка с recharts: без неё графики тянут панель на первом кадре. */
+function ChartFallback() {
   return (
-    <div className="inline-flex h-9 items-center rounded-lg border bg-muted/40 p-0.5">
+    <Card>
+      <CardContent className="p-4">
+        <Skeleton className="h-4 w-40" />
+        <Skeleton className="mt-4 h-56 w-full" />
+      </CardContent>
+    </Card>
+  )
+}
+
+/** Чипы-сегменты третьего уровня: охват NOC и область «Ресурсов». */
+function ChipSegments<T extends string>({ value, onChange, options, ariaLabel }: ChipSegmentsProps<T>) {
+  return (
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      className="inline-flex h-9 items-center rounded-lg border bg-muted/40 p-0.5"
+    >
       {options.map((opt) => {
         const active = value === opt.id
         const Icon = opt.icon
@@ -192,13 +262,9 @@ function ScopeToggle({ value, onChange, nodesOnline, nodesTotal }: ScopeTogglePr
                 : 'text-muted-foreground hover:text-foreground',
             )}
           >
-            <Icon size={14} />
+            {Icon && <Icon size={14} />}
             {opt.label}
-            {opt.id === 'all' && active && nodesTotal != null && (
-              <span className="ml-0.5 rounded bg-primary/10 px-1 text-[10px] font-semibold tabular-nums text-primary">
-                {nodesOnline ?? 0}/{nodesTotal}
-              </span>
-            )}
+            {active && opt.hint}
           </button>
         )
       })}
@@ -212,68 +278,124 @@ export default function MonitoringPage() {
   const { isEnabled } = useFeatureModules()
   const awg2Enabled = isEnabled('awg2')
   const awg3Enabled = isEnabled('awg3')
+  const logsDashboardEnabled = isEnabled('logs_dashboard')
+  const trafficSyncEnabled = isEnabled('traffic_sync')
+  const serverMonitorEnabled = isEnabled('server_monitor')
+  const actionLogsEnabled = isEnabled('action_logs')
   const isAdmin = user?.role === 'admin'
+  const haReplicaReadonly = useHaReplicaReadonly()
+
+  // Вкладки фильтруются по флагам: пустых не показываем. Роль user в панели
+  // видит только «Трафик» (раньше у неё был отдельный маршрут /traffic).
+  const availableTabs = useMemo<MonitoringTab[]>(() => {
+    if (!isAdmin) return trafficSyncEnabled ? ['traffic'] : []
+    const tabs: MonitoringTab[] = []
+    if (logsDashboardEnabled) tabs.push('connections', 'services')
+    if (trafficSyncEnabled) tabs.push('traffic')
+    if (logsDashboardEnabled || serverMonitorEnabled) tabs.push('resources')
+    if (logsDashboardEnabled || actionLogsEnabled) tabs.push('logs')
+    return tabs
+  }, [isAdmin, logsDashboardEnabled, trafficSyncEnabled, serverMonitorEnabled, actionLogsEnabled])
+
+  const [tab, setTab] = usePageTab<MonitoringTab>({ tabs: availableTabs })
+
+  const resourceChipOptions = useMemo<SegmentOption<ResourceScopeTab>[]>(() => {
+    const options: SegmentOption<ResourceScopeTab>[] = []
+    if (logsDashboardEnabled) {
+      options.push({ id: 'node', label: 'Узел', icon: Server })
+      options.push({ id: 'panel', label: 'Панель', icon: LayoutDashboard })
+    }
+    if (serverMonitorEnabled) options.push({ id: 'host', label: 'Хост', icon: Cpu })
+    return options
+  }, [logsDashboardEnabled, serverMonitorEnabled])
+
+  const [resourceScope, setResourceScope] = usePageTab<ResourceScopeTab>({
+    tabs: resourceChipOptions.map((option) => option.id),
+    param: 'scope',
+  })
+
+  /** Подключения и «Службы» — это прежний NOC: данные, лента событий и шапка с автообновлением. */
+  const nocActive = tab === 'connections' || tab === 'services'
   const { success, error: notifyError } = useNotifications()
   const { confirm, dialogProps } = useConfirmDialog()
   const { startGlobal, doneGlobal } = useProgress()
-  const [scope, setScope] = useState<MonitoringScope>(() => readStored('scope', ['node', 'all'] as const) ?? 'node')
-  const [scopeInitialized, setScopeInitialized] = useState(() => readStored('scope', ['node', 'all'] as const) != null)
+  const [scope, setScope] = useState<MonitoringScope>(() => storage.readChoice('scope', ['node', 'all'] as const) ?? 'node')
+  const [scopeInitialized, setScopeInitialized] = useState(() => storage.readChoice('scope', ['node', 'all'] as const) != null)
   const [haMode, setHaMode] = useState<'dedupe' | 'raw'>(
-    () => readStored('haMode', ['dedupe', 'raw'] as const) ?? 'dedupe',
+    () => storage.readChoice('haMode', ['dedupe', 'raw'] as const) ?? 'dedupe',
   )
-  const [data, setData] = useState<MonitoringOverview | null>(null)
+  const [overviewState, setOverviewState] = useState<{ key: string; data: MonitoringOverview } | null>(null)
   const [incidents, setIncidents] = useState<NocIncidentItem[]>([])
-  const [connectionHistory, setConnectionHistory] = useState<ConnectionHistoryResponse | null>(null)
   const [connectionHistoryPeriod, setConnectionHistoryPeriod] = useState<'1h' | '6h' | '24h'>('1h')
+  const [connectionHistoryState, setConnectionHistoryState] = useState<{
+    key: string
+    data: ConnectionHistoryResponse
+  } | null>(null)
+  const [connectionHistoryErrorState, setConnectionHistoryErrorState] = useState<{
+    key: string
+    message: string
+  } | null>(null)
   const [connectionHistoryLoading, setConnectionHistoryLoading] = useState(false)
   const [liveLoading, setLiveLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadErrorState, setLoadErrorState] = useState<{ key: string; message: string } | null>(null)
+  const [streamErrorState, setStreamErrorState] = useState<{ key: string; message: string } | null>(null)
   const [autoRefresh, setAutoRefresh] = useState(true)
-  const [countdown, setCountdown] = useState(REFRESH_INTERVAL)
   const [search, setSearch] = useState('')
   const [connectionsView, setConnectionsView] = useState<ConnectionsViewMode>(
-    () => readStored('connectionsView', ['configs', 'users'] as const) ?? 'configs',
+    () => storage.readChoice('connectionsView', ['configs', 'users'] as const) ?? 'configs',
   )
-  const [onlineOnly, setOnlineOnly] = useState(() => readStored('onlineOnly', ['true', 'false'] as const) !== 'false')
+  const [onlineOnly, setOnlineOnly] = useState(() => storage.readChoice('onlineOnly', ['true', 'false'] as const) !== 'false')
   const [protocolFilter, setProtocolFilter] = useState<ProtocolFilter>(
-    () => readStored('protocol', PROTOCOL_FILTER_VALUES) ?? 'all',
+    () => storage.readChoice('protocol', PROTOCOL_FILTER_VALUES) ?? 'all',
   )
-  const [filterNode, setFilterNode] = useState(() => {
-    try {
-      return window.localStorage.getItem(`${STORAGE_PREFIX}:filterNode`) || ''
-    } catch {
-      return ''
-    }
-  })
-  const [filterCity, setFilterCity] = useState(() => {
-    try {
-      return window.localStorage.getItem(`${STORAGE_PREFIX}:filterCity`) || ''
-    } catch {
-      return ''
-    }
-  })
-  const [filterIsp, setFilterIsp] = useState(() => {
-    try {
-      return window.localStorage.getItem(`${STORAGE_PREFIX}:filterIsp`) || ''
-    } catch {
-      return ''
-    }
-  })
+  const [filterNode, setFilterNode] = useState(() => storage.read('filterNode') || '')
+  const [filterCity, setFilterCity] = useState(() => storage.read('filterCity') || '')
+  const [filterIsp, setFilterIsp] = useState(() => storage.read('filterIsp') || '')
   const [minDuration, setMinDuration] = useState<MinDurationFilter>(
-    () => readStored('minDuration', ['any', '15m', '1h', '4h'] as const) ?? 'any',
+    () => storage.readChoice('minDuration', ['any', '15m', '1h', '4h'] as const) ?? 'any',
   )
   const [sortKey, setSortKey] = useState<NocSortKey>(
-    () => readStored('sortKey', ['client', 'traffic', 'time', 'rate', 'duration'] as const) ?? 'traffic',
+    () => storage.readChoice('sortKey', ['client', 'traffic', 'time', 'rate', 'duration'] as const) ?? 'traffic',
   )
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>(
-    () => readStored('sortDir', ['asc', 'desc'] as const) ?? 'desc',
+  const [sortDir, setSortDir] = useState<NocSortDir>(
+    () => storage.readChoice('sortDir', ['asc', 'desc'] as const) ?? 'desc',
   )
   const [restartingService, setRestartingService] = useState<string | null>(null)
   const [resourcePeriod, setResourcePeriod] = useState<'1d' | '7d' | '30d'>('1d')
   const [panelResourcePeriod, setPanelResourcePeriod] = useState<'1d' | '7d' | '30d'>('1d')
-  const [resourceHistory, setResourceHistory] = useState<ResourceHistory | null>(null)
+  const [resourceHistoryState, setResourceHistoryState] = useState<{
+    key: string
+    data: ResourceHistory
+  } | null>(null)
+  const [resourceErrorState, setResourceErrorState] = useState<{
+    key: string
+    message: string
+  } | null>(null)
   const [resourceLoading, setResourceLoading] = useState(false)
+  const overviewKey = `${activeNode?.id ?? 'none'}|${scope}|${haMode}`
+  const connectionHistoryKey = `${overviewKey}|${connectionHistoryPeriod}`
+  const resourceHistoryKey = `${activeNode?.id ?? 'none'}|${resourcePeriod}`
+  const overviewStateRef = useRef<{ key: string; data: MonitoringOverview } | null>(null)
+  const overviewKeyRef = useRef(overviewKey)
+  overviewKeyRef.current = overviewKey
+  const streamErrorRef = useRef<string | null>(null)
+  const data = overviewState?.key === overviewKey ? overviewState.data : null
+  const loadError = loadErrorState?.key === overviewKey ? loadErrorState.message : null
+  const streamError = streamErrorState?.key === overviewKey ? streamErrorState.message : null
+  const connectionHistory =
+    connectionHistoryState?.key === connectionHistoryKey ? connectionHistoryState.data : null
+  const connectionHistoryError =
+    connectionHistoryErrorState?.key === connectionHistoryKey
+      ? connectionHistoryErrorState.message
+      : null
+  const resourceHistory =
+    resourceHistoryState?.key === resourceHistoryKey ? resourceHistoryState.data : null
+  const resourceError =
+    resourceErrorState?.key === resourceHistoryKey ? resourceErrorState.message : null
+  const isFederated = scope === 'all'
+  /** Когда по этому экрану последний раз пришли данные — потоком или запросом. */
+  const liveAtRef = useRef(0)
   const loadRef = useRef<(opts?: { initial?: boolean; manual?: boolean }) => Promise<void>>()
   const lastIncidentsAtRef = useRef(0)
   const activeNodeIdRef = useRef(activeNode?.id)
@@ -309,20 +431,49 @@ export default function MonitoringPage() {
     return request
   }, [])
 
-  const loadConnectionHistory = useCallback(async (period: '1h' | '6h' | '24h', historyScope: MonitoringScope) => {
-    setConnectionHistoryLoading(true)
-    try {
-      setConnectionHistory(await getConnectionHistory(period, historyScope))
-    } catch {
-      /* chart falls back to live tail */
-    } finally {
-      setConnectionHistoryLoading(false)
+  const requests = useLatestRequest(overviewKey)
+  const connectionHistoryRequests = useLatestRequest(connectionHistoryKey)
+  const resourceHistoryRequests = useLatestRequest(resourceHistoryKey)
+
+  const applyOverview = useCallback((incoming: MonitoringOverview, key: string) => {
+    const current = overviewStateRef.current
+    if (current && current.key === key && isStaleOverviewSnapshot(current.data.timestamp, incoming.timestamp)) {
+      return false
     }
+    overviewStateRef.current = { key, data: incoming }
+    setOverviewState(overviewStateRef.current)
+    return true
   }, [])
+
+  const loadConnectionHistory = useCallback(
+    async (
+      period: '1h' | '6h' | '24h',
+      historyScope: MonitoringScope,
+      historyHaMode: 'dedupe' | 'raw',
+    ) => {
+      const isCurrent = connectionHistoryRequests.begin()
+      setConnectionHistoryLoading(true)
+      try {
+        const history = await getConnectionHistory(period, historyScope, historyHaMode)
+        if (!isCurrent()) return
+        setConnectionHistoryState({ key: connectionHistoryKey, data: history })
+        setConnectionHistoryErrorState(null)
+      } catch (err) {
+        if (!isCurrent()) return
+        setConnectionHistoryState(null)
+        const message = err instanceof ApiError ? err.message : 'Ошибка загрузки истории подключений'
+        setConnectionHistoryErrorState({ key: connectionHistoryKey, message })
+      } finally {
+        if (isCurrent()) setConnectionHistoryLoading(false)
+      }
+    },
+    [connectionHistoryRequests, connectionHistoryKey],
+  )
 
   const load = useCallback(
     async (opts: { initial?: boolean; manual?: boolean } = {}) => {
       const { initial = false, manual = false } = opts
+      const isCurrent = requests.begin()
       if (initial) {
         setLiveLoading(true)
         startGlobal()
@@ -330,22 +481,43 @@ export default function MonitoringPage() {
         setRefreshing(true)
       }
       try {
-        setData(await getMonitoring(scope, haMode))
-        setLoadError(null)
+        const overview = await getMonitoring(scope, haMode, { bypassCache: manual })
+        if (!isCurrent()) return
+        liveAtRef.current = Date.now()
+        const applied = applyOverview(overview, overviewKey)
+        setLoadErrorState(null)
         void refreshIncidents({ force: manual })
-        if (manual) success('Данные мониторинга обновлены')
-        setCountdown(REFRESH_INTERVAL)
+        if (manual) {
+          if (overview.served_from_cache) success('Данные мониторинга из кэша')
+          else if (applied) success('Данные мониторинга обновлены')
+        }
       } catch (err) {
+        if (!isCurrent()) return
         const message = err instanceof ApiError ? err.message : 'Ошибка загрузки мониторинга'
-        setLoadError(message)
+        setLoadErrorState({ key: overviewKey, message })
         notifyError(message)
       } finally {
-        setLiveLoading(false)
-        setRefreshing(false)
+        // Ответ устаревшего запроса не должен гасить состояние живой загрузки.
+        if (isCurrent()) {
+          setLiveLoading(false)
+          setRefreshing(false)
+        }
+        // Счётчик прогресса парный к startGlobal выше: снимать его нужно всегда.
         if (initial) doneGlobal()
       }
     },
-    [startGlobal, doneGlobal, success, notifyError, scope, haMode, refreshIncidents],
+    [
+      startGlobal,
+      doneGlobal,
+      success,
+      notifyError,
+      scope,
+      haMode,
+      overviewKey,
+      applyOverview,
+      refreshIncidents,
+      requests,
+    ],
   )
 
   loadRef.current = load
@@ -357,15 +529,15 @@ export default function MonitoringPage() {
   }, [nodesLoading, nodes.length, scopeInitialized])
 
   useEffect(() => {
-    if (scopeInitialized) writeStored('scope', scope)
+    if (scopeInitialized) storage.write('scope', scope)
   }, [scope, scopeInitialized])
 
   useEffect(() => {
-    writeStored('onlineOnly', String(onlineOnly))
+    storage.write('onlineOnly', String(onlineOnly))
   }, [onlineOnly])
 
   useEffect(() => {
-    writeStored('protocol', protocolFilter)
+    storage.write('protocol', protocolFilter)
   }, [protocolFilter])
 
   useEffect(() => {
@@ -378,97 +550,125 @@ export default function MonitoringPage() {
   }, [awg2Enabled, awg3Enabled, protocolFilter])
 
   useEffect(() => {
-    writeStored('haMode', haMode)
+    storage.write('haMode', haMode)
   }, [haMode])
 
   useEffect(() => {
-    writeStored('filterNode', filterNode)
+    if (!isFederated && filterNode) setFilterNode('')
+  }, [isFederated, filterNode])
+
+  useEffect(() => {
+    storage.write('filterNode', filterNode)
   }, [filterNode])
 
   useEffect(() => {
-    writeStored('filterCity', filterCity)
+    storage.write('filterCity', filterCity)
   }, [filterCity])
 
   useEffect(() => {
-    writeStored('filterIsp', filterIsp)
+    storage.write('filterIsp', filterIsp)
   }, [filterIsp])
 
   useEffect(() => {
-    writeStored('minDuration', minDuration)
+    storage.write('minDuration', minDuration)
   }, [minDuration])
 
   useEffect(() => {
-    writeStored('sortKey', sortKey)
+    storage.write('sortKey', sortKey)
   }, [sortKey])
 
   useEffect(() => {
-    writeStored('sortDir', sortDir)
+    storage.write('sortDir', sortDir)
   }, [sortDir])
 
   const loadResourceHistory = useCallback(
     async (period: '1d' | '7d' | '30d') => {
+      const isCurrent = resourceHistoryRequests.begin()
       setResourceLoading(true)
       try {
-        setResourceHistory(await getResourceHistory(period))
+        const history = await getResourceHistory(period)
+        if (!isCurrent()) return
+        setResourceHistoryState({ key: resourceHistoryKey, data: history })
+        setResourceErrorState(null)
       } catch (err) {
+        if (!isCurrent()) return
+        setResourceHistoryState(null)
         const message = err instanceof ApiError ? err.message : 'Ошибка загрузки истории ресурсов'
+        setResourceErrorState({ key: resourceHistoryKey, message })
         notifyError(message)
       } finally {
-        setResourceLoading(false)
+        if (isCurrent()) setResourceLoading(false)
       }
     },
-    [notifyError],
+    [notifyError, resourceHistoryKey, resourceHistoryRequests],
   )
 
   const scopeReady = !nodeLoading && scopeInitialized
 
   useEffect(() => {
-    if (!scopeReady) return
+    if (overviewStateRef.current && overviewStateRef.current.key !== overviewKey) {
+      overviewStateRef.current = null
+      setOverviewState(null)
+    }
+  }, [overviewKey])
+
+  useEffect(() => {
+    if (!scopeReady || !nocActive) return
     load({ initial: true })
-  }, [load, activeNode?.id, scope, haMode, scopeReady])
+  }, [load, activeNode?.id, scope, haMode, scopeReady, nocActive])
 
   useEffect(() => {
     if (nodeLoading) return
+    if (tab !== 'resources' || resourceScope !== 'node') return
     loadResourceHistory(resourcePeriod)
-  }, [loadResourceHistory, nodeLoading, activeNode?.id, resourcePeriod])
+  }, [loadResourceHistory, nodeLoading, activeNode?.id, resourcePeriod, tab, resourceScope])
 
   useEffect(() => {
-    if (!scopeReady) return
-    void loadConnectionHistory(connectionHistoryPeriod, scope)
-  }, [loadConnectionHistory, connectionHistoryPeriod, scope, scopeReady, activeNode?.id])
+    if (!scopeReady || !nocActive) return
+    void loadConnectionHistory(connectionHistoryPeriod, scope, haMode)
+  }, [
+    loadConnectionHistory,
+    connectionHistoryPeriod,
+    scope,
+    haMode,
+    scopeReady,
+    activeNode?.id,
+    nocActive,
+  ])
 
   useEffect(() => {
-    if (!autoRefresh || !scopeReady) return
+    if (!autoRefresh || !scopeReady || !nocActive) return
 
+    const streamKey = overviewKey
     let stream: StreamHandle | null = null
-    let tick: ReturnType<typeof setInterval> | undefined
 
     const disconnect = () => {
       stream?.close()
       stream = null
-      if (tick !== undefined) {
-        clearInterval(tick)
-        tick = undefined
-      }
     }
 
     const connect = () => {
       disconnect()
       stream = openMonitoringStream(
         (payload) => {
-          setData(payload)
-          setLoadError(null)
-          setCountdown(REFRESH_INTERVAL)
+          if (overviewKeyRef.current !== streamKey) return
+          liveAtRef.current = Date.now()
+          applyOverview(payload, streamKey)
+          setLoadErrorState(null)
+          setStreamErrorState(null)
+          streamErrorRef.current = null
           void refreshIncidents()
         },
-        () => {},
+        (message) => {
+          setStreamErrorState({ key: streamKey, message })
+          if (streamErrorRef.current !== message) {
+            streamErrorRef.current = message
+            notifyError(message)
+          }
+        },
         scope,
         haMode,
       )
-      tick = setInterval(() => {
-        if (isDocumentHidden()) return
-        setCountdown((c) => (c <= 1 ? REFRESH_INTERVAL : c - 1))
-      }, 1000)
     }
 
     const onVisibility = () => {
@@ -488,24 +688,31 @@ export default function MonitoringPage() {
       disconnect()
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [autoRefresh, scopeReady, scope, haMode, activeNode?.id, refreshIncidents])
+  }, [
+    autoRefresh,
+    scopeReady,
+    scope,
+    haMode,
+    activeNode?.id,
+    overviewKey,
+    applyOverview,
+    refreshIncidents,
+    notifyError,
+    nocActive,
+  ])
 
-  const isFederated = scope === 'all' || data?.scope === 'all'
   const showNodeColumn = isFederated
   const hasMultipleNodes = nodes.length > 1
 
   const nodeOffline = activeNode?.status === 'offline'
   const nodeUnknown = activeNode?.status === 'unknown'
 
-  const openvpnClients = data?.openvpn_clients ?? []
-  const wireguardPeers = data?.wireguard_peers ?? []
-  const amneziawg2Peers = awg2Enabled ? (data?.amneziawg2_peers ?? []) : []
+  const openvpnClients = data?.openvpn_clients ?? NO_ROWS
+  const wireguardPeers = data?.wireguard_peers ?? NO_ROWS
+  const amneziawg2Peers = awg2Enabled ? (data?.amneziawg2_peers ?? NO_ROWS) : NO_ROWS
   const wgActive = wireguardPeers.filter(isWireGuardOnline).length
   const awg2Active = amneziawg2Peers.filter(isWireGuardOnline).length
-  const amneziawg3Peers = useMemo(
-    () => (awg3Enabled ? (data?.amneziawg3_peers ?? []) : []),
-    [awg3Enabled, data?.amneziawg3_peers],
-  )
+  const amneziawg3Peers = awg3Enabled ? (data?.amneziawg3_peers ?? NO_ROWS) : NO_ROWS
   const awg3Active = amneziawg3Peers.filter(isWireGuardOnline).length
   const totalConnections = openvpnClients.length + wgActive + awg2Active + awg3Active
   const activeServices = data?.services.filter((s) => s.active).length ?? 0
@@ -514,7 +721,7 @@ export default function MonitoringPage() {
   const searchQuery = search.trim().toLowerCase()
 
   useEffect(() => {
-    writeStored('connectionsView', connectionsView)
+    storage.write('connectionsView', connectionsView)
   }, [connectionsView])
 
   const matchesWgPeerSearch = useCallback(
@@ -590,26 +797,19 @@ export default function MonitoringPage() {
   const showWireGuard = protocolFilter === 'all' || protocolFilter === 'wireguard'
   const showAmneziaWg2 =
     awg2Enabled && (protocolFilter === 'all' || protocolFilter === 'amneziawg2')
-  const visibleOpenVpn = showOpenVpn ? filteredOpenVpn : []
-  const visibleWireGuardList = showWireGuard ? visibleWireGuard : []
-  const visibleAmneziaWg2List = showAmneziaWg2 ? visibleAmneziaWg2 : []
   const showAmneziaWg3 =
     awg3Enabled && (protocolFilter === 'all' || protocolFilter === 'amneziawg3')
-  const visibleAmneziaWg3List = useMemo(
-    () => (showAmneziaWg3 ? visibleAmneziaWg3 : []),
-    [showAmneziaWg3, visibleAmneziaWg3],
-  )
-  const visibleCount =
-    visibleOpenVpn.length +
-    visibleWireGuardList.length +
-    visibleAmneziaWg2List.length +
-    visibleAmneziaWg3List.length
+  const visibleOpenVpn = showOpenVpn ? filteredOpenVpn : NO_ROWS
+  const visibleWireGuardList = showWireGuard ? visibleWireGuard : NO_ROWS
+  const visibleAmneziaWg2List = showAmneziaWg2 ? visibleAmneziaWg2 : NO_ROWS
+  const visibleAmneziaWg3List = showAmneziaWg3 ? visibleAmneziaWg3 : NO_ROWS
   const filteredTotalCount =
     (showOpenVpn ? filteredOpenVpn.length : 0) +
     (showWireGuard ? filteredWireGuard.length : 0) +
     (showAmneziaWg2 ? filteredAmneziaWg2.length : 0) +
     (showAmneziaWg3 ? filteredAmneziaWg3.length : 0)
-  const hasFilteredClients = visibleCount > 0
+  const hasSourceConnections =
+    openvpnClients.length + wireguardPeers.length + amneziawg2Peers.length + amneziawg3Peers.length > 0
 
   const baseConnectionRows = useMemo(
     () =>
@@ -635,6 +835,7 @@ export default function MonitoringPage() {
       showAmneziaWg3,
     ],
   )
+  const hasFilteredClients = baseConnectionRows.length > 0
 
   const rates = useConnectionRates(baseConnectionRows, data?.timestamp)
 
@@ -651,7 +852,7 @@ export default function MonitoringPage() {
         }
       })
       .filter((row) => {
-        if (filterNode) {
+        if (isFederated && filterNode) {
           const nodeLabel = row.activeNodeName || row.nodeName || ''
           if (nodeLabel !== filterNode) return false
         }
@@ -668,7 +869,7 @@ export default function MonitoringPage() {
         if (minSec != null && (row.durationSec == null || row.durationSec < minSec)) return false
         return true
       })
-  }, [baseConnectionRows, rates, filterNode, filterCity, filterIsp, minDuration])
+  }, [baseConnectionRows, rates, isFederated, filterNode, filterCity, filterIsp, minDuration])
 
   const connectionUserGroups = useMemo(
     () => (connectionsView === 'users' ? groupConnectionsByOwner(connectionRows) : []),
@@ -707,19 +908,24 @@ export default function MonitoringPage() {
 
   const handleRefresh = () => {
     load({ manual: true })
-    loadResourceHistory(resourcePeriod)
-    void loadConnectionHistory(connectionHistoryPeriod, scope)
+    void loadConnectionHistory(connectionHistoryPeriod, scope, haMode)
   }
 
-  const handleDisconnectOpenVpn = (clientName: string) => {
+  // Данные приносит поток; запасной запрос нужен, только когда он сообщил об ошибке или замолчал.
+  const handleAutoRefresh = () => {
+    if (!streamError && Date.now() - liveAtRef.current < REFRESH_INTERVAL * 3000) return
+    void load({ manual: false })
+  }
+
+  const handleDisconnectOpenVpn = (clientName: string, nodeId?: number | null) => {
     confirm({
-      title: 'Отключить OpenVPN-сессию?',
-      description: `Клиент «${clientName}» будет отключён от VPN.`,
+      title: 'Отключить все устройства клиента?',
+      description: `Клиент «${clientName}» будет отключён от VPN на всех устройствах.`,
       confirmLabel: 'Отключить',
       destructive: true,
       onConfirm: async () => {
         try {
-          await openvpnDisconnect(clientName)
+          await openvpnDisconnect(clientName, nodeId)
           success(`Клиент ${clientName} отключён`)
           await load({ manual: false })
         } catch (err) {
@@ -731,11 +937,15 @@ export default function MonitoringPage() {
 
   const handleDisconnectDevice = (target: DeviceDisconnectTarget, blockMinutes?: number) => {
     const blocking = blockMinutes != null
+    const deviceLabel =
+      target.address && target.address !== '—'
+        ? `Устройство ${target.address}`
+        : `Устройство (ID клиента ${target.clientId})`
     confirm({
       title: blocking ? `Отключить и заблокировать на ${blockMinutes} мин?` : 'Отключить одно устройство?',
       description: blocking
-        ? `Сессия Client ID ${target.clientId} (${target.profile}) будет отключена, а клиент «${target.clientName}» заблокирован на ${blockMinutes} мин — все его устройства не смогут подключиться до истечения срока.`
-        : `Сессия Client ID ${target.clientId} (${target.profile}) будет отключена. Остальные устройства клиента останутся на связи.`,
+        ? `${deviceLabel} будет отключено, а клиент «${target.clientName}» заблокирован на ${blockMinutes} мин — все его устройства не смогут подключиться до истечения срока.`
+        : `${deviceLabel} будет отключено. Остальные устройства клиента останутся на связи.`,
       confirmLabel: blocking ? 'Отключить и заблокировать' : 'Отключить устройство',
       destructive: true,
       onConfirm: async () => {
@@ -746,8 +956,8 @@ export default function MonitoringPage() {
           })
           success(
             blocking
-              ? `Устройство ${target.clientId} отключено, «${target.clientName}» заблокирован на ${blockMinutes} мин`
-              : `Устройство ${target.clientId} отключено`,
+              ? `${deviceLabel} отключено, «${target.clientName}» заблокирован на ${blockMinutes} мин`
+              : `${deviceLabel} отключено`,
           )
           await load({ manual: false })
         } catch (err) {
@@ -817,7 +1027,7 @@ export default function MonitoringPage() {
         key: 'vpn',
         label: onlineMetricLabel(awg2Enabled, awg3Enabled),
       },
-      { key: 'services', label: 'Службы active/total' },
+      { key: 'services', label: 'Службы (работают / всего)' },
       { key: 'cpu', label: 'CPU' },
       { key: 'ram', label: 'RAM' },
       { key: 'traffic', label: 'Трафик (всего)' },
@@ -826,783 +1036,889 @@ export default function MonitoringPage() {
     [awg2Enabled, awg3Enabled],
   )
 
-  if (!isAdmin) {
+  if (availableTabs.length === 0) {
     return <Navigate to="/" replace />
   }
 
   return (
     <div className="space-y-6">
       <ConfirmDialogHost dialogProps={dialogProps} />
+      <HaReplicaBanner />
       <PageSectionHeader
         icon={Radio}
-        title="NOC Мониторинг"
-        docsHref={DOCS.noc}
+        title="Наблюдение"
+        docsHref={TAB_META[tab].docsHref}
         titleAddon={
           <NodeBadge
             name={
-              isFederated
+              nocActive && isFederated
                 ? `Все узлы (${data?.nodes_online ?? 0}/${data?.nodes_total ?? nodes.length})`
                 : (activeNode?.name ?? data?.node_name)
             }
-            status={isFederated ? 'online' : activeNode?.status}
+            status={nocActive && isFederated ? 'online' : activeNode?.status}
           />
         }
         description={
-          <div className="space-y-1">
-            <div>
-              {isFederated
-                ? 'Сводка активных VPN-подключений со всех узлов'
-                : liveConnectionsDescription(awg2Enabled, awg3Enabled)}
-              {data?.timestamp && <> · обновлено {formatDateTime(data.timestamp)}</>}
+          nocActive ? (
+            <div className="space-y-1">
+              <div>
+                {tab === 'services'
+                  ? TAB_META.services.description
+                  : isFederated
+                    ? 'Сводка активных VPN-подключений со всех узлов'
+                    : liveConnectionsDescription(awg2Enabled, awg3Enabled)}
+                {data?.timestamp && <> · обновлено {formatDateTime(data.timestamp)}</>}
+              </div>
+              <NocDataFreshness
+                timestamp={data?.timestamp}
+                refreshIntervalSec={REFRESH_INTERVAL}
+                geoipMode={data?.geoip_mode}
+                dataSource={data?.openvpn_data_source}
+                globalStats={data?.openvpn_global_stats}
+                servedFromCache={data?.served_from_cache}
+              />
             </div>
-            <NocDataFreshness
-              timestamp={data?.timestamp}
-              refreshIntervalSec={REFRESH_INTERVAL}
-              geoipMode={data?.geoip_mode}
-              dataSource={data?.openvpn_data_source}
-              globalStats={data?.openvpn_global_stats}
-              servedFromCache={data?.served_from_cache}
-            />
-          </div>
+          ) : (
+            TAB_META[tab].description
+          )
         }
         actions={
-          <>
-            {hasMultipleNodes && (
-              <ScopeToggle
-                value={scope}
-                onChange={setScope}
-                nodesOnline={data?.nodes_online}
-                nodesTotal={data?.nodes_total ?? nodes.length}
+          nocActive ? (
+            <>
+              {hasMultipleNodes && (
+                <ChipSegments
+                  ariaLabel="Охват мониторинга"
+                  value={scope}
+                  onChange={setScope}
+                  options={[
+                    { id: 'node', label: 'Активный узел', icon: Server },
+                    {
+                      id: 'all',
+                      label: 'Все узлы',
+                      icon: Globe,
+                      hint: (
+                        <span className="ml-0.5 rounded bg-primary/10 px-1 text-[10px] font-semibold tabular-nums text-primary">
+                          {data?.nodes_online ?? 0}/{data?.nodes_total ?? nodes.length}
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
+              )}
+              <AutoRefreshControl
+                enabled={autoRefresh}
+                onToggle={() => setAutoRefresh((v) => !v)}
+                intervalSec={REFRESH_INTERVAL}
+                refreshing={refreshing}
+                onManualRefresh={handleRefresh}
+                onAutoRefresh={handleAutoRefresh}
+                resetKey={data?.timestamp ?? null}
               />
-            )}
-            <AutoRefreshControl
-              enabled={autoRefresh}
-              onToggle={() => setAutoRefresh((v) => !v)}
-              countdown={countdown}
-              intervalSec={REFRESH_INTERVAL}
-              refreshing={refreshing}
-              onManualRefresh={handleRefresh}
-            />
-          </>
+            </>
+          ) : undefined
         }
       />
 
-      <SettingsAlert variant="info" title={isFederated ? 'Сводка по всем узлам' : 'Данные активного узла'}>
-        {isFederated ? (
-          <>
-            Показаны подключения с <strong>{data?.nodes_total ?? nodes.length}</strong> узлов · online{' '}
-            <strong>{data?.nodes_online ?? 0}</strong>. Геолокация IP — приблизительный город и провайдер.
-          </>
-        ) : (
-          <>
-            Мониторинг собирается с <strong>{activeNode?.name ?? data?.node_name ?? 'активного узла'}</strong>
-            {activeNode?.is_local ? ' (локальный controller)' : ' (удалённый node agent)'}.
-            Автообновление каждые {REFRESH_INTERVAL} с. Переключите узел в шапке или на странице «Узлы».
-          </>
-        )}
-      </SettingsAlert>
-
-      <GeoRoutingHintBanner enabled={hasMultipleNodes} />
-
-      <NocIncidentFeed items={incidents} />
-
-      {!isFederated && nodeOffline && (
-        <SettingsAlert variant="warning" title="Узел офлайн">
-          Активный узел недоступен. Данные подключений могут быть устаревшими или отсутствовать.
-          Проверьте связь с node agent и повторите обновление.
-        </SettingsAlert>
-      )}
-
-      {!isFederated && nodeUnknown && !nodeOffline && (
-        <SettingsAlert variant="warning" title="Статус узла неизвестен">
-          Связь с узлом не подтверждена. Запустите проверку здоровья на странице «Узлы».
-        </SettingsAlert>
-      )}
-
-      <InlineProgressBar active={refreshing} label="Обновление данных мониторинга..." />
-
-      {liveLoading && !data && !loadError ? (
-        <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <Card key={i}>
-                <CardContent className="p-4">
-                  <div className="flex items-start justify-between">
-                    <Skeleton className="h-3 w-24" />
-                    <Skeleton className="h-8 w-8 rounded-md" />
-                  </div>
-                  <Skeleton className="mt-3 h-7 w-16" />
-                  <Skeleton className="mt-2 h-3 w-28" />
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-          <Card>
-            <CardContent className="p-4">
-              <Skeleton className="h-4 w-40" />
-              <Skeleton className="mt-4 h-48 w-full" />
-            </CardContent>
-          </Card>
-          <Card>
-            <CardContent className="space-y-3 p-4">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <Skeleton key={i} className="h-12 w-full" />
-              ))}
-            </CardContent>
-          </Card>
-        </div>
-      ) : loadError && !data ? (
-        <Card>
-          <CardContent>
-            <EmptyState
-              icon={WifiOff}
-              title="Мониторинг недоступен"
-              description={loadError}
-              action={
-                <Button onClick={handleRefresh} disabled={refreshing}>
-                  {refreshing ? <Loader2 size={16} className="animate-spin" /> : <Activity size={16} />}
-                  Повторить
-                </Button>
-              }
-              className="py-8"
-            />
-          </CardContent>
-        </Card>
-      ) : (
-        data && (
-          <>
-            <div className="flex flex-wrap items-center gap-2">
-              {data?.server_ip && (
-                <Badge variant="outline" className="gap-1">
-                  <Globe size={10} />
-                  {data.server_ip}
-                </Badge>
-              )}
-              <Badge variant="outline" className="gap-1">
-                <Hash size={10} />
-                {isFederated
-                  ? `Узлы: ${data.nodes_online ?? 0}/${data.nodes_total ?? 0}`
-                  : `Службы: ${activeServices}/${totalServices}`}
-              </Badge>
-              {isFederated && (
-                <div className="ml-auto flex items-center gap-2">
-                  <Switch
-                    id="noc-ha-raw"
-                    checked={haMode === 'raw'}
-                    onCheckedChange={(checked) => setHaMode(checked ? 'raw' : 'dedupe')}
-                  />
-                  <Label htmlFor="noc-ha-raw" className="text-xs text-muted-foreground">
-                    Показать по узлам
-                  </Label>
-                </div>
-              )}
-            </div>
-
-            {isFederated && (data.nodes_summary?.length ?? 0) > 0 && (
-              <Card>
-                <CardHeader className="pb-3">
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <Server size={18} />
-                    Сводка по узлам
-                  </CardTitle>
-                  <CardDescription>
-                    Нажмите на узел, чтобы открыть его детально
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="pt-0">
-                  <Tabs defaultValue="summary" className="space-y-3">
-                    <TabsList className="h-8">
-                      <TabsTrigger value="summary" className="text-xs">
-                        Сводка
-                      </TabsTrigger>
-                      {hasMultipleNodes && (
-                        <TabsTrigger value="compare" className="text-xs">
-                          Сравнение
-                        </TabsTrigger>
-                      )}
-                    </TabsList>
-                    <TabsContent value="summary" className="mt-0">
-                      <ResponsiveDataView
-                        mobile={sortedNodeSummary.map((node: MonitoringNodeSummary) => (
-                          <NodeSummaryCard
-                            key={node.node_id}
-                            node={node}
-                            isActive={node.node_id === activeNode?.id}
-                            onSelect={() => goToNode(node.node_id, node.node_name)}
-                          />
-                        ))}
-                        desktop={
-                          <Table className="w-full table-fixed" containerClassName="w-full">
-                            <TableHeader>
-                              <TableRow className="hover:bg-transparent">
-                                <TableHead className="h-9 w-[18%] whitespace-nowrap px-3">Узел</TableHead>
-                                <TableHead className="h-9 w-[11%] whitespace-nowrap px-3">Статус</TableHead>
-                                <TableHead className="h-9 w-[7%] whitespace-nowrap px-3 text-center">Health</TableHead>
-                                <TableHead className="h-9 w-[6%] whitespace-nowrap px-3 text-right">OVPN</TableHead>
-                                <TableHead className="h-9 w-[6%] whitespace-nowrap px-3 text-right">WG</TableHead>
-                                {awg2Enabled && (
-                                  <TableHead className="h-9 w-[7%] whitespace-nowrap px-3 text-right">
-                                    AWG 2
-                                  </TableHead>
-                                )}
-                                {awg3Enabled && (
-                                  <TableHead className="h-9 w-[7%] whitespace-nowrap px-3 text-right">
-                                    AWG 3
-                                  </TableHead>
-                                )}
-                                <TableHead className="h-9 w-[7%] whitespace-nowrap px-3 text-right">Службы</TableHead>
-                                <TableHead className="h-9 w-[15%] whitespace-nowrap px-3">CPU</TableHead>
-                                <TableHead className="h-9 w-[15%] whitespace-nowrap px-3">RAM</TableHead>
-                                <TableHead className="h-9 w-[9%] whitespace-nowrap px-3 text-right">Трафик</TableHead>
-                                <TableHead className="h-9 w-[6%] whitespace-nowrap px-3 text-right">CIDR</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {sortedNodeSummary.map((node: MonitoringNodeSummary) => {
-                                const isActive = node.node_id === activeNode?.id
-                                const servicesIncomplete =
-                                  node.total_services > 0 && node.active_services < node.total_services
-                                return (
-                                  <TableRow
-                                    key={node.node_id}
-                                    onClick={() => goToNode(node.node_id, node.node_name)}
-                                    className={cn(
-                                      'group cursor-pointer transition-colors',
-                                      node.status === 'offline' && 'bg-destructive/5 hover:bg-destructive/10',
-                                      isActive && 'bg-primary/5',
-                                    )}
-                                  >
-                                    <TableCell className="whitespace-nowrap px-3 py-2.5 font-medium">
-                                      <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
-                                        <ChevronRight
-                                          size={14}
-                                          className="shrink-0 text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
-                                        />
-                                        <span className="truncate">{node.node_name}</span>
-                                        {isActive && (
-                                          <span
-                                            className="size-1.5 shrink-0 rounded-full bg-primary"
-                                            title="Активный узел"
-                                            aria-label="Активный узел"
-                                          />
-                                        )}
-                                      </span>
-                                    </TableCell>
-                                    <TableCell className="whitespace-nowrap px-3 py-2.5">
-                                      <NodeStatusBadge status={node.status as NodeStatus} />
-                                      {node.error && (
-                                        <p
-                                          className="mt-1 max-w-full truncate text-[11px] text-destructive"
-                                          title={node.error}
-                                        >
-                                          {node.error}
-                                        </p>
-                                      )}
-                                    </TableCell>
-                                    <TableCell className="px-3 py-2.5 text-center">
-                                      <HealthScoreBadge score={node.health_score} level={node.health_level} />
-                                    </TableCell>
-                                    <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
-                                      {node.connected_openvpn}
-                                    </TableCell>
-                                    <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
-                                      {node.connected_wireguard}
-                                    </TableCell>
-                                    {awg2Enabled && (
-                                      <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
-                                        {node.connected_amneziawg2 ?? 0}
-                                      </TableCell>
-                                    )}
-                                    {awg3Enabled && (
-                                      <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
-                                        {node.connected_amneziawg3 ?? 0}
-                                      </TableCell>
-                                    )}
-                                    <TableCell
-                                      className={cn(
-                                        'px-3 py-2.5 text-right font-mono text-xs tabular-nums',
-                                        servicesIncomplete && 'text-amber-600 dark:text-amber-400',
-                                      )}
-                                    >
-                                      {node.active_services}
-                                      <span className="text-muted-foreground">/{node.total_services}</span>
-                                    </TableCell>
-                                    <TableCell className="px-3 py-2.5">
-                                      <ResourceMetricInline
-                                        value={node.cpu_percent}
-                                        label={`CPU ${node.node_name}`}
-                                        barClassName="w-full max-w-[9rem]"
-                                      />
-                                    </TableCell>
-                                    <TableCell className="px-3 py-2.5">
-                                      <ResourceMetricInline
-                                        value={node.memory_percent}
-                                        label={`RAM ${node.node_name}`}
-                                        barClassName="w-full max-w-[9rem]"
-                                      />
-                                    </TableCell>
-                                    <TableCell className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-xs tabular-nums">
-                                      {node.total_traffic_bytes != null
-                                        ? formatBytes(node.total_traffic_bytes)
-                                        : '—'}
-                                    </TableCell>
-                                    <TableCell className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-xs tabular-nums">
-                                      {node.cidr_routes_count ?? '—'}
-                                    </TableCell>
-                                  </TableRow>
-                                )
-                              })}
-                            </TableBody>
-                          </Table>
-                        }
-                        mobileClassName="space-y-3"
-                        desktopClassName="w-full overflow-x-auto rounded-md border"
-                      />
-                    </TabsContent>
-                    {hasMultipleNodes && (
-                      <TabsContent value="compare" className="mt-0">
-                        <div className="w-full overflow-x-auto rounded-md border">
-                          <Table className="w-full" containerClassName="w-full">
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="w-[20%] whitespace-nowrap px-3">Метрика</TableHead>
-                                {sortedNodeSummary.map((node) => (
-                                  <TableHead
-                                    key={node.node_id}
-                                    className="whitespace-nowrap px-3 text-center"
-                                  >
-                                    <div className="flex flex-col items-center gap-1">
-                                      <span className="font-medium">{node.node_name}</span>
-                                      <NodeStatusBadge status={node.status as NodeStatus} showLabel={false} />
-                                    </div>
-                                  </TableHead>
-                                ))}
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {compareMetricRows.map((metric) => (
-                                <TableRow key={metric.key}>
-                                  <TableCell className="px-3 py-2.5 text-xs font-medium text-muted-foreground">
-                                    {metric.label}
-                                  </TableCell>
-                                  {sortedNodeSummary.map((node) => (
-                                    <TableCell key={`${metric.key}-${node.node_id}`} className="px-3 py-2.5 text-center">
-                                      {metric.key === 'status' ? (
-                                        <NodeStatusBadge status={node.status as NodeStatus} />
-                                      ) : metric.key === 'vpn' ? (
-                                        <span className="font-mono text-xs">
-                                          {nodeOnlineSummary(node, awg2Enabled, awg3Enabled)}
-                                        </span>
-                                      ) : metric.key === 'services' ? (
-                                        <span className="font-mono text-xs">
-                                          {node.active_services}/{node.total_services}
-                                        </span>
-                                      ) : metric.key === 'cpu' ? (
-                                        <div className="mx-auto max-w-[12rem]">
-                                          <ResourceMetricInline
-                                            value={node.cpu_percent}
-                                            label={`CPU ${node.node_name}`}
-                                            barClassName="w-full"
-                                            className="justify-center"
-                                          />
-                                        </div>
-                                      ) : metric.key === 'ram' ? (
-                                        <div className="mx-auto max-w-[12rem]">
-                                          <ResourceMetricInline
-                                            value={node.memory_percent}
-                                            label={`RAM ${node.node_name}`}
-                                            barClassName="w-full"
-                                            className="justify-center"
-                                          />
-                                        </div>
-                                      ) : metric.key === 'traffic' ? (
-                                        <span className="font-mono text-xs">
-                                          {node.total_traffic_bytes != null ? formatBytes(node.total_traffic_bytes) : '—'}
-                                        </span>
-                                      ) : (
-                                        <span className="font-mono text-xs">{node.cidr_routes_count ?? '—'}</span>
-                                      )}
-                                    </TableCell>
-                                  ))}
-                                </TableRow>
-                              ))}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      </TabsContent>
-                    )}
-                  </Tabs>
-                </CardContent>
-              </Card>
-            )}
-
-            <div className={cn('grid gap-4 sm:grid-cols-2', awg2Enabled ? 'xl:grid-cols-5' : 'xl:grid-cols-4')}>
-              <SummaryCard
-                label="OpenVPN онлайн"
-                value={String(isFederated ? data.total_connected_openvpn ?? openvpnClients.length : openvpnClients.length)}
-                icon={Wifi}
-                accent="text-primary"
-                sub="активных сессий"
-              />
-              <SummaryCard
-                label="WireGuard онлайн"
-                value={String(isFederated ? data.total_connected_wireguard ?? wgActive : wgActive)}
-                icon={Radio}
-                accent="text-emerald-500"
-                sub={`из ${wireguardPeers.length} пиров`}
-              />
-              {awg2Enabled && (
-                <SummaryCard
-                  label="AWG 2 онлайн"
-                  value={String(
-                    isFederated ? data.total_connected_amneziawg2 ?? awg2Active : awg2Active,
-                  )}
-                  icon={Radio}
-                  accent="text-amber-500"
-                  sub={`из ${amneziawg2Peers.length} пиров`}
-                />
-              )}
-              {awg3Enabled && (
-                <SummaryCard
-                  label="AWG 3 онлайн"
-                  value={String(
-                    isFederated ? data.total_connected_amneziawg3 ?? awg3Active : awg3Active,
-                  )}
-                  icon={Radio}
-                  accent="text-violet-500"
-                  sub={`из ${amneziawg3Peers.length} пиров`}
-                />
-              )}
-              <SummaryCard
-                label="Всего подключено"
-                value={String(totalConnections)}
-                icon={Users}
-                sub={[
-                  `OVPN ${openvpnClients.length}`,
-                  `WG ${wgActive}`,
-                  ...(awg2Enabled ? [`AWG 2 ${awg2Active}`] : []),
-                  ...(awg3Enabled ? [`AWG 3 ${awg3Active}`] : []),
-                ].join(' · ')}
-              />
-              <SummaryCard
-                label="Трафик сессий"
-                value={formatBytes(totalTraffic(data))}
-                icon={Activity}
-                sub={`RX ${formatBytes(
-                  openvpnClients.reduce((s, c) => s + c.bytes_received, 0) +
-                    wireguardPeers.reduce((s, p) => s + p.transfer_rx, 0) +
-                    awgTransferTotal(
-                      { amneziawg2: amneziawg2Peers, amneziawg3: amneziawg3Peers },
-                      'transfer_rx',
-                    ),
-                )} · TX ${formatBytes(
-                  openvpnClients.reduce((s, c) => s + c.bytes_sent, 0) +
-                    wireguardPeers.reduce((s, p) => s + p.transfer_tx, 0) +
-                    awgTransferTotal(
-                      { amneziawg2: amneziawg2Peers, amneziawg3: amneziawg3Peers },
-                      'transfer_tx',
-                    ),
-                )}`}
-              />
-            </div>
-
-            <div className="space-y-4">
-              <MonitoringCharts
-                data={data}
-                serverHistory={connectionHistory?.points}
-                historyPeriod={connectionHistoryPeriod}
-                onHistoryPeriodChange={setConnectionHistoryPeriod}
-                historyLoading={connectionHistoryLoading}
-              />
-              {totalConnections > 0 && hasFilteredClients && (
-                <MonitoringGeoSummary
-                  openvpnClients={visibleOpenVpn}
-                  wireguardPeers={visibleWireGuardList}
-                  showOpenVpn={showOpenVpn}
-                  showWireGuard={showWireGuard}
-                  isWireGuardOnline={isWireGuardOnline}
-                  onlineOnly={onlineOnly}
-                  amneziawg2Peers={visibleAmneziaWg2List}
-                  showAmneziaWg2={showAmneziaWg2}
-                  amneziawg3Peers={visibleAmneziaWg3List}
-                  showAmneziaWg3={showAmneziaWg3}
-                />
-              )}
-            </div>
-
-            <Tabs defaultValue="connections">
-              <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
-                <TabsTrigger value="connections" className="gap-1.5">
-                  <Wifi size={14} />
-                  Подключения
-                  {totalConnections > 0 && (
+      <Tabs value={tab} onValueChange={(next) => setTab(next as MonitoringTab)} className="space-y-4">
+        {availableTabs.length > 1 && (
+          <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
+            {availableTabs.map((id) => {
+              const meta = TAB_META[id]
+              const Icon = meta.icon
+              return (
+                <TabsTrigger key={id} value={id} className="gap-1.5">
+                  <Icon size={14} />
+                  {meta.label}
+                  {id === 'connections' && totalConnections > 0 && (
                     <Badge variant="secondary" className="h-4 px-1 text-[10px]">
                       {totalConnections}
                     </Badge>
                   )}
-                </TabsTrigger>
-                <TabsTrigger value="services" className="gap-1.5">
-                  <Server size={14} />
-                  Службы
-                  {totalServices > 0 && (
+                  {id === 'services' && totalServices > 0 && (
                     <Badge variant="secondary" className="h-4 px-1 text-[10px]">
                       {activeServices}/{totalServices}
                     </Badge>
                   )}
                 </TabsTrigger>
-                <TabsTrigger value="resources" className="gap-1.5">
-                  <Cpu size={14} />
-                  VPN-узел
-                </TabsTrigger>
-                {isAdmin && (
-                  <TabsTrigger value="panel" className="gap-1.5">
-                    <LayoutDashboard size={14} />
-                    Панель
-                  </TabsTrigger>
-                )}
-              </TabsList>
+              )
+            })}
+          </TabsList>
+        )}
 
-              <TabsContent value="connections" className="space-y-4">
+        {nocActive && (
+          <TabsContent value={tab} className="space-y-4">
+            <SettingsAlert variant="info" title={isFederated ? 'Сводка по всем узлам' : 'Данные активного узла'}>
+              {isFederated ? (
+                <>
+                  Показаны подключения с <strong>{data?.nodes_total ?? nodes.length}</strong> узлов · online{' '}
+                  <strong>{data?.nodes_online ?? 0}</strong>. Геолокация IP — приблизительный город и провайдер.
+                </>
+              ) : (
+                <>
+                  Мониторинг собирается с <strong>{activeNode?.name ?? data?.node_name ?? 'активного узла'}</strong>
+                  {activeNode?.is_local ? ' (локальный controller)' : ' (удалённый node agent)'}.
+                  Автообновление каждые {REFRESH_INTERVAL} с. Переключите узел в шапке или на странице «Узлы».
+                </>
+              )}
+            </SettingsAlert>
+
+            {autoRefresh && streamError && (
+              <SettingsAlert variant="warning" title="Поток мониторинга недоступен">
+                {streamError}. Данные обновляются резервным запросом по таймеру.
+              </SettingsAlert>
+            )}
+
+            <GeoRoutingHintBanner enabled={hasMultipleNodes} />
+
+            <NocIncidentFeed items={incidents} />
+
+            {!isFederated && nodeOffline && (
+              <SettingsAlert variant="warning" title="Узел офлайн">
+                Активный узел недоступен. Данные подключений могут быть устаревшими или отсутствовать.
+                Проверьте связь с node agent и повторите обновление.
+              </SettingsAlert>
+            )}
+
+            {!isFederated && nodeUnknown && !nodeOffline && (
+              <SettingsAlert variant="warning" title="Статус узла неизвестен">
+                Связь с узлом не подтверждена. Запустите проверку здоровья на странице «Узлы».
+              </SettingsAlert>
+            )}
+
+            <InlineProgressBar active={refreshing} label="Обновление данных мониторинга..." />
+
+            {liveLoading && !data && !loadError ? (
+              <div className="space-y-4">
+                <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <Card key={i}>
+                      <CardContent className="p-4">
+                        <div className="flex items-start justify-between">
+                          <Skeleton className="h-3 w-24" />
+                          <Skeleton className="h-8 w-8 rounded-md" />
+                        </div>
+                        <Skeleton className="mt-3 h-7 w-16" />
+                        <Skeleton className="mt-2 h-3 w-28" />
+                      </CardContent>
+                    </Card>
+                  ))}
+                </div>
                 <Card>
-                  <CardHeader className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-                    <div className="shrink-0">
-                      <CardTitle className="flex items-center gap-2 text-base">
-                        <Users size={18} />
-                        VPN-клиенты
-                      </CardTitle>
-                      <CardDescription>
-                        {totalConnections === 0
-                          ? 'Нет активных подключений'
-                          : connectionsView === 'users'
-                            ? `${connectionUserGroups.length} пользователей · ${onlineUserGroupsCount} онлайн · ${visibleCount} подключений`
-                            : onlineOnly
-                            ? `${visibleCount} онлайн${filteredTotalCount > visibleCount ? ` из ${filteredTotalCount}` : ''}`
-                            : `${visibleCount} из ${openvpnClients.length + wireguardPeers.length + amneziawg2Peers.length + amneziawg3Peers.length} записей`}
-                      </CardDescription>
-                    </div>
-                    <div className="flex w-full flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center lg:w-auto lg:justify-end">
-                      <ViewModeToggle
-                        value={connectionsView}
-                        onChange={setConnectionsView}
-                        ariaLabel="Группировка VPN-подключений"
-                        options={[
-                          { value: 'configs', label: 'Конфиги', icon: Server },
-                          { value: 'users', label: 'Пользователи', icon: Users },
-                        ]}
-                      />
-                      <div className="relative w-full sm:w-56">
-                        <Search
-                          size={14}
-                          className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
-                        />
-                        <Input
-                          value={search}
-                          onChange={(e) => setSearch(e.target.value)}
-                          placeholder="Поиск по имени, пользователю, IP, городу..."
-                          className="h-9 pl-9 text-xs"
-                        />
-                      </div>
-                      <Select
-                        value={protocolFilter}
-                        onValueChange={(v) => setProtocolFilter(v as ProtocolFilter)}
-                      >
-                        <SelectTrigger className="h-9 w-full text-xs sm:w-40">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="all">Все протоколы</SelectItem>
-                          <SelectItem value="openvpn">OpenVPN</SelectItem>
-                          <SelectItem value="wireguard">WireGuard</SelectItem>
-                          {awg2Enabled && <SelectItem value="amneziawg2">AWG 2</SelectItem>}
-                          {awg3Enabled && <SelectItem value="amneziawg3">AWG 3</SelectItem>}
-                        </SelectContent>
-                      </Select>
-                      <div className="flex h-9 shrink-0 items-center gap-2">
+                  <CardContent className="p-4">
+                    <Skeleton className="h-4 w-40" />
+                    <Skeleton className="mt-4 h-48 w-full" />
+                  </CardContent>
+                </Card>
+                <Card>
+                  <CardContent className="space-y-3 p-4">
+                    {Array.from({ length: 4 }).map((_, i) => (
+                      <Skeleton key={i} className="h-12 w-full" />
+                    ))}
+                  </CardContent>
+                </Card>
+              </div>
+            ) : loadError && !data ? (
+              <Card>
+                <CardContent>
+                  <EmptyState
+                    icon={WifiOff}
+                    title="Мониторинг недоступен"
+                    description={loadError}
+                    action={
+                      <Button onClick={handleRefresh} disabled={refreshing}>
+                        {refreshing ? <Loader2 size={16} className="animate-spin" /> : <Activity size={16} />}
+                        Повторить
+                      </Button>
+                    }
+                    className="py-8"
+                  />
+                </CardContent>
+              </Card>
+            ) : (
+              data && (
+                <>
+                  {loadError && (
+                    <SettingsAlert variant="danger" title="Ошибка обновления мониторинга">
+                      {loadError}
+                    </SettingsAlert>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {data?.server_ip && (
+                      <Badge variant="outline" className="gap-1">
+                        <Globe size={10} />
+                        {data.server_ip}
+                      </Badge>
+                    )}
+                    <Badge variant="outline" className="gap-1">
+                      <Hash size={10} />
+                      {isFederated
+                        ? `Узлы: ${data.nodes_online ?? 0}/${data.nodes_total ?? 0}`
+                        : `Службы: ${activeServices}/${totalServices}`}
+                    </Badge>
+                    {isFederated && (
+                      <div className="ml-auto flex items-center gap-2">
                         <Switch
-                          id="monitoring-online-only"
-                          checked={onlineOnly}
-                          onCheckedChange={setOnlineOnly}
+                          id="noc-ha-raw"
+                          checked={haMode === 'raw'}
+                          onCheckedChange={(checked) => setHaMode(checked ? 'raw' : 'dedupe')}
                         />
-                        <Label htmlFor="monitoring-online-only" className="text-xs text-muted-foreground">
-                          Только онлайн
+                        <Label htmlFor="noc-ha-raw" className="text-xs text-muted-foreground">
+                          Показать по узлам
                         </Label>
                       </div>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-4">
-                    <NocConnectionFilters
-                      className="w-full"
-                      showNodeFilter={isFederated}
-                      filterNode={filterNode}
-                      filterCity={filterCity}
-                      filterIsp={filterIsp}
-                      minDuration={minDuration}
-                      sortKey={sortKey}
-                      nodeOptions={nodeFilterOptions}
-                      cityOptions={cityFilterOptions}
-                      ispOptions={ispFilterOptions}
-                      onFilterNode={setFilterNode}
-                      onFilterCity={setFilterCity}
-                      onFilterIsp={setFilterIsp}
-                      onMinDuration={setMinDuration}
-                      onSortKey={(key) => {
-                        setSortKey(key)
-                        setSortDir(key === 'client' ? 'asc' : 'desc')
-                      }}
-                    />
-                    {totalConnections === 0 ? (
-                      <EmptyState
-                        icon={WifiOff}
-                        title="Нет подключённых клиентов"
-                        description="Активные VPN-сессии появятся здесь после подключения пользователей"
-                        className="py-8"
-                      />
-                    ) : !hasFilteredClients ? (
-                      <EmptyState
-                        icon={Search}
-                        title="Нет совпадений"
-                        description={
-                          onlineOnly && filteredTotalCount > 0
-                            ? 'Снимите фильтр «Только онлайн» или измените поисковый запрос'
-                            : 'Измените поисковый запрос или сбросьте фильтр протокола'
-                        }
-                        className="py-8"
-                      />
-                    ) : connectionsView === 'users' ? (
-                      <MonitoringUsersList
-                        rows={connectionRows}
-                        showNodeColumn={showNodeColumn}
-                        onDisconnectOpenVpn={handleDisconnectOpenVpn}
-                        onDisconnectDevice={handleDisconnectDevice}
-                      />
-                    ) : (
-                      <MonitoringConnectionsList
-                        rows={connectionRows}
-                        showNodeColumn={showNodeColumn}
-                        sortKey={sortKey}
-                        sortDir={sortDir}
-                        onSortChange={(key, dir) => {
-                          setSortKey(key)
-                          setSortDir(dir)
-                        }}
-                        onDisconnectOpenVpn={handleDisconnectOpenVpn}
-                        onDisconnectDevice={handleDisconnectDevice}
-                      />
                     )}
-                  </CardContent>
-                </Card>
-              </TabsContent>
+                  </div>
 
-              <TabsContent value="services" className="space-y-4">
-                <Card>
-                  <CardHeader>
-                    <CardTitle className="flex items-center gap-2 text-base">
-                      <Server size={18} />
-                      {isFederated ? 'Службы по узлам' : 'Матрица служб'}
-                    </CardTitle>
-                    <CardDescription>
-                      {isFederated
-                        ? 'Для детальной матрицы переключитесь на режим «Активный узел»'
-                        : `${activeServices} из ${totalServices} служб online`}
-                      {!isFederated && data?.server_ip && <> · IP {data.server_ip}</>}
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent>
-                    {isFederated ? (
-                      (data.nodes_summary?.length ?? 0) === 0 ? (
-                        <EmptyState
-                          icon={Server}
-                          title="Нет данных по узлам"
-                          description="Список узлов появится после успешного опроса"
-                          className="py-8"
-                        />
-                      ) : (
-                        <div className="overflow-x-auto rounded-md border">
-                          <Table>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead>Узел</TableHead>
-                                <TableHead>Статус</TableHead>
-                                <TableHead className="text-right">Online</TableHead>
-                                <TableHead className="text-right">Всего</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {sortedNodeSummary.map((node) => (
-                                <TableRow
+                  {tab === 'connections' && (
+                    <>
+                  {isFederated && (data.nodes_summary?.length ?? 0) > 0 && (
+                    <Card>
+                      <CardHeader className="pb-3">
+                        <CardTitle className="flex items-center gap-2 text-base">
+                          <Server size={18} />
+                          Сводка по узлам
+                        </CardTitle>
+                        <CardDescription>
+                          Нажмите на узел, чтобы открыть его детально
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="pt-0">
+                        <Tabs defaultValue="summary" className="space-y-3">
+                          <TabsList className="h-8">
+                            <TabsTrigger value="summary" className="text-xs">
+                              Сводка
+                            </TabsTrigger>
+                            {hasMultipleNodes && (
+                              <TabsTrigger value="compare" className="text-xs">
+                                Сравнение
+                              </TabsTrigger>
+                            )}
+                          </TabsList>
+                          <TabsContent value="summary" className="mt-0">
+                            <ResponsiveDataView
+                              mobile={sortedNodeSummary.map((node: MonitoringNodeSummary) => (
+                                <NodeSummaryCard
                                   key={node.node_id}
-                                  onClick={() => goToNode(node.node_id, node.node_name)}
-                                  className={cn(
-                                    'group cursor-pointer transition-colors',
-                                    node.status === 'offline' && 'bg-destructive/5 hover:bg-destructive/10',
-                                  )}
-                                >
-                                  <TableCell className="font-medium">
-                                    <span className="inline-flex items-center gap-1.5">
-                                      <ChevronRight
-                                        size={14}
-                                        className="text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
-                                      />
-                                      {node.node_name}
-                                    </span>
-                                  </TableCell>
-                                  <TableCell>
-                                    <NodeStatusBadge status={node.status as NodeStatus} />
-                                  </TableCell>
-                                  <TableCell className="text-right font-mono text-xs">{node.active_services}</TableCell>
-                                  <TableCell className="text-right font-mono text-xs">{node.total_services}</TableCell>
-                                </TableRow>
+                                  node={node}
+                                  isActive={node.node_id === activeNode?.id}
+                                  onSelect={() => goToNode(node.node_id, node.node_name)}
+                                />
                               ))}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      )
-                    ) : totalServices === 0 ? (
-                      <EmptyState
-                        icon={Server}
-                        title="Нет данных о службах"
-                        description="Список служб появится после успешного опроса узла"
-                        className="py-8"
-                      />
-                    ) : (
-                      <ServiceMatrix
-                        services={data.services}
-                        allowRestart={!isFederated}
-                        onRestart={handleRestartService}
-                        restartingName={restartingService}
+                              desktop={
+                                <Table className="w-full table-fixed" containerClassName="w-full">
+                                  <TableHeader>
+                                    <TableRow className="hover:bg-transparent">
+                                      <TableHead className="h-9 w-[18%] whitespace-nowrap px-3">Узел</TableHead>
+                                      <TableHead className="h-9 w-[11%] whitespace-nowrap px-3">Статус</TableHead>
+                                      <TableHead className="h-9 w-[7%] whitespace-nowrap px-3 text-center">Health</TableHead>
+                                      <TableHead
+                                        className="h-9 w-[6%] whitespace-nowrap px-3 text-right"
+                                        title={protocolLabel('openvpn')}
+                                        aria-label={protocolLabel('openvpn')}
+                                      >
+                                        OVPN
+                                      </TableHead>
+                                      <TableHead
+                                        className="h-9 w-[6%] whitespace-nowrap px-3 text-right"
+                                        title={protocolLabel('wireguard')}
+                                        aria-label={protocolLabel('wireguard')}
+                                      >
+                                        WG
+                                      </TableHead>
+                                      {awg2Enabled && (
+                                        <TableHead
+                                          className="h-9 w-[7%] whitespace-nowrap px-3 text-right"
+                                          title={protocolLabel('amneziawg2')}
+                                          aria-label={protocolLabel('amneziawg2')}
+                                        >
+                                          AWG 2.0
+                                        </TableHead>
+                                      )}
+                                      {awg3Enabled && (
+                                        <TableHead className="h-9 w-[7%] whitespace-nowrap px-3 text-right">
+                                          {protocolLabel('amneziawg3')}
+                                        </TableHead>
+                                      )}
+                                      <TableHead className="h-9 w-[7%] whitespace-nowrap px-3 text-right">Службы</TableHead>
+                                      <TableHead className="h-9 w-[15%] whitespace-nowrap px-3">CPU</TableHead>
+                                      <TableHead className="h-9 w-[15%] whitespace-nowrap px-3">RAM</TableHead>
+                                      <TableHead className="h-9 w-[9%] whitespace-nowrap px-3 text-right">Трафик</TableHead>
+                                      <TableHead className="h-9 w-[6%] whitespace-nowrap px-3 text-right">CIDR</TableHead>
+                                    </TableRow>
+                                  </TableHeader>
+                                  <TableBody>
+                                    {sortedNodeSummary.map((node: MonitoringNodeSummary) => {
+                                      const isActive = node.node_id === activeNode?.id
+                                      const servicesIncomplete =
+                                        node.total_services > 0 && node.active_services < node.total_services
+                                      return (
+                                        <TableRow
+                                          key={node.node_id}
+                                          onClick={() => goToNode(node.node_id, node.node_name)}
+                                          className={cn(
+                                            'group cursor-pointer transition-colors',
+                                            node.status === 'offline' && 'bg-destructive/5 hover:bg-destructive/10',
+                                            isActive && 'bg-primary/5',
+                                          )}
+                                        >
+                                          <TableCell className="whitespace-nowrap px-3 py-2.5 font-medium">
+                                            <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+                                              <ChevronRight
+                                                size={14}
+                                                className="shrink-0 text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
+                                              />
+                                              <span className="truncate">{node.node_name}</span>
+                                              {isActive && (
+                                                <span
+                                                  className="size-1.5 shrink-0 rounded-full bg-primary"
+                                                  title="Активный узел"
+                                                  aria-label="Активный узел"
+                                                />
+                                              )}
+                                            </span>
+                                          </TableCell>
+                                          <TableCell className="whitespace-nowrap px-3 py-2.5">
+                                            <NodeStatusBadge status={node.status as NodeStatus} />
+                                            {node.error && (
+                                              <p
+                                                className="mt-1 max-w-full truncate text-[11px] text-destructive"
+                                                title={node.error}
+                                              >
+                                                {node.error}
+                                              </p>
+                                            )}
+                                          </TableCell>
+                                          <TableCell className="px-3 py-2.5 text-center">
+                                            <HealthScoreBadge score={node.health_score} level={node.health_level} />
+                                          </TableCell>
+                                          <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+                                            {node.connected_openvpn}
+                                          </TableCell>
+                                          <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+                                            {node.connected_wireguard}
+                                          </TableCell>
+                                          {awg2Enabled && (
+                                            <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+                                              {node.connected_amneziawg2 ?? 0}
+                                            </TableCell>
+                                          )}
+                                          {awg3Enabled && (
+                                            <TableCell className="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+                                              {node.connected_amneziawg3 ?? 0}
+                                            </TableCell>
+                                          )}
+                                          <TableCell
+                                            className={cn(
+                                              'px-3 py-2.5 text-right font-mono text-xs tabular-nums',
+                                              servicesIncomplete && 'text-amber-600 dark:text-amber-400',
+                                            )}
+                                          >
+                                            {node.active_services}
+                                            <span className="text-muted-foreground">/{node.total_services}</span>
+                                          </TableCell>
+                                          <TableCell className="px-3 py-2.5">
+                                            <ResourceMetricInline
+                                              value={node.cpu_percent}
+                                              label={`CPU ${node.node_name}`}
+                                              barClassName="w-full max-w-[9rem]"
+                                            />
+                                          </TableCell>
+                                          <TableCell className="px-3 py-2.5">
+                                            <ResourceMetricInline
+                                              value={node.memory_percent}
+                                              label={`RAM ${node.node_name}`}
+                                              barClassName="w-full max-w-[9rem]"
+                                            />
+                                          </TableCell>
+                                          <TableCell className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+                                            {node.total_traffic_bytes != null
+                                              ? formatBytes(node.total_traffic_bytes)
+                                              : '—'}
+                                          </TableCell>
+                                          <TableCell className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+                                            {node.cidr_routes_count ?? '—'}
+                                          </TableCell>
+                                        </TableRow>
+                                      )
+                                    })}
+                                  </TableBody>
+                                </Table>
+                              }
+                              mobileClassName="space-y-3"
+                              desktopClassName="w-full overflow-x-auto rounded-md border"
+                            />
+                          </TabsContent>
+                          {hasMultipleNodes && (
+                            <TabsContent value="compare" className="mt-0">
+                              <div className="w-full overflow-x-auto rounded-md border">
+                                <Table className="w-full" containerClassName="w-full">
+                                  <TableHeader>
+                                    <TableRow>
+                                      <TableHead className="w-[20%] whitespace-nowrap px-3">Метрика</TableHead>
+                                      {sortedNodeSummary.map((node) => (
+                                        <TableHead
+                                          key={node.node_id}
+                                          className="whitespace-nowrap px-3 text-center"
+                                        >
+                                          <div className="flex flex-col items-center gap-1">
+                                            <span className="font-medium">{node.node_name}</span>
+                                            <NodeStatusBadge status={node.status as NodeStatus} showLabel={false} />
+                                          </div>
+                                        </TableHead>
+                                      ))}
+                                    </TableRow>
+                                  </TableHeader>
+                                  <TableBody>
+                                    {compareMetricRows.map((metric) => (
+                                      <TableRow key={metric.key}>
+                                        <TableCell className="px-3 py-2.5 text-xs font-medium text-muted-foreground">
+                                          {metric.label}
+                                        </TableCell>
+                                        {sortedNodeSummary.map((node) => (
+                                          <TableCell key={`${metric.key}-${node.node_id}`} className="px-3 py-2.5 text-center">
+                                            {metric.key === 'status' ? (
+                                              <NodeStatusBadge status={node.status as NodeStatus} />
+                                            ) : metric.key === 'vpn' ? (
+                                              <span className="font-mono text-xs">
+                                                {nodeOnlineSummary(node, awg2Enabled, awg3Enabled)}
+                                              </span>
+                                            ) : metric.key === 'services' ? (
+                                              <span className="font-mono text-xs">
+                                                {node.active_services}/{node.total_services}
+                                              </span>
+                                            ) : metric.key === 'cpu' ? (
+                                              <div className="mx-auto max-w-[12rem]">
+                                                <ResourceMetricInline
+                                                  value={node.cpu_percent}
+                                                  label={`CPU ${node.node_name}`}
+                                                  barClassName="w-full"
+                                                  className="justify-center"
+                                                />
+                                              </div>
+                                            ) : metric.key === 'ram' ? (
+                                              <div className="mx-auto max-w-[12rem]">
+                                                <ResourceMetricInline
+                                                  value={node.memory_percent}
+                                                  label={`RAM ${node.node_name}`}
+                                                  barClassName="w-full"
+                                                  className="justify-center"
+                                                />
+                                              </div>
+                                            ) : metric.key === 'traffic' ? (
+                                              <span className="font-mono text-xs">
+                                                {node.total_traffic_bytes != null ? formatBytes(node.total_traffic_bytes) : '—'}
+                                              </span>
+                                            ) : (
+                                              <span className="font-mono text-xs">{node.cidr_routes_count ?? '—'}</span>
+                                            )}
+                                          </TableCell>
+                                        ))}
+                                      </TableRow>
+                                    ))}
+                                  </TableBody>
+                                </Table>
+                              </div>
+                            </TabsContent>
+                          )}
+                        </Tabs>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                  <div className={cn('grid gap-4 sm:grid-cols-2', ['xl:grid-cols-4', 'xl:grid-cols-5', 'xl:grid-cols-6'][Number(awg2Enabled) + Number(awg3Enabled)])}>
+                    <SummaryCard
+                      label="OpenVPN онлайн"
+                      value={String(isFederated ? data.total_connected_openvpn ?? openvpnClients.length : openvpnClients.length)}
+                      icon={Wifi}
+                      accent="text-[#EA7E20]"
+                      sub="активных сессий"
+                    />
+                    <SummaryCard
+                      label={`${protocolLabel('wireguard')} онлайн`}
+                      value={String(isFederated ? data.total_connected_wireguard ?? wgActive : wgActive)}
+                      icon={Radio}
+                      accent="text-[#D14343]"
+                      sub={`из ${wireguardPeers.length} пиров`}
+                    />
+                    {awg2Enabled && (
+                      <SummaryCard
+                        label={`${protocolLabel('amneziawg2')} онлайн`}
+                        value={String(
+                          isFederated ? data.total_connected_amneziawg2 ?? awg2Active : awg2Active,
+                        )}
+                        icon={Radio}
+                        accent="text-[#4F7FBF]"
+                        sub={`из ${amneziawg2Peers.length} пиров`}
                       />
                     )}
-                  </CardContent>
-                </Card>
-              </TabsContent>
+                    {awg3Enabled && (
+                      <SummaryCard
+                        label={`${protocolLabel('amneziawg3')} онлайн`}
+                        value={String(
+                          isFederated ? data.total_connected_amneziawg3 ?? awg3Active : awg3Active,
+                        )}
+                        icon={Radio}
+                        accent="text-violet-500"
+                        sub={`из ${amneziawg3Peers.length} пиров`}
+                      />
+                    )}
+                    <SummaryCard
+                      label="Всего подключено"
+                      value={String(totalConnections)}
+                      icon={Users}
+                      sub={[
+                        `${protocolLabel('openvpn')} ${openvpnClients.length}`,
+                        `${protocolLabel('wireguard')} ${wgActive}`,
+                        ...(awg2Enabled ? [`${protocolLabel('amneziawg2')} ${awg2Active}`] : []),
+                        ...(awg3Enabled ? [`${protocolLabel('amneziawg3')} ${awg3Active}`] : []),
+                      ].join(' · ')}
+                    />
+                    <SummaryCard
+                      label="Трафик сессий"
+                      value={formatBytes(totalTraffic(data))}
+                      icon={Activity}
+                      sub={`RX ${formatBytes(
+                        openvpnClients.reduce((s, c) => s + c.bytes_received, 0) +
+                          wireguardPeers.reduce((s, p) => s + p.transfer_rx, 0) +
+                          awgTransferTotal({ amneziawg2: amneziawg2Peers, amneziawg3: amneziawg3Peers }, 'transfer_rx'),
+                      )} · TX ${formatBytes(
+                        openvpnClients.reduce((s, c) => s + c.bytes_sent, 0) +
+                          wireguardPeers.reduce((s, p) => s + p.transfer_tx, 0) +
+                          awgTransferTotal({ amneziawg2: amneziawg2Peers, amneziawg3: amneziawg3Peers }, 'transfer_tx'),
+                      )}`}
+                    />
+                  </div>
 
-              {isAdmin && (
-                <TabsContent value="panel" className="space-y-4">
-                  <PanelResourceHistoryCharts
-                    period={panelResourcePeriod}
-                    onPeriodChange={setPanelResourcePeriod}
-                  />
-                </TabsContent>
-              )}
+                  <div className="space-y-4">
+                    <Suspense fallback={<ChartFallback />}>
+                      <MonitoringCharts
+                        data={data}
+                        serverHistory={connectionHistory?.points}
+                        historyPeriod={connectionHistoryPeriod}
+                        onHistoryPeriodChange={setConnectionHistoryPeriod}
+                        historyLoading={connectionHistoryLoading}
+                        historyError={connectionHistoryError}
+                      />
+                    </Suspense>
+                    {hasFilteredClients && (
+                      <Suspense fallback={<ChartFallback />}>
+                        <MonitoringGeoSummary
+                          openvpnClients={visibleOpenVpn}
+                          wireguardPeers={visibleWireGuardList}
+                          showOpenVpn={showOpenVpn}
+                          showWireGuard={showWireGuard}
+                          isWireGuardOnline={isWireGuardOnline}
+                          onlineOnly={onlineOnly}
+                          amneziawg2Peers={visibleAmneziaWg2List}
+                          showAmneziaWg2={showAmneziaWg2}
+                          amneziawg3Peers={visibleAmneziaWg3List}
+                          showAmneziaWg3={showAmneziaWg3}
+                        />
+                      </Suspense>
+                    )}
+                  </div>
 
-              <TabsContent value="resources" className="space-y-4">
+                  </>
+                  )}
+
+                  {tab === 'connections' ? (
+                      <Card>
+                        <CardHeader className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                          <div className="shrink-0">
+                            <CardTitle className="flex items-center gap-2 text-base">
+                              <Users size={18} />
+                              VPN-клиенты
+                            </CardTitle>
+                            <CardDescription>
+                              {!hasSourceConnections
+                                ? 'Нет активных подключений'
+                                : connectionsView === 'users'
+                                  ? `${connectionUserGroups.length} пользователей · ${onlineUserGroupsCount} онлайн · ${connectionRows.length} подключений`
+                                  : onlineOnly
+                                    ? `${connectionRows.length} онлайн${filteredTotalCount > connectionRows.length ? ` из ${filteredTotalCount}` : ''}`
+                                    : `${connectionRows.length} из ${filteredTotalCount} записей`}
+                            </CardDescription>
+                          </div>
+                          <div className="flex w-full flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center lg:w-auto lg:justify-end">
+                            <ViewModeToggle
+                              value={connectionsView}
+                              onChange={setConnectionsView}
+                              ariaLabel="Группировка VPN-подключений"
+                              options={[
+                                { value: 'configs', label: 'Конфиги', icon: Server },
+                                { value: 'users', label: 'Пользователи', icon: Users },
+                              ]}
+                            />
+                            <div className="relative w-full sm:w-56">
+                              <Search
+                                size={14}
+                                className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
+                              />
+                              <Input
+                                value={search}
+                                onChange={(e) => setSearch(e.target.value)}
+                                placeholder="Поиск: имя, IP, город"
+                                className="h-9 pl-9 text-xs"
+                              />
+                            </div>
+                            <Select
+                              value={protocolFilter}
+                              onValueChange={(v) => setProtocolFilter(v as ProtocolFilter)}
+                            >
+                              <SelectTrigger className="h-9 w-full text-xs sm:w-40">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="all">Все протоколы</SelectItem>
+                                <SelectItem value="openvpn">{protocolLabel('openvpn')}</SelectItem>
+                                <SelectItem value="wireguard">{protocolLabel('wireguard')}</SelectItem>
+                                {awg2Enabled && (
+                                  <SelectItem value="amneziawg2">{protocolLabel('amneziawg2')}</SelectItem>
+                                )}
+                                {awg3Enabled && (
+                                  <SelectItem value="amneziawg3">{protocolLabel('amneziawg3')}</SelectItem>
+                                )}
+                              </SelectContent>
+                            </Select>
+                            <div className="flex h-9 shrink-0 items-center gap-2">
+                              <Switch
+                                id="monitoring-online-only"
+                                checked={onlineOnly}
+                                onCheckedChange={setOnlineOnly}
+                              />
+                              <Label htmlFor="monitoring-online-only" className="text-xs text-muted-foreground">
+                                Только онлайн
+                              </Label>
+                            </div>
+                          </div>
+                        </CardHeader>
+                        <CardContent className="space-y-4">
+                          <NocConnectionFilters
+                            className="w-full"
+                            showNodeFilter={isFederated}
+                            filterNode={filterNode}
+                            filterCity={filterCity}
+                            filterIsp={filterIsp}
+                            minDuration={minDuration}
+                            sortKey={sortKey}
+                            sortDir={sortDir}
+                            nodeOptions={nodeFilterOptions}
+                            cityOptions={cityFilterOptions}
+                            ispOptions={ispFilterOptions}
+                            onFilterNode={setFilterNode}
+                            onFilterCity={setFilterCity}
+                            onFilterIsp={setFilterIsp}
+                            onMinDuration={setMinDuration}
+                            onSortKey={(key) => {
+                              setSortKey(key)
+                              setSortDir(key === 'client' ? 'asc' : 'desc')
+                            }}
+                            onSortDirChange={setSortDir}
+                          />
+                          {!hasSourceConnections ? (
+                            <EmptyState
+                              icon={WifiOff}
+                              title="Нет подключённых клиентов"
+                              description="Активные VPN-сессии появятся здесь после подключения пользователей"
+                              className="py-8"
+                            />
+                          ) : !hasFilteredClients ? (
+                            <EmptyState
+                              icon={Search}
+                              title="Нет совпадений"
+                              description={
+                                onlineOnly && filteredTotalCount > 0
+                                  ? 'Снимите фильтр «Только онлайн» или измените поисковый запрос'
+                                  : 'Измените поисковый запрос или сбросьте фильтр протокола'
+                              }
+                              className="py-8"
+                            />
+                          ) : connectionRows.length === 0 ? (
+                            <EmptyState
+                              icon={Search}
+                              title="Нет совпадений"
+                              description="Измените фильтры узла, города, провайдера или длительности"
+                              className="py-8"
+                            />
+                          ) : connectionsView === 'users' ? (
+                            <MonitoringUsersList
+                              rows={connectionRows}
+                              showNodeColumn={showNodeColumn}
+                              sortKey={sortKey}
+                              sortDir={sortDir}
+                              onSortChange={(key, dir) => {
+                                setSortKey(key)
+                                setSortDir(dir)
+                              }}
+                              onDisconnectOpenVpn={haReplicaReadonly ? undefined : handleDisconnectOpenVpn}
+                              onDisconnectDevice={haReplicaReadonly ? undefined : handleDisconnectDevice}
+                            />
+                          ) : (
+                            <MonitoringConnectionsList
+                              rows={connectionRows}
+                              showNodeColumn={showNodeColumn}
+                              sortKey={sortKey}
+                              sortDir={sortDir}
+                              onSortChange={(key, dir) => {
+                                setSortKey(key)
+                                setSortDir(dir)
+                              }}
+                              onDisconnectOpenVpn={haReplicaReadonly ? undefined : handleDisconnectOpenVpn}
+                              onDisconnectDevice={haReplicaReadonly ? undefined : handleDisconnectDevice}
+                            />
+                          )}
+                        </CardContent>
+                      </Card>
+                  ) : (
+                      <Card>
+                        <CardHeader>
+                          <CardTitle className="flex items-center gap-2 text-base">
+                            <Server size={18} />
+                            {isFederated ? 'Службы по узлам' : 'Матрица служб'}
+                          </CardTitle>
+                          <CardDescription>
+                            {isFederated
+                              ? 'Для детальной матрицы переключитесь на режим «Активный узел»'
+                              : `Работают ${activeServices} из ${totalServices} служб`}
+                            {!isFederated && data?.server_ip && <> · IP {data.server_ip}</>}
+                          </CardDescription>
+                        </CardHeader>
+                        <CardContent>
+                          {isFederated ? (
+                            (data.nodes_summary?.length ?? 0) === 0 ? (
+                              <EmptyState
+                                icon={Server}
+                                title="Нет данных по узлам"
+                                description="Список узлов появится после успешного опроса"
+                                className="py-8"
+                              />
+                            ) : (
+                              <div className="overflow-x-auto rounded-md border">
+                                <Table>
+                                  <TableHeader>
+                                    <TableRow>
+                                      <TableHead>Узел</TableHead>
+                                      <TableHead>Статус</TableHead>
+                                      <TableHead className="text-right">Online</TableHead>
+                                      <TableHead className="text-right">Всего</TableHead>
+                                    </TableRow>
+                                  </TableHeader>
+                                  <TableBody>
+                                    {sortedNodeSummary.map((node) => (
+                                      <TableRow
+                                        key={node.node_id}
+                                        onClick={() => goToNode(node.node_id, node.node_name)}
+                                        className={cn(
+                                          'group cursor-pointer transition-colors',
+                                          node.status === 'offline' && 'bg-destructive/5 hover:bg-destructive/10',
+                                        )}
+                                      >
+                                        <TableCell className="font-medium">
+                                          <span className="inline-flex items-center gap-1.5">
+                                            <ChevronRight
+                                              size={14}
+                                              className="text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
+                                            />
+                                            {node.node_name}
+                                          </span>
+                                        </TableCell>
+                                        <TableCell>
+                                          <NodeStatusBadge status={node.status as NodeStatus} />
+                                        </TableCell>
+                                        <TableCell className="text-right font-mono text-xs">{node.active_services}</TableCell>
+                                        <TableCell className="text-right font-mono text-xs">{node.total_services}</TableCell>
+                                      </TableRow>
+                                    ))}
+                                  </TableBody>
+                                </Table>
+                              </div>
+                            )
+                          ) : totalServices === 0 ? (
+                            <EmptyState
+                              icon={Server}
+                              title="Нет данных о службах"
+                              description="Список служб появится после успешного опроса узла"
+                              className="py-8"
+                            />
+                          ) : (
+                            <ServiceMatrix
+                              services={data.services}
+                              allowRestart={!isFederated && !haReplicaReadonly}
+                              onRestart={handleRestartService}
+                              restartingName={restartingService}
+                            />
+                          )}
+                        </CardContent>
+                      </Card>
+                  )}
+                </>
+              )
+            )}
+          </TabsContent>
+        )}
+
+        {availableTabs.includes('traffic') && (
+          <TabsContent value="traffic" className="space-y-4">
+            <Suspense fallback={<Spinner label="Загрузка статистики трафика..." className="py-16" />}>
+              <TrafficHubPage />
+            </Suspense>
+          </TabsContent>
+        )}
+
+        {availableTabs.includes('resources') && (
+          <TabsContent value="resources" className="space-y-4">
+            {resourceChipOptions.length > 1 && (
+              <ChipSegments
+                ariaLabel="Область ресурсов"
+                value={resourceScope}
+                onChange={setResourceScope}
+                options={resourceChipOptions}
+              />
+            )}
+            {resourceScope === 'node' && (
+              <>
                 <SettingsAlert variant="info" title="Ресурсы VPN-узла, не панели">
                   История CPU/RAM/диска относится к серверу AntiZapret (VPN, маршрутизация, службы), с которого
                   собираются данные. Снимки пишет панель с активного узла{' '}
-                  <strong>{activeNode?.name ?? data?.node_name ?? '—'}</strong> каждые ~60 с. Для live-метрик
-                  откройте «Мониторинг сервера».
+                  <strong>{activeNode?.name ?? data?.node_name ?? '—'}</strong> каждые ~60 с. Текущие значения — на
+                  вкладке «Хост».
                 </SettingsAlert>
-                <ResourceHistoryCharts
-                  data={resourceHistory}
-                  loading={resourceLoading}
-                  period={resourcePeriod}
-                  onPeriodChange={setResourcePeriod}
+                <Suspense fallback={<ChartFallback />}>
+                  <ResourceHistoryCharts
+                    data={resourceHistory}
+                    loading={resourceLoading}
+                    period={resourcePeriod}
+                    onPeriodChange={setResourcePeriod}
+                    error={resourceError}
+                  />
+                </Suspense>
+              </>
+            )}
+            {resourceScope === 'panel' && (
+              <Suspense fallback={<ChartFallback />}>
+                <PanelResourceHistoryCharts
+                  period={panelResourcePeriod}
+                  onPeriodChange={setPanelResourcePeriod}
                 />
-              </TabsContent>
-            </Tabs>
-          </>
-        )
-      )}
+              </Suspense>
+            )}
+            {resourceScope === 'host' && (
+              <Suspense fallback={<Spinner label="Загрузка метрик сервера..." className="py-16" />}>
+                <ServerMonitorPage />
+              </Suspense>
+            )}
+          </TabsContent>
+        )}
+
+        {availableTabs.includes('logs') && (
+          <TabsContent value="logs" className="space-y-4">
+            <Suspense fallback={<Spinner label="Загрузка журналов..." className="py-16" />}>
+              <LogsPage />
+            </Suspense>
+          </TabsContent>
+        )}
+      </Tabs>
     </div>
   )
 }

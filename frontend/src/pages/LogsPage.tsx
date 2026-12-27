@@ -1,5 +1,4 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Navigate, useSearchParams } from 'react-router-dom'
 import {
   ArrowDownToLine,
   ChevronDown,
@@ -8,32 +7,28 @@ import {
   Copy,
   Download,
   Filter,
-  Hash,
   ListOrdered,
-  QrCode,
   Radio,
   ScrollText,
   Search,
-  Wifi,
   WifiOff,
   Plug,
   Bell,
 } from 'lucide-react'
 import {
+  ACTION_LOG_LIMIT,
   ApiError,
   downloadActionLogsExport,
   getActionLogs,
-  getConnectionLogs,
   getOpenVpnEvents,
   getOpenVpnSockets,
-  getQrDownloadLogs,
 } from '@/api/client'
-import { NodeBadge } from '@/components/NodeSelector'
 import AutoRefreshControl from '@/components/noc/AutoRefreshControl'
 import SettingsAlert from '@/components/settings/SettingsAlert'
+import { copyText } from '@/lib/clipboard'
+import { parseContentDispositionFilename } from '@/lib/profileDownloadName'
+import { triggerFileDownload } from '@/lib/triggerFileDownload'
 import EmptyState from '@/components/ui/EmptyState'
-import PageSectionHeader from '@/components/shared/PageSectionHeader'
-import { DOCS } from '@/lib/docsUrls'
 import ResponsiveDataView from '@/components/shared/ResponsiveDataView'
 import Spinner from '@/components/ui/Spinner'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
@@ -57,20 +52,18 @@ import { useNotificationCenter } from '@/context/NotificationCenterContext'
 import NotificationsFeed from '@/components/notifications/NotificationsFeed'
 import { useNotifications } from '@/context/NotificationContext'
 import { useProgress } from '@/context/ProgressContext'
-import { useIntervalWhenVisible } from '@/hooks/useIntervalWhenVisible'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
+import { usePageTab } from '@/hooks/usePageTab'
 import { formatDateTime } from '@/lib/datetime'
 import { actionLogDetailsLabel } from '@/lib/actionLogDetails'
 import { actionLogLabel } from '@/lib/actionLogLabels'
-import { groupConsecutiveActionLogs, type ActionLogGroup } from '@/lib/groupActionLogs'
-import { COL_HANDSHAKE, COL_REAL_IP, COL_VPN_IP, connectionSourceLabel } from '@/lib/uiLabels'
+import { eventLineCountLabel } from '@/lib/eventLineCount'
+import { actionSearchScopeHint, groupConsecutiveActionLogs, type ActionLogGroup } from '@/lib/groupActionLogs'
 import { cn } from '@/lib/utils'
-import { isWireGuardOnline } from '@/lib/wireguardStatus'
 import type {
   ActionLogEntry,
-  ConnectionLogsSnapshot,
   OpenVpnEventProfile,
   OpenVpnSocketStatus,
-  QrDownloadAuditEntry,
 } from '@/types'
 
 const REFRESH_INTERVAL = 30
@@ -78,20 +71,6 @@ const REFRESH_INTERVAL = 30
 const LOG_PAGE_SIZE = 100
 
 type LogLevel = 'all' | 'error' | 'warn' | 'info'
-
-function dataSourceLabel(source?: string) {
-  if (source === 'management_socket') return connectionSourceLabel('management_socket')
-  if (source === 'status_log') return 'Status-логи'
-  if (source === 'db_fallback') return 'Сессии из БД (сокет недоступен)'
-  return 'Нет данных'
-}
-
-function dataSourceVariant(source?: string): 'default' | 'secondary' | 'outline' {
-  if (source === 'management_socket') return 'default'
-  if (source === 'status_log') return 'secondary'
-  if (source === 'db_fallback') return 'secondary'
-  return 'outline'
-}
 
 function detectLogLevel(line: string): 'error' | 'warn' | 'info' | null {
   const upper = line.toUpperCase()
@@ -105,20 +84,6 @@ const levelLineStyles: Record<'error' | 'warn' | 'info', string> = {
   error: 'text-red-400',
   warn: 'text-amber-400',
   info: 'text-sky-400',
-}
-
-function downloadText(filename: string, text: string) {
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
-}
-
-async function copyText(text: string) {
-  await navigator.clipboard.writeText(text)
 }
 
 type LogViewerProps = {
@@ -135,8 +100,7 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
   const [showLineNumbers, setShowLineNumbers] = useState(true)
   const [followTail, setFollowTail] = useState(true)
   const [page, setPage] = useState(0)
-  const logEndRef = useRef<HTMLDivElement>(null)
-  const logContainerRef = useRef<HTMLDivElement>(null)
+  const logRef = useRef<HTMLDivElement>(null)
 
   const filteredLines = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -157,22 +121,24 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
 
   useEffect(() => {
     setPage(0)
-  }, [search, levelFilter, lines.length])
+  }, [search, levelFilter])
 
   useEffect(() => {
     if (!followTail || filteredLines.length === 0) return
     const lastPage = Math.max(0, Math.ceil(filteredLines.length / LOG_PAGE_SIZE) - 1)
     setPage(lastPage)
     requestAnimationFrame(() => {
-      logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+      // Только само окно лога: страница при автообновлении остаётся на месте.
+      if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
     })
   }, [followTail, filteredLines])
 
   const handleCopy = async () => {
     if (filteredLines.length === 0) return
     try {
-      await copyText(filteredLines.join('\n'))
-      success('Логи скопированы в буфер обмена')
+      const ok = await copyText(filteredLines.join('\n'))
+      if (ok) success('Логи скопированы в буфер обмена')
+      else notifyError('Не удалось скопировать логи')
     } catch {
       notifyError('Не удалось скопировать логи')
     }
@@ -182,7 +148,7 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
     if (filteredLines.length === 0) return
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
     const name = profileName ? `openvpn-${profileName}-${stamp}.log` : `openvpn-events-${stamp}.log`
-    downloadText(name, filteredLines.join('\n'))
+    triggerFileDownload(filteredLines.join('\n'), name)
     success('Файл логов загружен')
   }
 
@@ -279,7 +245,7 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
               variant="outline"
               size="sm"
               disabled={safePage <= 0}
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              onClick={() => setPage(safePage - 1)}
             >
               Назад
             </Button>
@@ -291,7 +257,7 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
               variant="outline"
               size="sm"
               disabled={safePage >= totalPages - 1}
-              onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+              onClick={() => setPage(safePage + 1)}
             >
               Вперёд
             </Button>
@@ -308,7 +274,7 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
         />
       ) : (
         <div
-          ref={logContainerRef}
+          ref={logRef}
           className="max-h-[28rem] overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed"
         >
           {pageLines.map((line, idx) => {
@@ -320,7 +286,7 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
                 className="flex gap-3 hover:bg-zinc-900/60"
               >
                 {showLineNumbers && (
-                  <span className="w-8 shrink-0 select-none text-right text-zinc-600 tabular-nums">
+                  <span className="w-8 shrink-0 select-none text-right text-zinc-400 tabular-nums">
                     {lineNum}
                   </span>
                 )}
@@ -335,74 +301,8 @@ function LogViewer({ lines, emptyTitle, emptyDescription, profileName }: LogView
               </div>
             )
           })}
-          <div ref={logEndRef} />
         </div>
       )}
-    </div>
-  )
-}
-
-type ConnectionClientCardProps = {
-  name: string
-  realIp: string
-  vpnIp: string
-}
-
-function ConnectionClientCard({ name, realIp, vpnIp }: ConnectionClientCardProps) {
-  return (
-    <div className="rounded-lg border p-3">
-      <p className="font-medium">{name}</p>
-      <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
-        <div>
-          <p className="text-muted-foreground">{COL_REAL_IP}</p>
-          <p className="font-mono">{realIp}</p>
-        </div>
-        <div>
-          <p className="text-muted-foreground">{COL_VPN_IP}</p>
-          <p className="font-mono">{vpnIp}</p>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-type WireGuardPeerCardProps = {
-  name: string
-  handshake: string
-}
-
-function WireGuardPeerCard({ name, handshake }: WireGuardPeerCardProps) {
-  return (
-    <div className="rounded-lg border p-3">
-      <p className="font-medium">{name}</p>
-      <div className="mt-2 text-xs">
-        <p className="text-muted-foreground">{COL_HANDSHAKE}</p>
-        <p>{handshake}</p>
-      </div>
-    </div>
-  )
-}
-
-function QrDownloadCard({ entry }: { entry: QrDownloadAuditEntry }) {
-  return (
-    <div className="rounded-lg border p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Badge variant="secondary">{entry.event_type}</Badge>
-        <span className="text-xs text-muted-foreground">{formatDateTime(entry.created_at)}</span>
-      </div>
-      <p className="mt-2 text-sm font-medium">{entry.actor_username || '—'}</p>
-      <div className="mt-2 space-y-2 text-xs">
-        <div>
-          <p className="text-muted-foreground">IP</p>
-          <p className="font-mono break-all">{entry.remote_addr || '—'}</p>
-        </div>
-        {entry.details && (
-          <div>
-            <p className="text-muted-foreground">Детали</p>
-            <p className="break-words text-muted-foreground">{entry.details}</p>
-          </div>
-        )}
-      </div>
     </div>
   )
 }
@@ -581,160 +481,157 @@ function ActionLogGroupTableRows({ group, expanded, onToggle }: ActionLogGroupTa
   )
 }
 
+type DataLogTab = 'openvpn-events' | 'actions' | 'openvpn-sockets'
+type LogTab = DataLogTab | 'notifications'
+
+interface LogTabState {
+  loaded: boolean
+  error: string | null
+}
+
+/** Загрузка и ошибка одной вкладки: сбой узла не должен закрывать журнал действий, который хранит панель. */
+function LogTabStatus({ state, onRetry, busy }: { state?: LogTabState; onRetry: () => void; busy: boolean }) {
+  if (!state) return <Spinner label="Загрузка логов..." className="py-8" />
+  if (!state.error) return null
+  if (state.loaded) {
+    return (
+      <SettingsAlert variant="warning" title="Не удалось обновить">
+        {state.error}
+      </SettingsAlert>
+    )
+  }
+  return (
+    <Card>
+      <CardContent>
+        <EmptyState
+          icon={WifiOff}
+          title="Логи недоступны"
+          description={state.error}
+          action={
+            <Button onClick={onRetry} disabled={busy}>
+              Обновить
+            </Button>
+          }
+        />
+      </CardContent>
+    </Card>
+  )
+}
+
 export default function LogsPage() {
   const { user } = useAuth()
   const { isEnabled } = useFeatureModules()
   const logsDashboardEnabled = isEnabled('logs_dashboard')
   const actionLogsEnabled = isEnabled('action_logs')
-  const qrDownloadsEnabled = isEnabled('qr_downloads')
   const { activeNode, loading: nodeLoading } = useNode()
   const { success, error: notifyError } = useNotifications()
   const { startGlobal, doneGlobal } = useProgress()
   const [actions, setActions] = useState<ActionLogEntry[]>([])
-  const [connections, setConnections] = useState<ConnectionLogsSnapshot | null>(null)
   const [events, setEvents] = useState<OpenVpnEventProfile[]>([])
-  const [qrDownloads, setQrDownloads] = useState<QrDownloadAuditEntry[]>([])
   const [openVpnSockets, setOpenVpnSockets] = useState<OpenVpnSocketStatus[]>([])
   const [socketsTimestamp, setSocketsTimestamp] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [eventsTimestamp, setEventsTimestamp] = useState<string | null>(null)
+  const [tabStates, setTabStates] = useState<Partial<Record<DataLogTab, LogTabState>>>({})
   const [refreshing, setRefreshing] = useState(false)
-  const [loadError, setLoadError] = useState<string | null>(null)
   const [autoRefresh, setAutoRefresh] = useState(true)
-  const [countdown, setCountdown] = useState(REFRESH_INTERVAL)
+  const [refreshSeq, setRefreshSeq] = useState(0)
   const [selectedProfile, setSelectedProfile] = useState<string>('all')
   const [actionSearch, setActionSearch] = useState('')
   const [expandedActionGroups, setExpandedActionGroups] = useState<Set<string>>(() => new Set())
   const [exportingActions, setExportingActions] = useState(false)
-  const actionsLoadedRef = useRef(false)
-  const activeTabRef = useRef<string>('connections')
 
-  const defaultLogTab = logsDashboardEnabled ? 'connections' : 'actions'
-  const showConnectionTabs = logsDashboardEnabled
+  const showEventsTab = logsDashboardEnabled
   const showActionTab = user?.role === 'admin' && actionLogsEnabled
-  const showQrDownloadsTab = user?.role === 'admin' && qrDownloadsEnabled
   const showSocketsTab = user?.role === 'admin' && logsDashboardEnabled
   const showNotificationsTab = user?.role === 'admin'
   const { counts: notificationCounts } = useNotificationCenter()
 
-  const [searchParams] = useSearchParams()
-  const initialLogTab = useMemo(() => {
-    const tab = searchParams.get('tab')
-    if (tab === 'notifications' && showNotificationsTab) return tab
-    if (tab === 'qr-downloads' && showQrDownloadsTab) return tab
-    if (tab === 'openvpn-sockets' && showSocketsTab) return tab
-    if (tab === 'actions' && showActionTab) return tab
-    if ((tab === 'connections' || tab === 'openvpn-events') && showConnectionTabs) return tab
-    return defaultLogTab
-  }, [
-    searchParams,
-    showNotificationsTab,
-    showQrDownloadsTab,
-    showSocketsTab,
-    showActionTab,
-    showConnectionTabs,
-    defaultLogTab,
-  ])
+  const availableLogTabs = useMemo<LogTab[]>(() => {
+    const tabs: LogTab[] = []
+    if (showEventsTab) tabs.push('openvpn-events')
+    if (showActionTab) tabs.push('actions')
+    if (showSocketsTab) tabs.push('openvpn-sockets')
+    if (showNotificationsTab) tabs.push('notifications')
+    return tabs
+  }, [showEventsTab, showActionTab, showSocketsTab, showNotificationsTab])
 
-  const [activeTab, setActiveTab] = useState(initialLogTab)
+  const [activeTab, setActiveTab] = usePageTab<LogTab>({
+    tabs: availableLogTabs,
+    param: 'log',
+    fallback: showEventsTab ? 'openvpn-events' : 'actions',
+  })
+  const activeTabRef = useRef<LogTab>(activeTab)
   activeTabRef.current = activeTab
 
-  useEffect(() => {
-    setActiveTab(initialLogTab)
-    activeTabRef.current = initialLogTab
-  }, [initialLogTab])
+  const activeNodeId = activeNode?.id ?? null
+  // Ответы запросов, начатых для прежнего активного узла, к новому не применяются.
+  const eventRequests = useLatestRequest(activeNodeId)
+  const socketRequests = useLatestRequest(activeNodeId)
+  const actionRequests = useLatestRequest(activeNodeId)
+  const prevNodeIdRef = useRef<number | null | undefined>(undefined)
 
   const load = useCallback(
-    async (manual = false, initial = false, tabOverride?: string) => {
-      if (initial) {
-        setLoading(true)
-        startGlobal()
-      } else if (manual) {
-        setRefreshing(true)
-      }
-      const tab = tabOverride ?? activeTabRef.current
-      // Auto-refresh only hits the active tab; manual/initial still avoids unused heavy probes.
-      const fetchConnections =
-        logsDashboardEnabled && (initial || manual || tab === 'connections')
-      const fetchEvents =
-        logsDashboardEnabled && (initial || manual || tab === 'openvpn-events')
-      const fetchSockets =
-        user?.role === 'admin' &&
-        logsDashboardEnabled &&
-        (initial || manual || tab === 'openvpn-sockets')
-      const fetchQr =
-        user?.role === 'admin' &&
-        qrDownloadsEnabled &&
-        (initial || manual || tab === 'qr-downloads')
+    async (tab: LogTab, opts: { manual?: boolean } = {}) => {
+      if (tab === 'notifications' || !availableLogTabs.includes(tab)) return
+      const { manual = false } = opts
+      const requests =
+        tab === 'openvpn-events' ? eventRequests : tab === 'actions' ? actionRequests : socketRequests
+      const isCurrent = requests.begin()
+      if (manual) setRefreshing(true)
       try {
-        const connPromise = fetchConnections ? getConnectionLogs() : Promise.resolve(undefined)
-        const evtPromise = fetchEvents ? getOpenVpnEvents() : Promise.resolve(undefined)
-        const qrPromise = fetchQr ? getQrDownloadLogs() : Promise.resolve(undefined)
-        const socketsPromise = fetchSockets ? getOpenVpnSockets() : Promise.resolve(undefined)
-        const [conn, evt, qr, sockets] = await Promise.all([
-          connPromise,
-          evtPromise,
-          qrPromise,
-          socketsPromise,
-        ])
-        if (conn !== undefined) setConnections(conn)
-        if (evt !== undefined) setEvents(evt.profiles)
-        if (qr !== undefined) setQrDownloads(qr)
-        if (sockets !== undefined) {
-          setOpenVpnSockets(sockets.sockets)
-          setSocketsTimestamp(sockets.timestamp)
+        if (tab === 'openvpn-events') {
+          const data = await getOpenVpnEvents()
+          if (!isCurrent()) return
+          setEvents(data.profiles)
+          setEventsTimestamp(data.timestamp)
+        } else if (tab === 'actions') {
+          const data = await getActionLogs()
+          if (!isCurrent()) return
+          setActions(data)
+        } else {
+          const data = await getOpenVpnSockets()
+          if (!isCurrent()) return
+          setOpenVpnSockets(data.sockets)
+          setSocketsTimestamp(data.timestamp)
         }
-        setLoadError(null)
-        if (
-          user?.role === 'admin' &&
-          actionLogsEnabled &&
-          (manual || tab === 'actions' || (!actionsLoadedRef.current && (initial || !logsDashboardEnabled)))
-        ) {
-          setActions(await getActionLogs())
-          actionsLoadedRef.current = true
-        }
-        setCountdown(REFRESH_INTERVAL)
+        setTabStates((prev) => ({ ...prev, [tab]: { loaded: true, error: null } }))
+        setRefreshSeq((n) => n + 1)
         if (manual) success('Логи обновлены')
       } catch (err) {
+        if (!isCurrent()) return
         const message = err instanceof ApiError ? err.message : 'Ошибка загрузки логов'
-        setLoadError(message)
+        setTabStates((prev) => ({ ...prev, [tab]: { loaded: prev[tab]?.loaded ?? false, error: message } }))
         notifyError(message)
       } finally {
-        setLoading(false)
-        setRefreshing(false)
-        if (initial) doneGlobal()
+        if (manual) setRefreshing(false)
       }
     },
-    [user?.role, notifyError, success, startGlobal, doneGlobal, logsDashboardEnabled, actionLogsEnabled, qrDownloadsEnabled],
+    [availableLogTabs, eventRequests, socketRequests, actionRequests, notifyError, success],
   )
 
   useEffect(() => {
-    // Node switch (and URL deep-link): reload for the tab the user is viewing, not only initialLogTab.
-    // activeTabRef stays in sync on each render; URL changes also setActiveTab(initialLogTab) above.
+    // Node switch: clear the previous node's rows so they are never shown as the new node's
+    // logs, then reload for the tab the user is viewing. Tab deep-links are handled by the
+    // activeTab effect below, which soft-loads the newly opened tab.
     if (nodeLoading) return
-    load(false, true, activeTabRef.current)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- remount on node / tab deep-link only
-  }, [nodeLoading, activeNode?.id, initialLogTab])
-
-  useIntervalWhenVisible(
-    () => {
-      setCountdown((c) => {
-        if (c <= 1) {
-          void load(false, false)
-          return REFRESH_INTERVAL
-        }
-        return c - 1
-      })
-    },
-    1000,
-    {
-      // На вкладке «Уведомления» плашки автообновления нет — логи там не нужны.
-      enabled: autoRefresh && activeTab !== 'notifications',
-      onBecomeVisible: () => {
-        setCountdown(REFRESH_INTERVAL)
-        void load(false, false)
-      },
-    },
-  )
+    const nextNodeId = activeNode?.id ?? null
+    if (prevNodeIdRef.current !== undefined && prevNodeIdRef.current !== nextNodeId) {
+      setEvents([])
+      setActions([])
+      setOpenVpnSockets([])
+      setSocketsTimestamp(null)
+      setEventsTimestamp(null)
+      setSelectedProfile('all')
+      setExpandedActionGroups(new Set())
+      setTabStates({})
+    }
+    prevNodeIdRef.current = nextNodeId
+    startGlobal()
+    // Журнал действий лежит в базе панели: грузим сразу, чтобы на вкладке было число записей.
+    const tabs = new Set<LogTab>([activeTabRef.current, 'actions'])
+    void Promise.all([...tabs].map((tab) => load(tab))).finally(doneGlobal)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- remount on node switch only
+  }, [nodeLoading, activeNode?.id])
 
   const skipTabFetchRef = useRef(true)
   useEffect(() => {
@@ -743,21 +640,12 @@ export default function LogsPage() {
       skipTabFetchRef.current = false
       return
     }
-    if (activeTab === 'notifications') return
-    void load(false, false, activeTab)
+    void load(activeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only on explicit tab switches
   }, [activeTab])
 
   const nodeOffline = activeNode?.status === 'offline'
   const nodeUnknown = activeNode?.status === 'unknown'
-
-  const openvpnClients = connections?.openvpn_clients ?? []
-  const wireguardPeers = connections?.wireguard_peers ?? []
-  const activeWireguardPeers = useMemo(
-    () => wireguardPeers.filter(isWireGuardOnline),
-    [wireguardPeers],
-  )
-  const totalConnections = openvpnClients.length + activeWireguardPeers.length
 
   const activeEvents = useMemo(() => events.filter((p) => p.exists), [events])
 
@@ -805,21 +693,30 @@ export default function LogsPage() {
     })
   }, [])
 
-  const handleRefresh = () => load(true)
+  const handleRefresh = () => void load(activeTab, { manual: true })
+
+  const autoRefreshControl = (
+    <AutoRefreshControl
+      enabled={autoRefresh}
+      onToggle={() => setAutoRefresh((v) => !v)}
+      intervalSec={REFRESH_INTERVAL}
+      refreshing={refreshing}
+      onManualRefresh={handleRefresh}
+      onAutoRefresh={() => void load(activeTab)}
+      onBecomeVisible={() => void load(activeTab)}
+      resetKey={refreshSeq}
+    />
+  )
 
   const handleExportActions = async () => {
     setExportingActions(true)
     try {
       const res = await downloadActionLogsExport()
       const blob = await res.blob()
-      const disposition = res.headers.get('Content-Disposition') ?? ''
-      const match = disposition.match(/filename="([^"]+)"/)
-      const filename = match?.[1] ?? `action-logs-${new Date().toISOString().slice(0, 10)}.csv`
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = filename
-      a.click()
-      URL.revokeObjectURL(a.href)
+      const filename =
+        parseContentDispositionFilename(res.headers.get('Content-Disposition')) ??
+        `action-logs-${new Date().toISOString().slice(0, 10)}.csv`
+      triggerFileDownload(blob, filename)
       success('Журнал действий экспортирован')
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка экспорта журнала')
@@ -828,61 +725,28 @@ export default function LogsPage() {
     }
   }
 
-  if (user?.role !== 'admin') {
-    return <Navigate to="/" replace />
+  if (availableLogTabs.length === 0) {
+    return (
+      <EmptyState
+        icon={ScrollText}
+        title="Журналы недоступны"
+        description="Модули журналов отключены в настройках панели."
+        className="py-8"
+      />
+    )
   }
 
-  if (loading && !connections && events.length === 0 && actions.length === 0) {
-    return <Spinner label="Загрузка логов..." className="py-16" />
-  }
+  const tabStatus = (tab: DataLogTab) => (
+    <LogTabStatus state={tabStates[tab]} onRetry={handleRefresh} busy={refreshing} />
+  )
 
   return (
-    <div className="space-y-6">
-      {activeTab === 'notifications' ? (
-        <PageSectionHeader
-          icon={Bell}
-          title="Уведомления"
-          description={
-            <>
-              События панели по всем узлам: заявки, безопасность, серверы и сеть, задачи. Колокол в
-              шапке показывает только непрочитанные.
-            </>
-          }
-        />
-      ) : (
+    <div className="space-y-4">
+      {activeTab !== 'notifications' && (
         <>
-          <PageSectionHeader
-            icon={ScrollText}
-            title="Журналы"
-            docsHref={DOCS.logs}
-            titleAddon={<NodeBadge name={activeNode?.name} status={activeNode?.status} />}
-            description={
-              <>
-                Подключения, события OpenVPN, аудит QR и действия администраторов
-                {connections?.timestamp && <> · обновлено {formatDateTime(connections.timestamp)}</>}
-              </>
-            }
-            actions={
-              <AutoRefreshControl
-                enabled={autoRefresh}
-                onToggle={() => setAutoRefresh((v) => !v)}
-                countdown={countdown}
-                intervalSec={REFRESH_INTERVAL}
-                refreshing={refreshing}
-                onManualRefresh={handleRefresh}
-              />
-            }
-          />
-
-          <SettingsAlert variant="info" title="Данные активного узла">
-            Логи собираются с <strong>{activeNode?.name ?? 'активного узла'}</strong>
-            {activeNode?.is_local ? ' (локальный controller)' : ' (удалённый node agent)'}.
-            Переключите узел в шапке или на странице «Узлы», чтобы смотреть другой сервер.
-          </SettingsAlert>
-
           {nodeOffline && (
             <SettingsAlert variant="warning" title="Узел офлайн">
-              Активный узел недоступен. Логи подключений и событий могут быть устаревшими или отсутствовать.
+              Активный узел недоступен. Логи событий могут быть устаревшими или отсутствовать.
               Проверьте связь с node agent и повторите обновление.
             </SettingsAlert>
           )}
@@ -893,536 +757,317 @@ export default function LogsPage() {
             </SettingsAlert>
           )}
 
+          <div className="flex flex-wrap items-center justify-end gap-2">{autoRefreshControl}</div>
+
           <InlineProgressBar active={refreshing} label="Обновление логов..." />
         </>
       )}
 
-      {loadError && !connections && events.length === 0 && activeTab !== 'notifications' ? (
-        <Card>
-          <CardContent>
-            <EmptyState
-              icon={WifiOff}
-              title="Логи недоступны"
-              description={loadError}
-              action={
-                <Button onClick={handleRefresh} disabled={refreshing}>
-                  Обновить
-                </Button>
-              }
-            />
-          </CardContent>
-        </Card>
-      ) : (
-        <Tabs value={activeTab} onValueChange={setActiveTab}>
-          <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
-            {showConnectionTabs && (
-            <TabsTrigger value="connections" className="gap-1.5">
-              <Wifi size={14} />
-              Подключения
-              {totalConnections > 0 && (
+      <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as LogTab)}>
+        <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
+          {showEventsTab && (
+          <TabsTrigger value="openvpn-events" className="gap-1.5">
+            <Radio size={14} />
+            OpenVPN события
+            {events.length > 0 && (
+              <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                {events.length}
+              </Badge>
+            )}
+          </TabsTrigger>
+          )}
+          {showActionTab && (
+            <TabsTrigger value="actions" className="gap-1.5">
+              <ClipboardList size={14} />
+              Действия
+              {actions.length > 0 && (
                 <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                  {totalConnections}
+                  {actions.length}
                 </Badge>
               )}
             </TabsTrigger>
-            )}
-            {showConnectionTabs && (
-            <TabsTrigger value="openvpn-events" className="gap-1.5">
-              <Radio size={14} />
-              OpenVPN события
-              {events.length > 0 && (
-                <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                  {events.length}
+          )}
+          {showSocketsTab && (
+            <TabsTrigger value="openvpn-sockets" className="gap-1.5">
+              <Plug size={14} />
+              OpenVPN сокеты
+            </TabsTrigger>
+          )}
+          {showNotificationsTab && (
+            <TabsTrigger value="notifications" className="gap-1.5">
+              <Bell size={14} />
+              Уведомления
+              {notificationCounts.unread > 0 && (
+                <Badge variant="destructive" className="h-4 px-1 text-[10px]">
+                  {notificationCounts.unread > 99 ? '99+' : notificationCounts.unread}
                 </Badge>
               )}
             </TabsTrigger>
-            )}
-            {showActionTab && (
-              <TabsTrigger value="actions" className="gap-1.5">
-                <ClipboardList size={14} />
-                Действия
-                {actions.length > 0 && (
-                  <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                    {actions.length}
-                  </Badge>
-                )}
-              </TabsTrigger>
-            )}
-            {showQrDownloadsTab && (
-              <TabsTrigger value="qr-downloads" className="gap-1.5">
-                <QrCode size={14} />
-                QR-скачивания
-                {qrDownloads.length > 0 && (
-                  <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                    {qrDownloads.length}
-                  </Badge>
-                )}
-              </TabsTrigger>
-            )}
-            {showSocketsTab && (
-              <TabsTrigger value="openvpn-sockets" className="gap-1.5">
-                <Plug size={14} />
-                OVPN сокеты
-              </TabsTrigger>
-            )}
-            {showNotificationsTab && (
-              <TabsTrigger value="notifications" className="gap-1.5">
-                <Bell size={14} />
-                Уведомления
-                {notificationCounts.unread > 0 && (
-                  <Badge variant="destructive" className="h-4 px-1 text-[10px]">
-                    {notificationCounts.unread > 99 ? '99+' : notificationCounts.unread}
-                  </Badge>
-                )}
-              </TabsTrigger>
-            )}
-          </TabsList>
+          )}
+        </TabsList>
 
-          <TabsContent value="connections" className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant={dataSourceVariant(connections?.openvpn_data_source)}>
-                Источник OVPN: {dataSourceLabel(connections?.openvpn_data_source)}
-              </Badge>
-              <Badge variant="outline" className="gap-1">
-                <Hash size={10} />
-                OpenVPN: {openvpnClients.length}
-              </Badge>
-              <Badge variant="outline" className="gap-1">
-                <Hash size={10} />
-                WireGuard: {activeWireguardPeers.length}
-                {wireguardPeers.length > activeWireguardPeers.length && (
-                  <> / {wireguardPeers.length}</>
-                )}
-              </Badge>
-            </div>
+        <TabsContent value="openvpn-events" className="space-y-4">
+          {tabStatus('openvpn-events')}
+          {tabStates['openvpn-events']?.loaded && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">События management interface</CardTitle>
+              <CardDescription>
+                Хвост логов из Unix-сокетов OpenVPN на активном узле
+                {eventsTimestamp && <> · обновлено {formatDateTime(eventsTimestamp)}</>}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {activeEvents.length === 0 ? (
+                <EmptyState
+                  icon={Radio}
+                  title="Нет активных профилей OpenVPN"
+                  description={
+                    nodeOffline
+                      ? 'Узел офлайн — события management interface недоступны'
+                      : 'Профили появятся, когда запущены сервисы OpenVPN с management socket'
+                  }
+                  className="py-10"
+                />
+              ) : (
+                <>
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                    <Select value={selectedProfile} onValueChange={setSelectedProfile}>
+                      <SelectTrigger className="w-full sm:w-[16rem]">
+                        <SelectValue placeholder="Профиль" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">Все профили</SelectItem>
+                        {activeEvents.map((p) => (
+                          <SelectItem key={p.profile} value={p.profile}>
+                            {p.profile}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    {selectedEventProfile && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        <Badge variant="default">
+                          {eventLineCountLabel(selectedEventProfile.line_count, selectedEventProfile.recent_lines.length)}
+                        </Badge>
+                        <span>{selectedEventProfile.source_name}</span>
+                      </div>
+                    )}
+                  </div>
 
-            <div className="grid gap-4 lg:grid-cols-2">
-              <Card>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <Wifi size={16} />
-                    OpenVPN
-                  </CardTitle>
-                  <CardDescription>{openvpnClients.length} активных сессий</CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {openvpnClients.length === 0 ? (
-                    <EmptyState
-                      icon={WifiOff}
-                      title="Нет активных подключений"
-                      description="Клиенты OpenVPN появятся здесь после установления VPN-сессии"
-                      className="py-8"
-                    />
-                  ) : (
-                    <ResponsiveDataView
-                      mobile={openvpnClients.map((c) => (
-                        <ConnectionClientCard
-                          key={`${c.common_name}-${c.real_address}`}
-                          name={c.common_name}
-                          realIp={c.real_address}
-                          vpnIp={c.virtual_address}
-                        />
+                  {selectedProfile === 'all' ? (
+                    <div className="space-y-4">
+                      {activeEvents.map((profile) => (
+                        <div key={profile.profile} className="rounded-lg border p-4">
+                          <div className="mb-3 flex flex-wrap items-center gap-2">
+                            <span className="font-medium">{profile.profile}</span>
+                            <Badge variant="default">
+                              {eventLineCountLabel(profile.line_count, profile.recent_lines.length)}
+                            </Badge>
+                            <span className="text-xs text-muted-foreground">{profile.source_name}</span>
+                          </div>
+                          <LogViewer
+                            lines={profile.recent_lines}
+                            emptyTitle="Нет событий"
+                            emptyDescription="Сокет доступен, но новых строк пока нет"
+                            profileName={profile.profile}
+                          />
+                        </div>
                       ))}
-                      desktop={
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>Клиент</TableHead>
-                              <TableHead>{COL_REAL_IP}</TableHead>
-                              <TableHead>{COL_VPN_IP}</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {openvpnClients.map((c) => (
-                              <TableRow key={`${c.common_name}-${c.real_address}`}>
-                                <TableCell>{c.common_name}</TableCell>
-                                <TableCell className="font-mono text-xs">{c.real_address}</TableCell>
-                                <TableCell className="font-mono text-xs">{c.virtual_address}</TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      }
-                      mobileClassName="space-y-2"
-                      desktopClassName="overflow-x-auto"
+                    </div>
+                  ) : selectedEventProfile ? (
+                    <LogViewer
+                      lines={eventLines}
+                      emptyTitle="Нет событий"
+                      emptyDescription="Сокет доступен, но новых строк пока нет"
+                      profileName={selectedEventProfile.profile}
                     />
-                  )}
-                </CardContent>
-              </Card>
+                  ) : null}
+                </>
+              )}
+            </CardContent>
+          </Card>
+          )}
+        </TabsContent>
 
-              <Card>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <Wifi size={16} />
-                    WireGuard
-                  </CardTitle>
-                  <CardDescription>
-                    {activeWireguardPeers.length} онлайн
-                    {wireguardPeers.length > activeWireguardPeers.length &&
-                      ` из ${wireguardPeers.length} пиров`}
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {activeWireguardPeers.length === 0 ? (
-                    <EmptyState
-                      icon={WifiOff}
-                      title="Нет активных пиров WireGuard"
-                      description="Пиры с недавним handshake отобразятся здесь"
-                      className="py-8"
-                    />
-                  ) : (
-                    <ResponsiveDataView
-                      mobile={activeWireguardPeers.map((p) => (
-                        <WireGuardPeerCard
-                          key={p.public_key}
-                          name={String(p.client_name || '—')}
-                          handshake={
-                            p.latest_handshake ? formatDateTime(p.latest_handshake) : '—'
-                          }
-                        />
-                      ))}
-                      desktop={
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>Клиент</TableHead>
-                              <TableHead>{COL_HANDSHAKE}</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {activeWireguardPeers.map((p) => (
-                              <TableRow key={p.public_key}>
-                                <TableCell>{String(p.client_name || '—')}</TableCell>
-                                <TableCell className="text-xs">
-                                  {p.latest_handshake ? formatDateTime(p.latest_handshake) : '—'}
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      }
-                      mobileClassName="space-y-2"
-                      desktopClassName="overflow-x-auto"
-                    />
-                  )}
-                </CardContent>
-              </Card>
-            </div>
-          </TabsContent>
-
-          <TabsContent value="openvpn-events" className="space-y-4">
+        {showActionTab && (
+          <TabsContent value="actions" className="space-y-4">
+            {tabStatus('actions')}
+            {tabStates.actions?.loaded && (
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">События management interface</CardTitle>
-                <CardDescription>
-                  Хвост логов из Unix-сокетов OpenVPN на активном узле
-                </CardDescription>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <ClipboardList size={16} />
+                      Журнал действий
+                    </CardTitle>
+                    <CardDescription>Последние операции администраторов панели</CardDescription>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => void handleExportActions()}
+                    disabled={exportingActions}
+                  >
+                    <Download size={14} />
+                    {exportingActions ? 'Экспорт…' : 'Экспорт CSV'}
+                  </Button>
+                </div>
               </CardHeader>
               <CardContent className="space-y-4">
-                {activeEvents.length === 0 ? (
+                <div className="relative max-w-md">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={actionSearch}
+                    onChange={(e) => setActionSearch(e.target.value)}
+                    placeholder="Поиск по пользователю, действию, деталям..."
+                    className="pl-9"
+                  />
+                </div>
+
+                {actionSearch.trim() && actionSearchScopeHint(actions.length, ACTION_LOG_LIMIT) && (
+                  <p className="text-xs text-muted-foreground">
+                    {actionSearchScopeHint(actions.length, ACTION_LOG_LIMIT)}
+                  </p>
+                )}
+
+                {actions.length === 0 ? (
                   <EmptyState
-                    icon={Radio}
-                    title="Нет активных профилей OpenVPN"
-                    description={
-                      nodeOffline
-                        ? 'Узел офлайн — события management interface недоступны'
-                        : 'Профили появятся, когда запущены сервисы OpenVPN с management socket'
-                    }
+                    icon={ClipboardList}
+                    title="Журнал пуст"
+                    description="Действия администраторов появятся здесь после первых операций в панели"
                     className="py-10"
                   />
+                ) : filteredActions.length === 0 ? (
+                  <EmptyState
+                    icon={Search}
+                    title="Нет совпадений"
+                    description="Измените поисковый запрос"
+                    className="py-8"
+                  />
                 ) : (
-                  <>
-                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                      <Select value={selectedProfile} onValueChange={setSelectedProfile}>
-                        <SelectTrigger className="w-full sm:w-[16rem]">
-                          <SelectValue placeholder="Профиль" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="all">Все профили</SelectItem>
-                          {activeEvents.map((p) => (
-                            <SelectItem key={p.profile} value={p.profile}>
-                              {p.profile}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      {selectedEventProfile && (
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                          <Badge variant="default">
-                            {selectedEventProfile.line_count > 0
-                              ? `${selectedEventProfile.line_count} строк`
-                              : 'Нет событий'}
-                          </Badge>
-                          <span>{selectedEventProfile.source_name}</span>
-                        </div>
-                      )}
-                    </div>
-
-                    {selectedProfile === 'all' ? (
-                      <div className="space-y-4">
-                        {activeEvents.map((profile) => (
-                          <div key={profile.profile} className="rounded-lg border p-4">
-                            <div className="mb-3 flex flex-wrap items-center gap-2">
-                              <span className="font-medium">{profile.profile}</span>
-                              <Badge variant="default">
-                                {profile.line_count > 0 ? `${profile.line_count} строк` : 'Нет событий'}
-                              </Badge>
-                              <span className="text-xs text-muted-foreground">{profile.source_name}</span>
-                            </div>
-                            <LogViewer
-                              lines={profile.recent_lines}
-                              emptyTitle="Нет событий"
-                              emptyDescription="Сокет доступен, но новых строк пока нет"
-                              profileName={profile.profile}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    ) : selectedEventProfile ? (
-                      <LogViewer
-                        lines={eventLines}
-                        emptyTitle="Нет событий"
-                        emptyDescription="Сокет доступен, но новых строк пока нет"
-                        profileName={selectedEventProfile.profile}
+                  <ResponsiveDataView
+                    mobile={groupedActions.map((group) => (
+                      <ActionLogGroupCard
+                        key={group.id}
+                        group={group}
+                        expanded={expandedActionGroups.has(group.id)}
+                        onToggle={() => toggleActionGroup(group.id)}
                       />
-                    ) : null}
-                  </>
+                    ))}
+                    desktop={
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Время</TableHead>
+                            <TableHead>Пользователь</TableHead>
+                            <TableHead>Действие</TableHead>
+                            <TableHead>Детали</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {groupedActions.map((group) => (
+                            <ActionLogGroupTableRows
+                              key={group.id}
+                              group={group}
+                              expanded={expandedActionGroups.has(group.id)}
+                              onToggle={() => toggleActionGroup(group.id)}
+                            />
+                          ))}
+                        </TableBody>
+                      </Table>
+                    }
+                    mobileClassName="space-y-2"
+                    desktopClassName="overflow-x-auto"
+                  />
                 )}
               </CardContent>
             </Card>
+            )}
           </TabsContent>
+        )}
 
-          {user?.role === 'admin' && (
-            <TabsContent value="actions" className="space-y-4">
-              <Card>
-                <CardHeader>
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div>
-                      <CardTitle className="flex items-center gap-2 text-base">
-                        <ClipboardList size={16} />
-                        Журнал действий
-                      </CardTitle>
-                      <CardDescription>Последние операции администраторов панели</CardDescription>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="shrink-0"
-                      onClick={() => void handleExportActions()}
-                      disabled={exportingActions}
-                    >
-                      <Download size={14} />
-                      {exportingActions ? 'Экспорт…' : 'Экспорт CSV'}
-                    </Button>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <div className="relative max-w-md">
-                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      value={actionSearch}
-                      onChange={(e) => setActionSearch(e.target.value)}
-                      placeholder="Поиск по пользователю, действию, деталям..."
-                      className="pl-9"
-                    />
-                  </div>
-
-                  {actions.length === 0 ? (
-                    <EmptyState
-                      icon={ClipboardList}
-                      title="Журнал пуст"
-                      description="Действия администраторов появятся здесь после первых операций в панели"
-                      className="py-10"
-                    />
-                  ) : filteredActions.length === 0 ? (
-                    <EmptyState
-                      icon={Search}
-                      title="Нет совпадений"
-                      description="Измените поисковый запрос"
-                      className="py-8"
-                    />
-                  ) : (
-                    <ResponsiveDataView
-                      mobile={groupedActions.map((group) => (
-                        <ActionLogGroupCard
-                          key={group.id}
-                          group={group}
-                          expanded={expandedActionGroups.has(group.id)}
-                          onToggle={() => toggleActionGroup(group.id)}
-                        />
-                      ))}
-                      desktop={
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>Время</TableHead>
-                              <TableHead>Пользователь</TableHead>
-                              <TableHead>Действие</TableHead>
-                              <TableHead>Детали</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {groupedActions.map((group) => (
-                              <ActionLogGroupTableRows
-                                key={group.id}
-                                group={group}
-                                expanded={expandedActionGroups.has(group.id)}
-                                onToggle={() => toggleActionGroup(group.id)}
-                              />
-                            ))}
-                          </TableBody>
-                        </Table>
-                      }
-                      mobileClassName="space-y-2"
-                      desktopClassName="overflow-x-auto"
-                    />
+        {showSocketsTab && (
+          <TabsContent value="openvpn-sockets" className="space-y-4">
+            {tabStatus('openvpn-sockets')}
+            {tabStates['openvpn-sockets']?.loaded && (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Plug size={16} />
+                  OpenVPN management sockets
+                </CardTitle>
+                <CardDescription>
+                  Диагностика Unix-сокетов для событий OpenVPN на активном узле
+                  {socketsTimestamp && (
+                    <> · обновлено {formatDateTime(socketsTimestamp)}</>
                   )}
-                </CardContent>
-              </Card>
-            </TabsContent>
-          )}
-
-          {showQrDownloadsTab && (
-            <TabsContent value="qr-downloads" className="space-y-4">
-              <Card>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <QrCode size={16} />
-                    Аудит QR-скачиваний
-                  </CardTitle>
-                  <CardDescription>
-                    События одноразовых ссылок и скачиваний конфигов клиентами
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {qrDownloads.length === 0 ? (
-                    <EmptyState
-                      icon={QrCode}
-                      title="Событий нет"
-                      description="Записи появятся после первых скачиваний по одноразовым ссылкам"
-                      className="py-10"
-                    />
-                  ) : (
-                    <ResponsiveDataView
-                      mobile={qrDownloads.map((entry) => (
-                        <QrDownloadCard key={entry.id} entry={entry} />
-                      ))}
-                      desktop={
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>Время</TableHead>
-                              <TableHead>Событие</TableHead>
-                              <TableHead>Пользователь</TableHead>
-                              <TableHead>IP</TableHead>
-                              <TableHead>Детали</TableHead>
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                {openVpnSockets.length === 0 ? (
+                  <EmptyState
+                    icon={Plug}
+                    title="Нет данных о сокетах"
+                    description="Проверьте связь с узлом и обновите страницу"
+                    className="py-10"
+                  />
+                ) : (
+                  <ResponsiveDataView
+                    mobile={openVpnSockets.map((socket) => (
+                      <SocketCard key={socket.profile} socket={socket} />
+                    ))}
+                    desktop={
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Профиль</TableHead>
+                            <TableHead>Путь сокета</TableHead>
+                            <TableHead>Файл</TableHead>
+                            <TableHead>Ответ</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {openVpnSockets.map((socket) => (
+                            <TableRow key={socket.profile}>
+                              <TableCell className="font-medium">{socket.profile}</TableCell>
+                              <TableCell className="max-w-xs truncate font-mono text-xs">
+                                {socket.socket_path}
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant={socket.socket_exists ? 'default' : 'destructive'}>
+                                  {socket.socket_exists ? 'Есть' : 'Нет'}
+                                </Badge>
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant={socket.responsive ? 'default' : 'secondary'}>
+                                  {socket.responsive ? 'Отвечает' : 'Нет ответа'}
+                                </Badge>
+                              </TableCell>
                             </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {qrDownloads.map((entry) => (
-                              <TableRow key={entry.id}>
-                                <TableCell className="text-xs">
-                                  {formatDateTime(entry.created_at)}
-                                </TableCell>
-                                <TableCell>
-                                  <Badge variant="secondary">{entry.event_type}</Badge>
-                                </TableCell>
-                                <TableCell>{entry.actor_username || '—'}</TableCell>
-                                <TableCell className="font-mono text-xs">{entry.remote_addr || '—'}</TableCell>
-                                <TableCell className="max-w-xs truncate text-xs text-muted-foreground">
-                                  {entry.details || '—'}
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      }
-                      mobileClassName="space-y-2"
-                      desktopClassName="overflow-x-auto rounded-md border"
-                    />
-                  )}
-                </CardContent>
-              </Card>
-            </TabsContent>
-          )}
+                          ))}
+                        </TableBody>
+                      </Table>
+                    }
+                    mobileClassName="space-y-2"
+                    desktopClassName="overflow-x-auto rounded-md border"
+                  />
+                )}
+              </CardContent>
+            </Card>
+            )}
+          </TabsContent>
+        )}
 
-          {showSocketsTab && (
-            <TabsContent value="openvpn-sockets" className="space-y-4">
-              <Card>
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <Plug size={16} />
-                    OpenVPN management sockets
-                  </CardTitle>
-                  <CardDescription>
-                    Диагностика Unix-сокетов для событий OpenVPN на активном узле
-                    {socketsTimestamp && (
-                      <> · обновлено {formatDateTime(socketsTimestamp)}</>
-                    )}
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {openVpnSockets.length === 0 ? (
-                    <EmptyState
-                      icon={Plug}
-                      title="Нет данных о сокетах"
-                      description="Проверьте связь с узлом и обновите страницу"
-                      className="py-10"
-                    />
-                  ) : (
-                    <ResponsiveDataView
-                      mobile={openVpnSockets.map((socket) => (
-                        <SocketCard key={socket.profile} socket={socket} />
-                      ))}
-                      desktop={
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>Профиль</TableHead>
-                              <TableHead>Путь сокета</TableHead>
-                              <TableHead>Файл</TableHead>
-                              <TableHead>Ответ</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {openVpnSockets.map((socket) => (
-                              <TableRow key={socket.profile}>
-                                <TableCell className="font-medium">{socket.profile}</TableCell>
-                                <TableCell className="max-w-xs truncate font-mono text-xs">
-                                  {socket.socket_path}
-                                </TableCell>
-                                <TableCell>
-                                  <Badge variant={socket.socket_exists ? 'default' : 'destructive'}>
-                                    {socket.socket_exists ? 'Есть' : 'Нет'}
-                                  </Badge>
-                                </TableCell>
-                                <TableCell>
-                                  <Badge variant={socket.responsive ? 'default' : 'secondary'}>
-                                    {socket.responsive ? 'Отвечает' : 'Нет ответа'}
-                                  </Badge>
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      }
-                      mobileClassName="space-y-2"
-                      desktopClassName="overflow-x-auto rounded-md border"
-                    />
-                  )}
-                </CardContent>
-              </Card>
-            </TabsContent>
-          )}
-
-          {showNotificationsTab && (
-            <TabsContent value="notifications" className="space-y-4">
-              <NotificationsFeed />
-            </TabsContent>
-          )}
-        </Tabs>
-      )}
+        {showNotificationsTab && (
+          <TabsContent value="notifications" className="space-y-4">
+            <NotificationsFeed />
+          </TabsContent>
+        )}
+      </Tabs>
     </div>
   )
 }

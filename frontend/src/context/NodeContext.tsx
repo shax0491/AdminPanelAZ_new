@@ -3,6 +3,7 @@ import * as api from '@/api/client'
 import { useAuth } from '@/context/AuthContext'
 import { useIntervalWhenVisible } from '@/hooks/useIntervalWhenVisible'
 import { createActiveNodeTracker, deleteNodeInTab, onActiveNodeChanged, refreshActiveNode } from '@/lib/expectedNode'
+import { sameSyncGroups } from '@/lib/nodeHa'
 import type { Node, NodeHaContext, NodeSyncGroup } from '@/types'
 
 interface ActiveNodeState {
@@ -19,6 +20,7 @@ interface NodeContextValue {
   nodes: Node[]
   syncGroups: NodeSyncGroup[]
   syncGroupsLoaded: boolean
+  syncGroupsError: string | null
   loading: boolean
   /** ``nodes`` not yet fetched for the signed-in user (always false for non-admins once checked). */
   nodesLoading: boolean
@@ -31,10 +33,21 @@ interface NodeContextValue {
   deleteNode: (id: number) => Promise<void>
 }
 
+/** Возврат на вкладку не перечитывает список узлов, если он только что загружен. */
+const VISIBLE_NODES_MIN_GAP_MS = 15_000
+
+/** Опрос чаще всего приносит те же данные: прежний объект не даёт страницам перерисоваться впустую. */
+function keepIfSame<T>(prev: T, next: T): T {
+  return JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+}
+
 const NodeContext = createContext<NodeContextValue | null>(null)
 
 export function NodeProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth()
+  // Тема, пояс и другие поля пользователя к узлам не относятся.
+  const userId = user?.id ?? null
+  const isAdmin = user?.role === 'admin'
   const [activeNode, setActiveNode] = useState<Node | null>(null)
   const [activeNodeHa, setActiveNodeHa] = useState<NodeHaContext | null>(null)
   const [changedElsewhere, setChangedElsewhere] = useState<ActiveNodeState | null>(null)
@@ -42,78 +55,112 @@ export function NodeProvider({ children }: { children: React.ReactNode }) {
   const [nodes, setNodes] = useState<Node[]>([])
   const [syncGroups, setSyncGroups] = useState<NodeSyncGroup[]>([])
   const [syncGroupsLoaded, setSyncGroupsLoaded] = useState(false)
+  const [syncGroupsError, setSyncGroupsError] = useState<string | null>(null)
+  const syncGroupsRef = useRef<NodeSyncGroup[]>([])
+  const nodesRequestRef = useRef(0)
+  const nodesRequestedAtRef = useRef(0)
+  const syncGroupsRequestRef = useRef(0)
   const [resolvedForUserId, setResolvedForUserId] = useState<number | null>(null)
   const [nodesResolvedForUserId, setNodesResolvedForUserId] = useState<number | null>(null)
   // Pages mount in the same render the user appears, before refresh() runs — loading must already be true then.
-  const loading = user != null && resolvedForUserId !== user.id
-  const nodesLoading = user != null && nodesResolvedForUserId !== user.id
+  const loading = userId != null && resolvedForUserId !== userId
+  const nodesLoading = userId != null && nodesResolvedForUserId !== userId
   // A request started for the previous user may settle after logout → login.
   const currentUserIdRef = useRef<number | null>(null)
-  currentUserIdRef.current = user?.id ?? null
+  currentUserIdRef.current = userId
 
   const showActiveNode = useCallback((state: ActiveNodeState) => {
     trackerRef.current.show(state.node?.id ?? null)
-    setActiveNode(state.node)
-    setActiveNodeHa(state.ha)
+    setActiveNode((prev) => keepIfSame(prev, state.node))
+    setActiveNodeHa((prev) => keepIfSame(prev, state.ha))
     setChangedElsewhere(null)
   }, [])
 
   const refresh = useCallback(async () => {
-    if (!user) {
+    if (userId == null) {
       showActiveNode({ node: null, ha: null })
       setResolvedForUserId(null)
       return
     }
-    const isCurrentUser = () => currentUserIdRef.current === user.id
+    const isCurrentUser = () => currentUserIdRef.current === userId
     try {
       const result = await refreshActiveNode(trackerRef.current, api.getActiveNode)
       if (!isCurrentUser()) return
       if (result.outcome !== 'show' && result.outcome !== 'changed-elsewhere') return
       const state = { node: result.active.node, ha: result.active.ha ?? null }
-      if (result.outcome === 'changed-elsewhere') setChangedElsewhere(state)
+      if (result.outcome === 'changed-elsewhere') setChangedElsewhere((prev) => keepIfSame(prev, state))
       else showActiveNode(state)
     } finally {
-      if (isCurrentUser()) setResolvedForUserId(user.id)
+      if (isCurrentUser()) setResolvedForUserId(userId)
     }
-  }, [user, showActiveNode])
+  }, [userId, showActiveNode])
 
   const refreshNodes = useCallback(async () => {
-    if (!user || user.role !== 'admin') {
+    if (!isAdmin) {
+      nodesRequestRef.current += 1
       setNodes([])
-      setNodesResolvedForUserId(user?.id ?? null)
+      setNodesResolvedForUserId(userId)
       return
     }
-    const isCurrentUser = () => currentUserIdRef.current === user.id
+    const requestId = ++nodesRequestRef.current
+    nodesRequestedAtRef.current = Date.now()
+    const isCurrentUser = () => currentUserIdRef.current === userId
     try {
       const list = await api.getNodes()
-      if (isCurrentUser()) setNodes(list)
-    } catch (err) {
-      if (isCurrentUser()) setNodes([])
-      throw err
+      if (requestId === nodesRequestRef.current && isCurrentUser()) {
+        setNodes((prev) => keepIfSame(prev, list))
+      }
     } finally {
-      if (isCurrentUser()) setNodesResolvedForUserId(user.id)
+      if (requestId === nodesRequestRef.current && isCurrentUser()) {
+        setNodesResolvedForUserId(userId)
+      }
     }
-  }, [user])
+  }, [userId, isAdmin])
 
   const refreshSyncGroups = useCallback(async () => {
-    if (!user || user.role !== 'admin') {
+    if (!isAdmin) {
+      syncGroupsRequestRef.current += 1
+      syncGroupsRef.current = []
       setSyncGroups([])
+      setSyncGroupsError(null)
       setSyncGroupsLoaded(false)
       return
     }
+    const requestId = ++syncGroupsRequestRef.current
+    const isCurrentUser = () => currentUserIdRef.current === userId
     try {
-      setSyncGroups(await api.getNodeSyncGroups())
-    } catch {
-      setSyncGroups([])
-    } finally {
+      const groups = await api.getNodeSyncGroups()
+      if (requestId !== syncGroupsRequestRef.current || !isCurrentUser()) return
+      const changed = !sameSyncGroups(syncGroupsRef.current, groups)
+      syncGroupsRef.current = groups
+      if (changed) setSyncGroups(groups)
+      setSyncGroupsError(null)
       setSyncGroupsLoaded(true)
+    } catch (err) {
+      if (requestId === syncGroupsRequestRef.current && isCurrentUser()) {
+        setSyncGroupsError(
+          err instanceof api.ApiError ? err.message : 'Не удалось загрузить группы синхронизации',
+        )
+        setSyncGroupsLoaded(false)
+      }
+      throw err
     }
-  }, [user])
+  }, [userId, isAdmin])
 
-  const applySyncGroups = useCallback((groups: NodeSyncGroup[]) => {
-    setSyncGroups(groups)
-    setSyncGroupsLoaded(true)
-  }, [])
+  const applySyncGroups = useCallback(
+    (groups: NodeSyncGroup[]) => {
+      syncGroupsRequestRef.current += 1
+      const changed = !sameSyncGroups(syncGroupsRef.current, groups)
+      syncGroupsRef.current = groups
+      if (changed) setSyncGroups(groups)
+      setSyncGroupsError(null)
+      setSyncGroupsLoaded(true)
+      // HA-роль активного узла живёт в /nodes/active: без refresh() readonly-режим и
+      // HA-гарды отстают от только что сохранённой группы до следующего обновления групп.
+      if (changed) void refresh()
+    },
+    [refresh],
+  )
 
   const activate = useCallback(
     async (id: number) => {
@@ -123,7 +170,7 @@ export function NodeProvider({ children }: { children: React.ReactNode }) {
       showActiveNode({ node: data.node, ha: data.ha ?? null })
       await Promise.all([
         refreshNodes().catch(() => {}),
-        refreshSyncGroups(),
+        refreshSyncGroups().catch(() => {}),
       ])
     },
     [refreshNodes, refreshSyncGroups, showActiveNode],
@@ -160,25 +207,28 @@ export function NodeProvider({ children }: { children: React.ReactNode }) {
   }, [refreshNodes])
 
   useEffect(() => {
-    void refreshSyncGroups()
+    void refreshSyncGroups().catch(() => {})
   }, [refreshSyncGroups])
 
   useIntervalWhenVisible(
     () => {
       void refresh()
-      if (user?.role === 'admin') {
+      if (isAdmin) {
         void refreshNodes().catch(() => {})
-        void refreshSyncGroups()
+        if (!syncGroupsLoaded) void refreshSyncGroups().catch(() => {})
       }
     },
     45_000,
     {
-      enabled: Boolean(user),
+      enabled: userId != null,
       onBecomeVisible: () => {
+        // Активный узел проверяем всегда: его могли сменить в соседней вкладке.
         void refresh()
-        if (user?.role === 'admin') {
-          void refreshNodes().catch(() => {})
-          void refreshSyncGroups()
+        if (isAdmin) {
+          if (Date.now() - nodesRequestedAtRef.current >= VISIBLE_NODES_MIN_GAP_MS) {
+            void refreshNodes().catch(() => {})
+          }
+          if (!syncGroupsLoaded) void refreshSyncGroups().catch(() => {})
         }
       },
     },
@@ -193,6 +243,7 @@ export function NodeProvider({ children }: { children: React.ReactNode }) {
       nodes,
       syncGroups,
       syncGroupsLoaded,
+      syncGroupsError,
       loading,
       nodesLoading,
       refresh,
@@ -210,6 +261,7 @@ export function NodeProvider({ children }: { children: React.ReactNode }) {
       nodes,
       syncGroups,
       syncGroupsLoaded,
+      syncGroupsError,
       loading,
       nodesLoading,
       refresh,

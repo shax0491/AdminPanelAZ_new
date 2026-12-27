@@ -6,7 +6,6 @@ import {
   buildClientConnectionMap,
   getConfigLocalIp,
   isConfigConnected,
-  openvpnTransportFromProfile,
   resolveDisplayedTraffic,
 } from './configCardUtils'
 
@@ -20,15 +19,6 @@ function ovpn(partial: Partial<OpenVpnClient> & Pick<OpenVpnClient, 'common_name
     ...partial,
   }
 }
-
-describe('openvpnTransportFromProfile', () => {
-  it('detects udp and tcp suffixes', () => {
-    expect(openvpnTransportFromProfile('antizapret-udp')).toBe('udp')
-    expect(openvpnTransportFromProfile('vpn-tcp')).toBe('tcp')
-    expect(openvpnTransportFromProfile('antizapret')).toBeNull()
-    expect(openvpnTransportFromProfile(null)).toBeNull()
-  })
-})
 
 describe('buildClientConnectionMap / isConfigConnected', () => {
   it('tracks OpenVPN UDP and TCP separately', () => {

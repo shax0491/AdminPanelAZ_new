@@ -3,9 +3,8 @@ import {
   ApiError,
   deleteTelegramWebhook,
   getAdminNotifySettings,
-  getTelegramLinkCode,
+  getTelegramLinkedUsers,
   getTelegramSettings,
-  getUsers,
   registerTelegramWebhook,
   testAdminNotify,
   testAdminNotifyEvent,
@@ -17,11 +16,32 @@ import {
   updateUser,
 } from '@/api/client'
 import { useNotifications } from '@/context/NotificationContext'
-import type { AdminNotifySettings, TelegramSettings, User } from '@/types'
+import { copyText } from '@/lib/clipboard'
+import { notifyRecipientsSummary } from './notifyRecipients'
+import type { AdminNotifySettings, TelegramLinkedUser, TelegramSettings } from '@/types'
 
-export type TelegramAuthMethod = 'oidc' | 'legacy'
+export type TelegramAuthMethod = 'oidc' | 'legacy' | 'none'
 
-export type TelegramSection = 'setup' | 'bot' | 'miniapp' | 'interactive' | 'relay' | 'notify'
+function normalizeAuthMethod(value: string | null | undefined): TelegramAuthMethod {
+  return value === 'oidc' || value === 'none' ? value : 'legacy'
+}
+
+function sameIdSet(left: readonly number[], right: readonly number[]): boolean {
+  if (left.length !== right.length) return false
+  const set = new Set(left)
+  return right.every((id) => set.has(id))
+}
+
+export type TelegramSection = 'bot' | 'miniapp' | 'interactive' | 'relay' | 'notify'
+
+function savedChatIds(tg: TelegramSettings): string[] {
+  if (tg.chat_ids?.length) return tg.chat_ids
+  return tg.chat_id ? [tg.chat_id] : []
+}
+
+function graceSecondsToMinutes(seconds: number | null | undefined): string {
+  return String(Math.max(1, Math.round((seconds ?? 180) / 60)))
+}
 
 export function useTelegramSettings() {
   const { success, error: notifyError } = useNotifications()
@@ -34,8 +54,8 @@ export function useTelegramSettings() {
   const [oidcClientId, setOidcClientId] = useState('')
   const [oidcClientSecret, setOidcClientSecret] = useState('')
   const [chatIds, setChatIds] = useState<string[]>([])
-  const [telegramId, setTelegramId] = useState('')
-  const [notifyRecipientIds, setNotifyRecipientIds] = useState<number[]>([])
+  const [notifyRecipientIds, setNotifyRecipientIdsState] = useState<number[]>([])
+  const [notifyRecipientsAll, setNotifyRecipientsAll] = useState(false)
   const [notifyEnabled, setNotifyEnabled] = useState(false)
   const [notifyOnBackup, setNotifyOnBackup] = useState(false)
   const [interactiveEnabled, setInteractiveEnabled] = useState(false)
@@ -48,54 +68,93 @@ export function useTelegramSettings() {
   const [savingAccessRequests, setSavingAccessRequests] = useState(false)
   const [savingNotify, setSavingNotify] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [testing, setTesting] = useState(false)
   const [testingNotify, setTestingNotify] = useState(false)
   const [testingNotifyEvent, setTestingNotifyEvent] = useState<string | null>(null)
   const [testingNocReport, setTestingNocReport] = useState<'daily' | 'weekly' | 'image' | null>(null)
   const [registeringWebhook, setRegisteringWebhook] = useState(false)
   const [deletingWebhook, setDeletingWebhook] = useState(false)
-  const [linkCode, setLinkCode] = useState<string | null>(null)
-  const [linkedAdmins, setLinkedAdmins] = useState<User[]>([])
-  const [linkedAccounts, setLinkedAccounts] = useState<User[]>([])
+  const [linkedAdmins, setLinkedAdmins] = useState<TelegramLinkedUser[]>([])
+  const [linkedAccounts, setLinkedAccounts] = useState<TelegramLinkedUser[]>([])
+  const [linkedUsersLoaded, setLinkedUsersLoaded] = useState(false)
+  const [linkedUsersError, setLinkedUsersError] = useState<string | null>(null)
   const [unlinkingUserId, setUnlinkingUserId] = useState<number | null>(null)
 
-  const applyUsers = useCallback((users: User[]) => {
+  const applyUsers = useCallback((users: TelegramLinkedUser[]) => {
     const linked = users.filter((user) => Boolean(user.telegram_id?.trim()))
     setLinkedAccounts(linked)
     setLinkedAdmins(linked.filter((user) => user.role === 'admin'))
   }, [])
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  const applyBotForm = useCallback((tg: TelegramSettings) => {
+    setBotUsername(tg.bot_username)
+    setAuthMaxAge(String(tg.auth_max_age_seconds || 300))
+    setAuthMethod(normalizeAuthMethod(tg.auth_method))
+    setOidcClientId(tg.oidc_client_id || '')
+    setInteractiveEnabled(tg.interactive_enabled)
+    setAcceptAccessRequests(Boolean(tg.accept_access_requests))
+    setPendingRequestCap(tg.pending_request_cap ?? 50)
+  }, [])
+
+  const applyDeliveryForm = useCallback((tg: TelegramSettings) => {
+    setChatIds(savedChatIds(tg))
+    setNotifyEnabled(tg.notify_enabled)
+    setNotifyOnBackup(tg.notify_on_backup)
+  }, [])
+
+  const applyNotifyForm = useCallback((notify: AdminNotifySettings) => {
+    setAdminNotify(notify)
+    setNotifyRecipientsAll(Boolean(notify.recipient_user_ids_all))
+    setNotifyRecipientIdsState(notify.recipient_user_ids ?? [])
+    setEventToggles(Object.fromEntries(notify.events.map((e) => [e.key, e.enabled])))
+    setNodeOfflineGraceMinutes(graceSecondsToMinutes(notify.node_offline_grace_seconds))
+  }, [])
+
+  /** Только список администраторов: набранные настройки не трогаются. */
+  const loadUsers = useCallback(async () => {
     try {
-      const [tg, notify, users] = await Promise.all([
+      applyUsers(await getTelegramLinkedUsers())
+      setLinkedUsersError(null)
+      setLinkedUsersLoaded(true)
+    } catch (err) {
+      setLinkedUsersError(
+        err instanceof ApiError ? err.message : 'Не удалось загрузить список администраторов',
+      )
+    }
+  }, [applyUsers])
+
+  const loadSettings = useCallback(
+    async (options: { keepBotForm?: boolean } = {}) => {
+      const [tgResult, notifyResult] = await Promise.allSettled([
         getTelegramSettings(),
         getAdminNotifySettings(),
-        getUsers().catch(() => [] as User[]),
       ])
-      applyUsers(users)
-      setSettings(tg)
-      setBotUsername(tg.bot_username)
-      setAuthMaxAge(String(tg.auth_max_age_seconds || 300))
-      setAuthMethod(tg.auth_method === 'oidc' ? 'oidc' : 'legacy')
-      setOidcClientId(tg.oidc_client_id || '')
-      setChatIds(tg.chat_ids?.length ? tg.chat_ids : tg.chat_id ? [tg.chat_id] : [])
-      setNotifyEnabled(tg.notify_enabled)
-      setNotifyOnBackup(tg.notify_on_backup)
-      setInteractiveEnabled(tg.interactive_enabled)
-      setAcceptAccessRequests(Boolean(tg.accept_access_requests))
-      setPendingRequestCap(tg.pending_request_cap ?? 50)
-      setAdminNotify(notify)
-      setTelegramId(notify.telegram_id)
-      setNotifyRecipientIds(notify.recipient_user_ids ?? [])
-      setEventToggles(Object.fromEntries(notify.events.map((e) => [e.key, e.enabled])))
-      setNodeOfflineGraceMinutes(String(Math.max(1, Math.round((notify.node_offline_grace_seconds ?? 180) / 60))))
-    } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки')
+      if (tgResult.status === 'fulfilled') {
+        setSettings(tgResult.value)
+        if (!options.keepBotForm) applyBotForm(tgResult.value)
+        applyDeliveryForm(tgResult.value)
+      }
+      if (notifyResult.status === 'fulfilled') applyNotifyForm(notifyResult.value)
+      const failed = [tgResult, notifyResult].find((result) => result.status === 'rejected')
+      if (failed?.status === 'rejected') {
+        const message = failed.reason instanceof ApiError ? failed.reason.message : 'Ошибка загрузки'
+        setLoadError(message)
+        notifyError(message)
+      }
+    },
+    [applyBotForm, applyDeliveryForm, applyNotifyForm, notifyError],
+  )
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      await Promise.all([loadSettings(), loadUsers()])
     } finally {
       setLoading(false)
     }
-  }, [notifyError, applyUsers])
+  }, [loadSettings, loadUsers])
 
   useEffect(() => {
     void load()
@@ -111,7 +170,8 @@ export function useTelegramSettings() {
       settings?.bot_token_set &&
       settings?.bot_username,
   )
-  const miniAppReady = Boolean(settings?.mini_app_url)
+  const miniAppReady = Boolean(settings?.bot_token_set && settings?.bot_username?.trim())
+  const botConfigured = Boolean(settings?.bot_token_set && settings?.bot_username?.trim())
   const webhookReady = Boolean(settings?.webhook_registered)
   const relayEnabled = Boolean(settings?.relay_node_ids.length)
   const relayError = relayEnabled ? (settings?.relay_last_error ?? '') : ''
@@ -122,8 +182,75 @@ export function useTelegramSettings() {
     () => Object.values(eventToggles).filter(Boolean).length,
     [eventToggles],
   )
-  const hasNotifyRecipients = notifyRecipientIds.length > 0 || Boolean(telegramId.trim())
+  const linkedAdminIds = useMemo(
+    () => (linkedUsersLoaded ? linkedAdmins.map((admin) => admin.id) : null),
+    [linkedAdmins, linkedUsersLoaded],
+  )
+  const recipientsAll = notifyRecipientsAll
+  const notifyRecipients = notifyRecipientsSummary(
+    notifyRecipientIds,
+    linkedAdminIds,
+    notifyRecipientsAll,
+  )
+  const hasNotifyRecipients = notifyRecipients.hasRecipients
+  const notifyAllAdmins = notifyRecipients.usesAllAdmins
   const hasBackupRecipients = chatIds.length > 0
+  const setNotifyRecipientIds = useCallback(
+    (ids: number[] | ((prev: number[]) => number[])) => {
+      setNotifyRecipientsAll(false)
+      setNotifyRecipientIdsState(ids)
+    },
+    [],
+  )
+  const selectAllNotifyRecipients = useCallback(() => {
+    setNotifyRecipientIdsState([])
+    setNotifyRecipientsAll(true)
+  }, [])
+  const notifySettingsDirty = useMemo(() => {
+    if (!adminNotify) return false
+    const savedAll = Boolean(adminNotify.recipient_user_ids_all)
+    if (notifyRecipientsAll !== savedAll) return true
+    if (!savedAll && !sameIdSet(notifyRecipientIds, adminNotify.recipient_user_ids ?? [])) return true
+    const savedEvents = new Map((adminNotify.events ?? []).map((item) => [item.key, Boolean(item.enabled)]))
+    for (const [key, saved] of savedEvents) {
+      if (Boolean(eventToggles[key]) !== saved) return true
+    }
+    return nodeOfflineGraceMinutes.trim() !== graceSecondsToMinutes(adminNotify.node_offline_grace_seconds)
+  }, [adminNotify, notifyRecipientsAll, notifyRecipientIds, eventToggles, nodeOfflineGraceMinutes])
+  const hasUnsavedChanges = useMemo(() => {
+    if (notifySettingsDirty || botToken || oidcClientSecret) return true
+    if (!settings) return false
+    const savedIds = savedChatIds(settings)
+    return (
+      botUsername !== settings.bot_username ||
+      authMaxAge !== String(settings.auth_max_age_seconds || 300) ||
+      authMethod !== normalizeAuthMethod(settings.auth_method) ||
+      oidcClientId !== (settings.oidc_client_id || '') ||
+      pendingRequestCap !== (settings.pending_request_cap ?? 50) ||
+      notifyEnabled !== settings.notify_enabled ||
+      notifyOnBackup !== settings.notify_on_backup ||
+      savedIds.length !== chatIds.length ||
+      savedIds.some((id, index) => id !== chatIds[index])
+    )
+  }, [
+    notifySettingsDirty,
+    botToken,
+    oidcClientSecret,
+    settings,
+    botUsername,
+    authMaxAge,
+    authMethod,
+    oidcClientId,
+    pendingRequestCap,
+    notifyEnabled,
+    notifyOnBackup,
+    chatIds,
+  ])
+  const notifyTestBlocked = useCallback(() => {
+    if (!notifySettingsDirty) return false
+    notifyError('Сначала сохраните настройки уведомлений — тест отправится сохранённым получателям')
+    return true
+  }, [notifySettingsDirty, notifyError])
 
   const handleSaveBot = async (e: FormEvent) => {
     e.preventDefault()
@@ -143,13 +270,14 @@ export function useTelegramSettings() {
       setSettings(updated)
       setBotUsername(updated.bot_username)
       setAuthMaxAge(String(updated.auth_max_age_seconds))
-      setAuthMethod(updated.auth_method === 'oidc' ? 'oidc' : 'legacy')
+      setAuthMethod(normalizeAuthMethod(updated.auth_method))
       setOidcClientId(updated.oidc_client_id || '')
       setOidcClientSecret('')
       setBotToken('')
       setAcceptAccessRequests(Boolean(updated.accept_access_requests))
       setPendingRequestCap(updated.pending_request_cap ?? 50)
-      success('Настройки бота сохранены')
+      if (updated.webhook_error) notifyError(updated.webhook_error)
+      else success('Настройки бота сохранены')
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка сохранения')
     } finally {
@@ -161,8 +289,9 @@ export function useTelegramSettings() {
     const url = settings?.mini_app_url
     if (!url) return
     try {
-      await navigator.clipboard.writeText(url)
-      success('Ссылка Mini App скопирована')
+      const ok = await copyText(url)
+      if (ok) success('Ссылка Mini App скопирована')
+      else notifyError('Не удалось скопировать ссылку')
     } catch {
       notifyError('Не удалось скопировать ссылку')
     }
@@ -173,30 +302,45 @@ export function useTelegramSettings() {
     setSavingNotify(true)
     try {
       const graceMinutes = Math.max(1, Math.min(1440, Number.parseInt(nodeOfflineGraceMinutes, 10) || 3))
-      const [updated, updatedTg] = await Promise.all([
+      const graceChanged =
+        !adminNotify || nodeOfflineGraceMinutes.trim() !== graceSecondsToMinutes(adminNotify.node_offline_grace_seconds)
+      const serverChatIds = settings ? savedChatIds(settings) : []
+      const tgPatch: Parameters<typeof updateTelegramSettings>[0] = {}
+      if (!settings || notifyEnabled !== settings.notify_enabled) {
+        tgPatch.notify_enabled = notifyEnabled
+      }
+      if (!settings || notifyOnBackup !== settings.notify_on_backup) {
+        tgPatch.notify_on_backup = notifyOnBackup
+      }
+      if (
+        serverChatIds.length !== chatIds.length ||
+        serverChatIds.some((id, index) => id !== chatIds[index])
+      ) {
+        tgPatch.chat_ids = chatIds
+      }
+      const tgChanged = Object.keys(tgPatch).length > 0
+      const [updated, updatedTgResult] = await Promise.all([
         updateAdminNotifySettings({
-          recipient_user_ids: notifyRecipientIds,
+          recipient_user_ids: notifyRecipientsAll ? [] : notifyRecipientIds,
+          recipient_user_ids_all: notifyRecipientsAll,
           events: eventToggles,
-          node_offline_grace_seconds: graceMinutes * 60,
+          ...(graceChanged ? { node_offline_grace_seconds: graceMinutes * 60 } : {}),
         }),
-        updateTelegramSettings({
-          chat_ids: chatIds,
-          notify_enabled: notifyEnabled,
-          notify_on_backup: notifyOnBackup,
-        }),
+        tgChanged ? updateTelegramSettings(tgPatch) : Promise.resolve(settings),
       ])
-      setAdminNotify(updated)
-      setSettings(updatedTg)
-      setTelegramId(updated.telegram_id)
-      setNotifyRecipientIds(updated.recipient_user_ids ?? [])
-      setChatIds(updatedTg.chat_ids?.length ? updatedTg.chat_ids : updatedTg.chat_id ? [updatedTg.chat_id] : [])
-      setNotifyEnabled(updatedTg.notify_enabled)
-      setNotifyOnBackup(updatedTg.notify_on_backup)
-      setEventToggles(Object.fromEntries(updated.events.map((item) => [item.key, item.enabled])))
-      setNodeOfflineGraceMinutes(String(Math.max(1, Math.round((updated.node_offline_grace_seconds ?? 180) / 60))))
+      const updatedTg = updatedTgResult ?? settings
+      if (updatedTg) {
+        setSettings(updatedTg)
+        applyDeliveryForm(updatedTg)
+      }
+      applyNotifyForm(updated)
       success('Настройки уведомлений сохранены')
     } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка сохранения')
+      const message = err instanceof ApiError ? err.message : 'Ошибка сохранения'
+      // Два независимых PATCH: первый мог примениться. Перечитываем фактическое состояние,
+      // чтобы UI не показывал желаемое вместо сохранённого. Вкладка бота не сохранялась — её не трогаем.
+      await loadSettings({ keepBotForm: true })
+      notifyError(`${message}. Часть настроек могла сохраниться — показано состояние с сервера`)
     } finally {
       setSavingNotify(false)
     }
@@ -274,47 +418,16 @@ export function useTelegramSettings() {
     }
   }
 
-  const handleGetLinkCode = async (currentPassword: string) => {
-    try {
-      const result = await getTelegramLinkCode(currentPassword)
-      setLinkCode(result.code)
-      const command = `/link ${result.code}`
-      try {
-        await navigator.clipboard.writeText(command)
-        success(`Код скопирован (действует ${result.expires_in_seconds} сек)`)
-      } catch {
-        success(`Код привязки создан (действует ${result.expires_in_seconds} сек)`)
-      }
-      return true
-    } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка получения кода')
-      return false
-    }
-  }
-
-  const handleCopyLinkCode = async () => {
-    if (!linkCode) return
-    try {
-      await navigator.clipboard.writeText(`/link ${linkCode}`)
-      success('Команда /link скопирована')
-    } catch {
-      notifyError('Не удалось скопировать')
-    }
-  }
-
-  const handleUnlinkTelegram = async (user: User) => {
+  const handleUnlinkTelegram = async (user: TelegramLinkedUser) => {
     setUnlinkingUserId(user.id)
     try {
       await updateUser(user.id, { telegram_id: '' })
       const tgId = user.telegram_id?.trim()
       setLinkedAccounts((prev) => prev.filter((item) => item.id !== user.id))
       setLinkedAdmins((prev) => prev.filter((item) => item.id !== user.id))
-      setNotifyRecipientIds((prev) => prev.filter((id) => id !== user.id))
+      setNotifyRecipientIdsState((prev) => prev.filter((id) => id !== user.id))
       if (tgId) {
         setChatIds((prev) => prev.filter((id) => id !== tgId))
-      }
-      if (telegramId === tgId) {
-        setTelegramId('')
       }
       success(`Telegram отвязан от ${user.username}`)
     } catch (err) {
@@ -337,10 +450,11 @@ export function useTelegramSettings() {
   }
 
   const handleTestAdminNotify = async () => {
+    if (notifyTestBlocked()) return
     setTestingNotify(true)
     try {
-      await testAdminNotify()
-      success('Тестовое уведомление отправлено выбранным получателям')
+      const result = await testAdminNotify()
+      success(result.message || 'Тестовое уведомление отправлено выбранным получателям')
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка отправки')
     } finally {
@@ -349,6 +463,7 @@ export function useTelegramSettings() {
   }
 
   const handleTestNotifyEvent = async (eventKey: string) => {
+    if (notifyTestBlocked()) return
     setTestingNotifyEvent(eventKey)
     try {
       const result = await testAdminNotifyEvent(eventKey)
@@ -361,6 +476,7 @@ export function useTelegramSettings() {
   }
 
   const handleTestNocReport = async (period: 'daily' | 'weekly') => {
+    if (notifyTestBlocked()) return
     setTestingNocReport(period)
     try {
       const result = await testNocReportPreview(period)
@@ -373,6 +489,7 @@ export function useTelegramSettings() {
   }
 
   const handleTestNocWeeklyImage = async () => {
+    if (notifyTestBlocked()) return
     setTestingNocReport('image')
     try {
       const result = await testNocWeeklyImagePreview()
@@ -402,11 +519,14 @@ export function useTelegramSettings() {
     setOidcClientSecret,
     chatIds,
     setChatIds,
-    telegramId,
-    setTelegramId,
     notifyRecipientIds,
     setNotifyRecipientIds,
+    selectAllNotifyRecipients,
+    recipientsAll,
+    setNotifyRecipientsAll,
+    notifySettingsDirty,
     hasNotifyRecipients,
+    notifyAllAdmins,
     hasBackupRecipients,
     notifyEnabled,
     setNotifyEnabled,
@@ -427,22 +547,26 @@ export function useTelegramSettings() {
     testingNocReport,
     registeringWebhook,
     deletingWebhook,
-    linkCode,
     linkedAdmins,
     linkedAccounts,
+    linkedUsersError,
     unlinkingUserId,
     acceptAccessRequests,
     setAcceptAccessRequests,
     pendingRequestCap,
     setPendingRequestCap,
     savingAccessRequests,
+    loadError,
     handleSaveAcceptRequests,
     handleSavePendingRequestCap,
     load,
+    loadUsers,
+    hasUnsavedChanges,
     loginConfigured,
     oidcLoginReady,
     legacyLoginReady,
     miniAppReady,
+    botConfigured,
     webhookReady,
     relayEnabled,
     relayError,
@@ -455,8 +579,6 @@ export function useTelegramSettings() {
     handleSaveInteractive,
     handleRegisterWebhook,
     handleDeleteWebhook,
-    handleGetLinkCode,
-    handleCopyLinkCode,
     handleUnlinkTelegram,
     handleTest,
     handleTestAdminNotify,

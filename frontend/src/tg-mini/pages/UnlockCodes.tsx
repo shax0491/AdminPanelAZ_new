@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -6,7 +6,9 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ApiError } from '@/api/client'
 import MiniPageHeader from '@/tg-mini/components/MiniPageHeader'
-import { createTgUnlockCode, getTgUnlockCodes, revokeTgUnlockCode, type UnlockCodeProtocol } from '@/tg-mini/api'
+import MiniConfirmDialog from '@/tg-mini/components/MiniConfirmDialog'
+import MiniLoadError from '@/tg-mini/components/MiniLoadError'
+import { createUnlockCode, getUnlockCodes, revokeUnlockCode, type UnlockCodeProtocol } from '@/api/unlockCodes'
 import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
 import { endOfDayIso, formatDateTime } from '@/lib/datetime'
 import {
@@ -15,22 +17,31 @@ import {
   unlockCodeStatusLabel,
 } from '@/lib/unlockCodeStatus'
 import { cn } from '@/lib/utils'
-import { vpnTypeBadgeClass, vpnTypeLabel } from '@/tg-mini/lib/vpnLabels'
+import { unlockCodesSubtitle } from '@/tg-mini/lib/subtitles'
+import { protocolLabel } from '@/lib/vpnTypes'
+import { featureEnabledProtocols } from '@/tg-mini/lib/vpnVisibility'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import type { UnlockCodeRecord } from '@/types'
 import { Ban, CalendarClock, Copy, KeyRound, Loader2, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react'
-import { Navigate } from 'react-router-dom'
 
-const ALL_PROTOCOLS: UnlockCodeProtocol[] = ['openvpn', 'wireguard', 'amneziawg2']
+const UNLOCK_CODES_PAGE_SIZE = 50
+const UNLOCK_CODES_MAX_LIMIT = 500
 
-function protocolLabel(protocol: UnlockCodeProtocol) {
-  return vpnTypeLabel(protocol)
+/** Человеческие подписи режима выдачи вместо сырых single/multi. */
+const UNLOCK_MODE_LABELS: Record<string, string> = {
+  single: 'одноразовый',
+  multi: 'многоразовый',
+}
+
+function unlockModeLabel(mode: string): string {
+  return UNLOCK_MODE_LABELS[mode] ?? mode
 }
 
 type Feedback = { tone: 'success' | 'error' | 'info'; text: string }
 
 function UnlockCodesSkeleton() {
   return (
-    <div className="tg-mini-dashboard space-y-4" aria-busy="true" aria-label="Загрузка unlock-кодов">
+    <div className="tg-mini-dashboard space-y-4" role="status" aria-busy="true" aria-label="Загрузка unlock-ключей">
       <div className="tg-mini-skeleton" style={{ height: '2.5rem' }} />
       <div className="tg-mini-skeleton tg-mini-skeleton-section" />
       <div className="tg-mini-skeleton tg-mini-skeleton-section" />
@@ -55,19 +66,14 @@ function FeedbackBanner({ feedback }: { feedback: Feedback }) {
   )
 }
 
-function ProtocolPill({ protocol }: { protocol: UnlockCodeProtocol }) {
-  return (
-    <span className={cn('tg-mini-protocol-badge', vpnTypeBadgeClass(protocol))}>{protocolLabel(protocol)}</span>
-  )
-}
-
 export default function UnlockCodes() {
-  const { isAdmin, features } = useTgAuth()
+  const { features } = useTgAuth()
   const [codes, setCodes] = useState<UnlockCodeRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [revokingId, setRevokingId] = useState<number | null>(null)
+  const [revokeTarget, setRevokeTarget] = useState<UnlockCodeRecord | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [createdCode, setCreatedCode] = useState<UnlockCodeRecord | null>(null)
@@ -77,16 +83,11 @@ export default function UnlockCodes() {
   const [codeExpiresAt, setCodeExpiresAt] = useState('')
   const [selectedProtocols, setSelectedProtocols] = useState<UnlockCodeProtocol[]>([])
   const [allowedClientsRaw, setAllowedClientsRaw] = useState('')
+  const [visibleLimit, setVisibleLimit] = useState(UNLOCK_CODES_PAGE_SIZE)
+  const [hasMore, setHasMore] = useState(false)
+  const loadedOnceRef = useRef(false)
 
-  const availableProtocols = useMemo(
-    () =>
-      ALL_PROTOCOLS.filter((protocol) => {
-        if (protocol === 'amneziawg2') return Boolean(features.awg2)
-        if (protocol === 'wireguard') return Boolean(features.wireguard || features.amneziawg)
-        return Boolean(features[protocol])
-      }),
-    [features],
-  )
+  const availableProtocols = useMemo(() => featureEnabledProtocols(features), [features])
 
   useEffect(() => {
     setSelectedProtocols((prev) => {
@@ -96,28 +97,33 @@ export default function UnlockCodes() {
     })
   }, [availableProtocols])
 
-  const load = useCallback(async (options?: { silent?: boolean }) => {
-    const silent = options?.silent ?? false
-    if (silent) {
-      setRefreshing(true)
-    } else {
-      setLoading(true)
-    }
-    setError(null)
-    try {
-      setCodes(await getTgUnlockCodes())
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка загрузки unlock-кодов')
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [])
+  const load = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = options?.silent ?? false
+      if (silent) {
+        setRefreshing(true)
+      } else {
+        setLoading(true)
+      }
+      setError(null)
+      try {
+        const rows = await getUnlockCodes({ limit: visibleLimit })
+        setCodes(rows)
+        setHasMore(rows.length >= visibleLimit)
+      } catch (err) {
+        setError(err instanceof ApiError ? err.message : 'Ошибка загрузки unlock-ключей')
+      } finally {
+        setLoading(false)
+        setRefreshing(false)
+      }
+    },
+    [visibleLimit],
+  )
 
   useEffect(() => {
-    if (!isAdmin) return
-    void load()
-  }, [isAdmin, load])
+    void load({ silent: loadedOnceRef.current })
+    loadedOnceRef.current = true
+  }, [load])
 
   const toggleProtocol = (protocol: UnlockCodeProtocol) => {
     setSelectedProtocols((prev) => {
@@ -152,7 +158,7 @@ export default function UnlockCodes() {
         .split(/[,;\n]+/)
         .map((item) => item.trim())
         .filter(Boolean)
-      const created = await createTgUnlockCode({
+      const created = await createUnlockCode({
         grant_days: parsedGrantDays,
         protocols: selectedProtocols,
         mode,
@@ -163,10 +169,10 @@ export default function UnlockCodes() {
       setCreatedCode(created)
       setAllowedClientsRaw('')
       window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
-      setFeedback({ tone: 'success', text: 'Unlock-код создан' })
+      setFeedback({ tone: 'success', text: 'Unlock-ключ создан' })
       await load({ silent: true })
     } catch (err) {
-      setFeedback({ tone: 'error', text: err instanceof ApiError ? err.message : 'Не удалось создать код' })
+      setFeedback({ tone: 'error', text: err instanceof ApiError ? err.message : 'Не удалось создать ключ' })
     } finally {
       setSaving(false)
     }
@@ -177,50 +183,43 @@ export default function UnlockCodes() {
     try {
       await navigator.clipboard.writeText(createdCode.code)
       window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
-      setFeedback({ tone: 'success', text: 'Код скопирован' })
+      setFeedback({ tone: 'success', text: 'Ключ скопирован' })
     } catch {
-      setFeedback({ tone: 'error', text: 'Не удалось скопировать код' })
+      setFeedback({ tone: 'error', text: 'Не удалось скопировать ключ' })
     }
   }
 
-  const handleRevoke = async (code: UnlockCodeRecord) => {
-    if (!window.confirm(`Отозвать код «${code.code}»?`)) return
+  const confirmRevoke = async (code: UnlockCodeRecord): Promise<boolean> => {
     setRevokingId(code.id)
     setFeedback(null)
     try {
-      await revokeTgUnlockCode(code.id)
+      await revokeUnlockCode(code.id)
       window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
-      setFeedback({ tone: 'info', text: `Код «${code.code}» отозван` })
+      setFeedback({ tone: 'info', text: `Ключ «${code.code}» отозван` })
       await load({ silent: true })
+      return true
     } catch (err) {
-      setFeedback({ tone: 'error', text: err instanceof ApiError ? err.message : 'Не удалось отозвать код' })
+      setFeedback({ tone: 'error', text: err instanceof ApiError ? err.message : 'Не удалось отозвать ключ' })
+      return false
     } finally {
       setRevokingId(null)
     }
   }
 
-  if (!isAdmin) {
-    return <Navigate to="/" replace />
-  }
-
-  if (loading) {
+  if (loading && codes.length === 0) {
     return <UnlockCodesSkeleton />
   }
 
   return (
     <div className="tg-mini-dashboard space-y-4">
       <MiniPageHeader
-        title="Unlock-коды"
-        subtitle="Создание ключей продления и отзыв из Telegram"
+        title="Unlock-ключи"
+        subtitle={unlockCodesSubtitle(codes.length)}
         onRefresh={() => void load({ silent: true })}
         refreshing={refreshing}
       />
 
-      {error && (
-        <div className="tg-mini-inline-alert" role="alert">
-          {error}
-        </div>
-      )}
+      {error && <MiniLoadError error={error} onRetry={() => void load()} retrying={loading} />}
 
       {feedback && <FeedbackBanner feedback={feedback} />}
 
@@ -228,13 +227,13 @@ export default function UnlockCodes() {
         <CardContent className="space-y-4 p-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-sm font-semibold">Новый unlock-код</p>
+              <p className="text-sm font-semibold">Новый unlock-ключ</p>
               <p className="text-xs text-muted-foreground">
                 Выберите срок, протоколы и режим выдачи для клиента.
               </p>
             </div>
             <Badge variant="secondary" className="shrink-0">
-              {codes.length} {codes.length === 1 ? 'код' : codes.length < 5 ? 'кода' : 'кодов'}
+              {unlockCodesSubtitle(codes.length)}
             </Badge>
           </div>
 
@@ -242,7 +241,7 @@ export default function UnlockCodes() {
             <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-xs text-muted-foreground">Сгенерированный код</p>
+                  <p className="text-xs text-muted-foreground">Сгенерированный ключ</p>
                   <p className="break-all font-mono text-lg font-semibold">{createdCode.code}</p>
                 </div>
                 <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => void copyCreatedCode()}>
@@ -252,11 +251,11 @@ export default function UnlockCodes() {
               </div>
               <div className="flex flex-wrap gap-2">
                 <Badge variant="outline">{createdCode.grant_days} дн.</Badge>
-                <Badge variant="outline">{createdCode.mode}</Badge>
+                <Badge variant="outline">{unlockModeLabel(createdCode.mode)}</Badge>
                 <Badge variant="outline">Активаций: {createdCode.max_redemptions}</Badge>
                 <Badge variant="outline">Истекает: {formatDateTime(createdCode.code_expires_at)}</Badge>
                 {createdCode.protocols.map((protocol) => (
-                  <ProtocolPill key={protocol} protocol={protocol as UnlockCodeProtocol} />
+                  <ProtocolBadge key={protocol} protocol={protocol as UnlockCodeProtocol} />
                 ))}
               </div>
             </div>
@@ -297,7 +296,7 @@ export default function UnlockCodes() {
                     setMaxRedemptions('1')
                   }}
                 >
-                  Single
+                  Один клиент
                 </Button>
                 <Button
                   type="button"
@@ -307,7 +306,7 @@ export default function UnlockCodes() {
                     if (maxRedemptions === '1') setMaxRedemptions('10')
                   }}
                 >
-                  Multi
+                  Несколько
                 </Button>
               </div>
             </div>
@@ -389,8 +388,8 @@ export default function UnlockCodes() {
         <CardContent className="space-y-3 p-4">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-sm font-semibold">Недавние коды</p>
-              <p className="text-xs text-muted-foreground">Показаны последние созданные unlock-коды</p>
+              <p className="text-sm font-semibold">Недавние ключи</p>
+              <p className="text-xs text-muted-foreground">Показаны последние созданные unlock-ключи</p>
             </div>
             <Badge variant="outline" className="shrink-0 gap-1.5">
               <Users size={12} aria-hidden />
@@ -398,11 +397,11 @@ export default function UnlockCodes() {
             </Badge>
           </div>
 
-          {codes.length === 0 ? (
+          {!error && codes.length === 0 ? (
             <div className="tg-mini-filter-empty">
               <KeyRound size={22} className="text-muted-foreground" aria-hidden />
-              <p className="text-sm font-medium">Пока нет unlock-кодов</p>
-              <p className="text-xs text-muted-foreground">Создайте первый код в форме выше</p>
+              <p className="text-sm font-medium">Пока нет unlock-ключей</p>
+              <p className="text-xs text-muted-foreground">Создайте первый ключ в форме выше</p>
             </div>
           ) : (
             <div className="space-y-2">
@@ -424,7 +423,7 @@ export default function UnlockCodes() {
                     <div className="min-w-0 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <p className="break-all font-mono text-sm font-semibold">{code.code}</p>
-                        <Badge variant={code.mode === 'multi' ? 'default' : 'secondary'}>{code.mode}</Badge>
+                        <Badge variant={code.mode === 'multi' ? 'default' : 'secondary'}>{unlockModeLabel(code.mode)}</Badge>
                         {statusLabel === 'Отозван' && <Badge variant="destructive">Отозван</Badge>}
                         {statusLabel === 'Активирован' && <Badge variant="success">Активирован</Badge>}
                         {statusLabel === 'Исчерпан' && <Badge variant="warning">Исчерпан</Badge>}
@@ -433,12 +432,16 @@ export default function UnlockCodes() {
                       <p className="text-xs text-muted-foreground">
                         {code.grant_days} дн. · активаций {redeemed} / {code.max_redemptions}
                       </p>
-                      <p className="text-xs text-muted-foreground">
-                        Протоколы:{' '}
-                        {code.protocols
-                          .map((protocol) => protocolLabel(protocol as UnlockCodeProtocol))
-                          .join(', ') || '—'}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs text-muted-foreground">Протоколы:</span>
+                        {code.protocols.length > 0 ? (
+                          code.protocols.map((protocol) => (
+                            <ProtocolBadge key={protocol} protocol={protocol} />
+                          ))
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </div>
                       <p className="text-xs text-muted-foreground">
                         Создан: {formatDateTime(code.created_at)} · Истекает:{' '}
                         {formatDateTime(code.code_expires_at)}
@@ -475,7 +478,7 @@ export default function UnlockCodes() {
                         size="sm"
                         className="gap-1.5"
                         disabled={revoked || revokingId === code.id}
-                        onClick={() => void handleRevoke(code)}
+                        onClick={() => setRevokeTarget(code)}
                       >
                         {revokingId === code.id ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
                         Отозвать
@@ -484,10 +487,43 @@ export default function UnlockCodes() {
                   </div>
                 )
               })}
+              {hasMore && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="w-full"
+                  disabled={visibleLimit >= UNLOCK_CODES_MAX_LIMIT}
+                  onClick={() =>
+                    setVisibleLimit((current) =>
+                      Math.min(current + UNLOCK_CODES_PAGE_SIZE, UNLOCK_CODES_MAX_LIMIT),
+                    )
+                  }
+                >
+                  Показать ещё
+                </Button>
+              )}
             </div>
           )}
         </CardContent>
       </Card>
+
+      <MiniConfirmDialog
+        open={revokeTarget != null}
+        title="Отозвать ключ?"
+        description={
+          revokeTarget
+            ? `Ключ «${revokeTarget.code}» перестанет работать — продлить по нему доступ будет нельзя.`
+            : ''
+        }
+        confirmLabel="Отозвать ключ"
+        busy={revokingId != null}
+        onConfirm={async () => {
+          const target = revokeTarget
+          if (!target) return
+          if (await confirmRevoke(target)) setRevokeTarget(null)
+        }}
+        onCancel={() => setRevokeTarget(null)}
+      />
     </div>
   )
 }

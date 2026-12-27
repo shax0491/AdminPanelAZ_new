@@ -9,7 +9,7 @@ import {
   Database,
   HardDrive,
   Loader2,
-  Network,
+  MoreHorizontal,
   RotateCcw,
   Search,
   TrendingUp,
@@ -30,25 +30,30 @@ import {
 } from '@/api/client'
 import { getRetentionSettings } from '@/api/settings'
 import { formatHaBadgeLabel, haBadgeTitle } from '@/lib/haBadgeLabel'
-import { formatBytes } from '@/lib/trafficFormat'
+import { formatBytes, protocolLabel } from '@/lib/trafficFormat'
 import TrafficPeriodControls, {
+  CHART_PERIOD_PRESETS,
+  OVERVIEW_PERIOD_PRESETS,
+  presetFitsRetention,
+  widestPresetForRetention,
   type TrafficPeriodPreset,
 } from '@/components/traffic/TrafficPeriodControls'
 import TrafficUsersView from '@/components/traffic/TrafficUsersView'
+import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
+import ShareBar from '@/components/shared/ShareBar'
 import ViewModeToggle from '@/components/shared/ViewModeToggle'
 import AutoRefreshControl from '@/components/noc/AutoRefreshControl'
-import { NodeBadge } from '@/components/NodeSelector'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import EmptyState from '@/components/ui/EmptyState'
-import PageSectionHeader from '@/components/shared/PageSectionHeader'
-import { DOCS } from '@/lib/docsUrls'
 import ResponsiveDataView from '@/components/shared/ResponsiveDataView'
 import Spinner from '@/components/ui/Spinner'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
 import { Badge } from '@/components/ui/badge'
+import { ProtocolBadge } from '@/components/ui/protocol-badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -56,6 +61,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import {
   Table,
   TableBody,
@@ -69,8 +80,9 @@ import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useNode } from '@/context/NodeContext'
 import { useNotifications } from '@/context/NotificationContext'
 import { useProgress } from '@/context/ProgressContext'
-import { useIntervalWhenVisible } from '@/hooks/useIntervalWhenVisible'
-import { PercentBar } from '@/components/ui/percent-bar'
+import { useConfirmDialog } from '@/hooks/useConfirmDialog'
+import { useHaReplicaReadonly } from '@/hooks/useHaReplicaReadonly'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { formatDateTime } from '@/lib/datetime'
 import {
   isAppliedCustomValid,
@@ -81,6 +93,13 @@ import {
 } from '@/lib/trafficPeriod'
 import { cn } from '@/lib/utils'
 import { groupTrafficRowsByUser } from '@/lib/userGrouping'
+import {
+  applyLiveActiveStatus,
+  chartIsForClient,
+  countActiveRows,
+  countDistinctClients,
+  resetWarnings,
+} from '@/lib/trafficLive'
 import type { TrafficUserGroup } from '@/lib/userGrouping'
 import type { TrafficClientDetailsProps } from '@/components/traffic/TrafficClientDetails'
 import type {
@@ -92,6 +111,7 @@ import type {
 } from '@/types'
 
 const REFRESH_INTERVAL = 60
+const TRAFFIC_PAGE_SIZE = 50
 
 const LazyTrafficClientDetails = lazy(() => import('@/components/traffic/TrafficClientDetails'))
 
@@ -103,19 +123,64 @@ function TrafficClientDetails(props: TrafficClientDetailsProps) {
   )
 }
 
-/** Protocol family for online status: openvpn-udp / openvpn-tcp / openvpn -> openvpn. */
-function protocolFamily(protocol: string): string {
-  const value = (protocol || '').trim().toLowerCase()
-  if (value.startsWith('openvpn')) return 'openvpn'
-  return value || 'openvpn'
-}
-
-function isPageReload() {
-  const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
-  return nav?.type === 'reload'
-}
-
 type OverviewPreset = '1d' | '7d' | '30d'
+type TrafficResetScope = 'all' | 'openvpn' | 'wireguard' | 'amneziawg2' | 'amneziawg3'
+
+function ResetScopeField({
+  initial,
+  awg2Enabled,
+  awg3Enabled,
+  onChange,
+}: {
+  initial: TrafficResetScope
+  awg2Enabled: boolean
+  awg3Enabled: boolean
+  onChange: (value: TrafficResetScope) => void
+}) {
+  const [value, setValue] = useState<TrafficResetScope>(initial)
+  return (
+    <div className="space-y-2">
+      <Label htmlFor="traffic-reset-scope">Что сбросить</Label>
+      <Select
+        value={value}
+        onValueChange={(next) => {
+          const scope = next as TrafficResetScope
+          setValue(scope)
+          onChange(scope)
+        }}
+      >
+        <SelectTrigger id="traffic-reset-scope" className="h-9 text-sm">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">Всю статистику (все протоколы)</SelectItem>
+          <SelectItem value="openvpn">Только {protocolLabel('openvpn')}</SelectItem>
+          <SelectItem value="wireguard">Только {protocolLabel('wireguard')}</SelectItem>
+          {awg2Enabled && (
+            <SelectItem value="amneziawg2">Только {protocolLabel('amneziawg2')}</SelectItem>
+          )}
+          {awg3Enabled && (
+            <SelectItem value="amneziawg3">Только {protocolLabel('amneziawg3')}</SelectItem>
+          )}
+        </SelectContent>
+      </Select>
+    </div>
+  )
+}
+
+function clampOverviewPreset(preset: OverviewPreset, retentionDays: number | null): OverviewPreset {
+  if (retentionDays == null || presetFitsRetention(preset, retentionDays)) return preset
+  return widestPresetForRetention(OVERVIEW_PERIOD_PRESETS, retentionDays) as OverviewPreset
+}
+
+function clampChartPreset(
+  preset: TrafficPeriodPreset,
+  retentionDays: number | null,
+): TrafficPeriodPreset {
+  if (retentionDays == null || presetFitsRetention(preset, retentionDays)) return preset
+  return widestPresetForRetention(CHART_PERIOD_PRESETS, retentionDays)
+}
+
 type SortKey = 'total_bytes' | 'traffic_period' | 'total_received' | 'total_sent' | 'common_name'
 
 type TrafficViewMode = 'configs' | 'users'
@@ -136,28 +201,6 @@ const SORT_LABELS: Record<SortKey, string> = {
   total_received: 'RX',
   total_sent: 'TX',
   common_name: 'Имя клиента',
-}
-
-function getProtocolLabel(protocol: string) {
-  const p = protocol.toLowerCase()
-  if (p === 'wireguard') return 'WireGuard'
-  if (p === 'openvpn') return 'OpenVPN'
-  if (p === 'amneziawg2') return 'AWG 2'
-  if (p === 'amneziawg3') return 'AWG 3'
-  return protocol
-}
-
-function getProtocolVariant(protocol: string): 'default' | 'secondary' | 'outline' {
-  const p = protocol.toLowerCase()
-  if (p === 'openvpn') return 'default'
-  if (p === 'wireguard') return 'secondary'
-  if (p === 'amneziawg2') return 'outline'
-  return 'outline'
-}
-
-function formatLastSeen(value?: string | null) {
-  if (!value) return '—'
-  return formatDateTime(value)
 }
 
 type SummaryCardProps = {
@@ -182,22 +225,6 @@ function SummaryCard({ label, value, icon: Icon, sub, accent }: SummaryCardProps
         {sub && <p className="mt-1 text-xs text-muted-foreground">{sub}</p>}
       </CardContent>
     </Card>
-  )
-}
-
-type TrafficShareBarProps = {
-  value: number
-  max: number
-}
-
-function TrafficShareBar({ value, max }: TrafficShareBarProps) {
-  return (
-    <div className="flex items-center gap-2">
-      <PercentBar value={value} max={max} className="h-1.5 min-w-0 flex-1" />
-      <span className="mono w-10 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground">
-        {max > 0 ? Math.min((value / max) * 100, 100).toFixed(0) : '0'}%
-      </span>
-    </div>
   )
 }
 
@@ -241,13 +268,11 @@ function TrafficClientCard({
             />
             <div className="min-w-0">
               <p className="truncate font-medium">{row.common_name}</p>
-              <p className="mt-0.5 text-xs text-muted-foreground">{formatLastSeen(row.last_seen_at)}</p>
+              <p className="mt-0.5 text-xs text-muted-foreground">{formatDateTime(row.last_seen_at)}</p>
             </div>
           </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge variant={getProtocolVariant(row.protocol_type)} className="text-[10px]">
-            {getProtocolLabel(row.protocol_type)}
-          </Badge>
+          <ProtocolBadge protocol={row.protocol_type} />
           <Badge variant={row.is_active ? 'success' : 'secondary'} className="text-[10px]">
             {row.is_active ? 'Онлайн' : 'Офлайн'}
           </Badge>
@@ -277,7 +302,7 @@ function TrafficClientCard({
         </div>
       </div>
       <div className="mt-3">
-        <TrafficShareBar value={row.total_bytes} max={totalBytes} />
+        <ShareBar value={row.total_bytes} max={totalBytes} />
       </div>
       </button>
       {expanded && children && (
@@ -296,13 +321,11 @@ function NeverConnectedCard({ row }: NeverConnectedCardProps) {
     <div className="rounded-lg border border-border/80 bg-card p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <p className="min-w-0 truncate font-medium">{row.common_name}</p>
-        <Badge variant={getProtocolVariant(row.protocol_type)} className="text-[10px]">
-          {getProtocolLabel(row.protocol_type)}
-        </Badge>
+        <ProtocolBadge protocol={row.protocol_type} />
       </div>
       <p className="mt-2 inline-flex items-center gap-1 text-xs text-muted-foreground">
         <Clock size={12} className="shrink-0" />
-        Конфиг создан: {formatLastSeen(row.created_at)}
+        Конфиг создан: {formatDateTime(row.created_at)}
       </p>
     </div>
   )
@@ -324,7 +347,7 @@ function DeletedTrafficCard({ row, onDelete, disabled }: DeletedTrafficCardProps
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="truncate font-medium">{row.common_name}</p>
-          <p className="mt-1 text-xs text-muted-foreground">{getProtocolLabel(row.protocol_type)}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{protocolLabel(row.protocol_type)}</p>
           <p className="mono mt-2 text-sm font-medium tabular-nums">{formatBytes(row.total_bytes)}</p>
         </div>
         <Button
@@ -344,6 +367,13 @@ function DeletedTrafficCard({ row, onDelete, disabled }: DeletedTrafficCardProps
 
 export default function TrafficPage() {
   const { activeNode, loading: nodeLoading } = useNode()
+  const activeNodeId = activeNode?.id ?? null
+  // Ответы запросов, начатых для прежнего активного узла, к текущему не применяются.
+  const requests = useLatestRequest(activeNodeId)
+  // Отдельный счётчик для графика: его запросы не должны отменять загрузку обзора.
+  const chartRequests = useLatestRequest(activeNodeId)
+  const deletedRequests = useLatestRequest(activeNodeId)
+  const neverConnectedRequests = useLatestRequest(activeNodeId)
   const { user } = useAuth()
   const isAdmin = user?.role === 'admin'
   const { isEnabled } = useFeatureModules()
@@ -351,13 +381,14 @@ export default function TrafficPage() {
   const awg3Enabled = isEnabled('awg3')
   const { success, error: notifyError, warning: notifyWarning } = useNotifications()
   const { startGlobal, doneGlobal, withInline } = useProgress()
-  const [searchParams, setSearchParams] = useSearchParams()
+  const { confirm, dialogProps } = useConfirmDialog()
+  const haReplicaReadonly = useHaReplicaReadonly()
+  const [searchParams] = useSearchParams()
   const [data, setData] = useState<TrafficOverview | null>(null)
   const [chartData, setChartData] = useState<TrafficChartData | null>(null)
-  const [selectedClient, setSelectedClient] = useState<string>(() => {
-    if (isPageReload()) return ''
-    return searchParams.get('client') ?? ''
-  })
+  const [selectedClient, setSelectedClient] = useState<string>(
+    () => searchParams.get('client') ?? '',
+  )
   const [selectedProtocol, setSelectedProtocol] = useState<string>('')
   const [clientPolicy, setClientPolicy] = useState<ClientAccessPolicy | null>(null)
   const [policyLoading, setPolicyLoading] = useState(false)
@@ -375,18 +406,26 @@ export default function TrafficPage() {
   const [appliedFrom, setAppliedFrom] = useState('')
   const [appliedTo, setAppliedTo] = useState('')
   const [retentionDays, setRetentionDays] = useState<number | null>(null)
+  // Через ref: срок хранения приходит вместе с самим ответом и не должен запускать загрузку заново.
+  const retentionDaysRef = useRef<number | null>(null)
+  retentionDaysRef.current = retentionDays
+  /** Узел, для которого срок хранения уже запрошен (undefined — ни для какого). */
+  const [retentionSettledFor, setRetentionSettledFor] = useState<number | null | undefined>(undefined)
   const [loading, setLoading] = useState(true)
   const [liveLoading, setLiveLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [chartLoading, setChartLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [autoRefresh, setAutoRefresh] = useState(true)
-  const [countdown, setCountdown] = useState(REFRESH_INTERVAL)
+  const [refreshSeq, setRefreshSeq] = useState(0)
+  const [visibleCount, setVisibleCount] = useState(TRAFFIC_PAGE_SIZE)
   const [search, setSearch] = useState('')
   const [viewMode, setViewMode] = useState<TrafficViewMode>(() => readStoredViewMode())
   const [sortKey, setSortKey] = useState<SortKey>('total_bytes')
   const [resetting, setResetting] = useState(false)
-  const [resetScope, setResetScope] = useState<'all' | 'openvpn' | 'wireguard' | 'amneziawg2' | 'amneziawg3'>('all')
+  const [resetScope, setResetScope] = useState<TrafficResetScope>('all')
+  const resetScopeRef = useRef<TrafficResetScope>('all')
+  resetScopeRef.current = resetScope
   const [deletedRows, setDeletedRows] = useState<
     Array<{
       common_name: string
@@ -404,8 +443,12 @@ export default function TrafficPage() {
   const [maintenanceLoading, setMaintenanceLoading] = useState(false)
   const prevRetentionDaysRef = useRef<number | null>(null)
 
+  // Свой период без нажатого «Применить» ещё не действует: показываем прежний готовый.
+  const usingCustom = overviewMode === 'custom' && Boolean(appliedFrom && appliedTo)
+
   const load = useCallback(
     async (initial = false, manual = false) => {
+      const isCurrent = requests.begin()
       if (initial) {
         setLoading(true)
         startGlobal()
@@ -414,66 +457,76 @@ export default function TrafficPage() {
 
       const fetchOverview = async (opts: { period?: OverviewPreset; from?: string; to?: string }) => {
         const overview = await getTrafficOverview(false, opts)
+        if (!isCurrent()) return
+        // Узел переключили из другой вкладки — ответ уже не про показанный узел.
+        if (overview.node_id != null && activeNodeId != null && overview.node_id !== activeNodeId) {
+          setLoadError('Активный узел сменился — обновите статистику')
+          return
+        }
         setData(overview)
         setRetentionDays(overview.retention_days)
         setLoadError(null)
         setSelectedClient((current) => {
           if (current && overview.rows.some((r) => r.common_name === current)) return current
-          setSelectedProtocol('')
           return ''
         })
-        setCountdown(REFRESH_INTERVAL)
+        setRefreshSeq((n) => n + 1)
 
         if (!initial) setLiveLoading(true)
         void getTrafficActiveClients()
-          .then(({ active_sessions }) => {
-            // Online is per (client, protocol family), so an old OpenVPN session never lights up AWG rows.
-            const activeSet = new Set(active_sessions)
+          .then((live) => {
+            // Live-статус прошлого узла не должен менять «Онлайн/Офлайн» строк текущего.
+            if (!isCurrent()) return
+            if (live.node_id != null && activeNodeId != null && live.node_id !== activeNodeId) return
             setData((prev) => {
               if (!prev) return prev
-              return {
-                ...prev,
-                rows: prev.rows.map((row) => ({
-                  ...row,
-                  is_active: activeSet.has(`${row.common_name.trim().toLowerCase()}|${protocolFamily(row.protocol_type)}`),
-                })),
-              }
+              return { ...prev, rows: applyLiveActiveStatus(prev.rows, live) }
             })
           })
           .catch(() => {})
           .finally(() => {
-            setLiveLoading(false)
+            if (isCurrent()) setLiveLoading(false)
           })
       }
 
+      const retentionDays = retentionDaysRef.current
+      const effectiveOverviewPreset = clampOverviewPreset(overviewPreset, retentionDays)
       try {
-        const usingCustom = overviewMode === 'custom' && Boolean(appliedFrom && appliedTo)
         const opts = usingCustom
           ? { from: appliedFrom, to: appliedTo }
-          : { period: overviewPreset }
+          : { period: effectiveOverviewPreset }
         await fetchOverview(opts)
       } catch (err) {
-        // Custom range can 400 after retention shrink before retentionDays updates —
-        // reset to preset and retry so the page does not stick on a dead custom window.
+        // Ответ устаревшего запроса не должен гасить/показывать состояние живого.
+        if (!isCurrent()) return
         let failure: unknown = err
-        if (
-          isTrafficPeriodHttpError(err) &&
-          overviewMode === 'custom' &&
-          appliedFrom &&
-          appliedTo
-        ) {
+        if (isTrafficPeriodHttpError(err) && usingCustom) {
+          const fallback = clampOverviewPreset('30d', retentionDays)
           setAppliedFrom('')
           setAppliedTo('')
           setDraftFrom('')
           setDraftTo('')
           setOverviewMode('preset')
-          setOverviewPreset('30d')
+          setOverviewPreset(fallback)
           notifyWarning('Период сброшен: диапазон больше недоступен (срок хранения).')
           try {
-            await fetchOverview({ period: '30d' })
+            await fetchOverview({ period: fallback })
             return
           } catch (retryErr) {
             failure = retryErr
+          }
+        } else if (isTrafficPeriodHttpError(err)) {
+          const fallback: OverviewPreset =
+            retentionDays != null ? clampOverviewPreset('30d', retentionDays) : '1d'
+          if (fallback !== effectiveOverviewPreset) {
+            setOverviewPreset(fallback)
+            notifyWarning('Период уменьшен: он больше срока хранения данных трафика.')
+            try {
+              await fetchOverview({ period: fallback })
+              return
+            } catch (retryErr) {
+              failure = retryErr
+            }
           }
         }
         const message =
@@ -485,13 +538,18 @@ export default function TrafficPage() {
         setLoadError(message)
         notifyError(message)
       } finally {
-        setLoading(false)
-        setRefreshing(false)
+        if (isCurrent()) {
+          setLoading(false)
+          setRefreshing(false)
+        }
+        // Счётчик прогресса парный к startGlobal выше: снимать его нужно всегда.
         if (initial) doneGlobal()
       }
     },
     [
-      overviewMode,
+      activeNodeId,
+      requests,
+      usingCustom,
       overviewPreset,
       appliedFrom,
       appliedTo,
@@ -503,20 +561,20 @@ export default function TrafficPage() {
   )
 
   useEffect(() => {
-    if (!isPageReload() || !searchParams.has('client')) return
-    const next = new URLSearchParams(searchParams)
-    next.delete('client')
-    setSearchParams(next, { replace: true })
-  }, [searchParams, setSearchParams])
+    if (selectedClient) return
+    setSelectedProtocol('')
+  }, [selectedClient])
 
   useEffect(() => {
     if (!selectedClient || !selectedProtocol) {
       setClientPolicy(null)
       return
     }
+    let cancelled = false
     setPolicyLoading(true)
     void getClientPolicies(selectedClient)
       .then((policies) => {
+        if (cancelled) return
         const entry = policies[selectedClient]
         if (!entry) {
           setClientPolicy(null)
@@ -533,9 +591,16 @@ export default function TrafficPage() {
           setClientPolicy(entry.openvpn ?? null)
         }
       })
-      .catch(() => setClientPolicy(null))
-      .finally(() => setPolicyLoading(false))
-  }, [selectedClient, selectedProtocol, data?.rows])
+      .catch(() => {
+        if (!cancelled) setClientPolicy(null)
+      })
+      .finally(() => {
+        if (!cancelled) setPolicyLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedClient, selectedProtocol])
 
   // Resolve URL deep links (?client=<name>) which carry only the name into a
   // concrete protocol so clients that exist for both OpenVPN and WireGuard
@@ -549,22 +614,32 @@ export default function TrafficPage() {
   }, [selectedClient, selectedProtocol, data?.rows])
 
   const loadChart = useCallback(async () => {
-    if (!selectedClient) return
+    // begin() и без клиента отменяет ответ запроса, начатого для прежнего выбора.
+    const isCurrent = chartRequests.begin()
+    if (!selectedClient || !selectedProtocol) {
+      setChartLoading(false)
+      return
+    }
     setChartLoading(true)
-    const fallbackPreset = chartPreset || '30d'
-    try {
-      // Always request all protocols so awg2-enabled UI can render amneziawg2_bytes
-      // alongside openvpn/wireguard when the feature toggle is on.
-      const opts =
-        chartMode === 'custom' && chartAppliedFrom && chartAppliedTo
-          ? { from: chartAppliedFrom, to: chartAppliedTo, protocol: 'all' as const }
-          : { range: fallbackPreset, protocol: 'all' as const }
-      const chart = await getTrafficChart(selectedClient, opts)
+    const retentionDays = retentionDaysRef.current
+    const fallbackPreset = clampChartPreset(chartPreset || '30d', retentionDays)
+    // График строится по протоколу раскрытой строки: имя клиента бывает сразу в нескольких протоколах.
+    const protocol = selectedProtocol
+    const applyChart = (chart: TrafficChartData) => {
+      if (!isCurrent() || !chartIsForClient(chart.client, selectedClient)) return
       setChartData(chart)
       if (typeof chart.retention_days === 'number' && chart.retention_days >= 1) {
         setRetentionDays(chart.retention_days)
       }
+    }
+    try {
+      const opts =
+        chartMode === 'custom' && chartAppliedFrom && chartAppliedTo
+          ? { from: chartAppliedFrom, to: chartAppliedTo, protocol }
+          : { range: fallbackPreset, protocol }
+      applyChart(await getTrafficChart(selectedClient, opts))
     } catch (err) {
+      if (!isCurrent()) return
       let failure: unknown = err
       if (
         isTrafficPeriodHttpError(err) &&
@@ -580,25 +655,34 @@ export default function TrafficPage() {
         setChartPreset(fallbackPreset)
         notifyWarning('Период графика сброшен: диапазон больше недоступен (срок хранения).')
         try {
-          const chart = await getTrafficChart(selectedClient, {
-            range: fallbackPreset,
-            protocol: 'all',
-          })
-          setChartData(chart)
-          if (typeof chart.retention_days === 'number' && chart.retention_days >= 1) {
-            setRetentionDays(chart.retention_days)
-          }
+          applyChart(await getTrafficChart(selectedClient, { range: fallbackPreset, protocol }))
           return
         } catch (retryErr) {
           failure = retryErr
         }
+      } else if (isTrafficPeriodHttpError(err) && chartMode === 'preset') {
+        const safe: TrafficPeriodPreset =
+          retentionDays != null ? clampChartPreset('30d', retentionDays) : '1d'
+        if (safe !== fallbackPreset) {
+          setChartPreset(safe)
+          notifyWarning('Период графика уменьшен: он больше срока хранения данных трафика.')
+          try {
+            applyChart(await getTrafficChart(selectedClient, { range: safe, protocol }))
+            return
+          } catch (retryErr) {
+            failure = retryErr
+          }
+        }
       }
+      if (!isCurrent()) return
       notifyError(failure instanceof ApiError ? failure.message : 'Ошибка загрузки графика')
     } finally {
-      setChartLoading(false)
+      if (isCurrent()) setChartLoading(false)
     }
   }, [
+    chartRequests,
     selectedClient,
+    selectedProtocol,
     chartMode,
     chartPreset,
     chartAppliedFrom,
@@ -607,14 +691,32 @@ export default function TrafficPage() {
     notifyWarning,
   ])
 
+  const stateNodeIdRef = useRef(activeNodeId)
+  // Смена активного узла: строки, сводка, срок хранения и мусорная статистика прежнего узла к новому не относятся.
   useEffect(() => {
-    if (nodeLoading) return
-    load(true)
-  }, [load, nodeLoading, activeNode?.id])
+    if (stateNodeIdRef.current === activeNodeId) return
+    stateNodeIdRef.current = activeNodeId
+    setData(null)
+    setRetentionDays(null)
+    retentionDaysRef.current = null
+    setDeletedRows([])
+    setDeletedSummary(null)
+    setNeverConnectedRows([])
+    setNeverConnectedSummary(null)
+    setLiveLoading(false)
+    setLoadError(null)
+    setLoading(true)
+  }, [activeNodeId])
 
-  // Seed retention early so the calendar knows max window even before overview succeeds.
   useEffect(() => {
-    if (nodeLoading) return
+    if (nodeLoading || (isAdmin && retentionSettledFor !== activeNodeId)) return
+    load(true)
+  }, [load, nodeLoading, isAdmin, activeNodeId, retentionSettledFor])
+
+  // Seed retention before the first overview so the default preset fits the stored window.
+  // Настройка доступна только администратору; остальным срок приходит вместе с обзором.
+  useEffect(() => {
+    if (nodeLoading || !isAdmin) return
     let cancelled = false
     void getRetentionSettings()
       .then((cfg) => {
@@ -625,39 +727,53 @@ export default function TrafficPage() {
         }
       })
       .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setRetentionSettledFor(activeNodeId)
+      })
     return () => {
       cancelled = true
     }
-  }, [nodeLoading, activeNode?.id])
+  }, [nodeLoading, isAdmin, activeNodeId])
 
   const loadDeletedClients = useCallback(async () => {
     if (!isAdmin) return
+    const isCurrent = deletedRequests.begin()
     try {
       const result = await getDeletedClientTraffic()
+      if (!isCurrent()) return
       setDeletedRows(result.rows)
       setDeletedSummary(result.summary)
     } catch {
+      if (!isCurrent()) return
       setDeletedRows([])
       setDeletedSummary(null)
     }
-  }, [isAdmin])
+  }, [isAdmin, deletedRequests])
 
   const loadNeverConnectedClients = useCallback(async () => {
+    const isCurrent = neverConnectedRequests.begin()
     try {
       const result = await getNeverConnectedClientTraffic()
+      if (!isCurrent()) return
       setNeverConnectedRows(result.rows)
       setNeverConnectedSummary(result.summary)
     } catch {
+      if (!isCurrent()) return
       setNeverConnectedRows([])
       setNeverConnectedSummary(null)
     }
-  }, [])
+  }, [neverConnectedRequests])
 
   useEffect(() => {
     if (nodeLoading) return
     void loadDeletedClients()
     void loadNeverConnectedClients()
   }, [loadDeletedClients, loadNeverConnectedClients, nodeLoading, activeNode?.id])
+
+  // График прежнего клиента/протокола не показываем, пока не пришёл график нового.
+  useEffect(() => {
+    setChartData(null)
+  }, [selectedClient, selectedProtocol])
 
   useEffect(() => {
     loadChart()
@@ -678,7 +794,7 @@ export default function TrafficPage() {
       setDraftFrom('')
       setDraftTo('')
       setOverviewMode('preset')
-      setOverviewPreset('30d')
+      setOverviewPreset(clampOverviewPreset('30d', retentionDays))
       didReset = true
     }
 
@@ -693,7 +809,7 @@ export default function TrafficPage() {
       setChartDraftTo('')
       setChartMode('preset')
       // Keep last chart preset; default to overview default if somehow empty.
-      setChartPreset((p) => p || '30d')
+      setChartPreset((p) => clampChartPreset(p || '30d', retentionDays))
       didReset = true
     }
 
@@ -709,31 +825,18 @@ export default function TrafficPage() {
     notifyWarning,
   ])
 
+  // A preset deeper than the stored window would 400; widen the tab back to a valid one.
+  useEffect(() => {
+    if (retentionDays == null || retentionDays < 1) return
+    setOverviewPreset((prev) => clampOverviewPreset(prev, retentionDays))
+    setChartPreset((prev) => clampChartPreset(prev, retentionDays))
+  }, [retentionDays])
+
   useEffect(() => {
     if ((!awg2Enabled && resetScope === 'amneziawg2') || (!awg3Enabled && resetScope === 'amneziawg3')) {
       setResetScope('all')
     }
   }, [awg2Enabled, awg3Enabled, resetScope])
-
-  useIntervalWhenVisible(
-    () => {
-      setCountdown((c) => {
-        if (c <= 1) {
-          load()
-          return REFRESH_INTERVAL
-        }
-        return c - 1
-      })
-    },
-    1000,
-    {
-      enabled: autoRefresh && overviewMode === 'preset',
-      onBecomeVisible: () => {
-        setCountdown(REFRESH_INTERVAL)
-        void load()
-      },
-    },
-  )
 
   const summary = data?.summary
   const nodeOffline = activeNode?.status === 'offline'
@@ -754,7 +857,7 @@ export default function TrafficPage() {
       ? rows.filter(
           (r) =>
             r.common_name.toLowerCase().includes(q) ||
-            getProtocolLabel(r.protocol_type).toLowerCase().includes(q) ||
+            protocolLabel(r.protocol_type).toLowerCase().includes(q) ||
             (r.owner_username || '').toLowerCase().includes(q) ||
             (r.owner_id != null && String(r.owner_id) === q),
         )
@@ -769,17 +872,25 @@ export default function TrafficPage() {
     return filtered
   }, [data?.rows, search, sortKey])
 
+  const visibleRows = useMemo(() => filteredRows.slice(0, visibleCount), [filteredRows, visibleCount])
+
+  useEffect(() => {
+    setVisibleCount(TRAFFIC_PAGE_SIZE)
+  }, [search, sortKey, viewMode])
+
   const userGroups = useMemo(
     () => (viewMode === 'users' ? groupTrafficRowsByUser(filteredRows) : []),
     [filteredRows, viewMode],
   )
 
+  // Максимум для полосок — по всем клиентам, а не по результату поиска, иначе при поиске полоски раздуваются.
   const trafficViewMaxBytes = useMemo(() => {
     if (viewMode !== 'users') return 0
-    const rowMax = filteredRows.reduce((max, row) => Math.max(max, row.total_bytes), 0)
-    const groupMax = userGroups.reduce((max, group) => Math.max(max, group.totalBytes), 0)
+    const allRows = data?.rows ?? []
+    const rowMax = allRows.reduce((max, row) => Math.max(max, row.total_bytes), 0)
+    const groupMax = groupTrafficRowsByUser(allRows).reduce((max, group) => Math.max(max, group.totalBytes), 0)
     return Math.max(rowMax, groupMax)
-  }, [viewMode, filteredRows, userGroups])
+  }, [viewMode, data?.rows])
 
   const selectedRow = useMemo(
     () =>
@@ -842,16 +953,20 @@ export default function TrafficPage() {
     toggleClient(filteredRows[0].common_name, filteredRows[0].protocol_type)
   }
 
+  // Доля считается от всех клиентов, а не от результата поиска: иначе при поиске полоски раздуваются.
   const totalBytes = useMemo(
-    () => filteredRows.reduce((sum, row) => sum + row.total_bytes, 0) || 1,
-    [filteredRows],
+    () => (data?.rows ?? []).reduce((sum, row) => sum + row.total_bytes, 0) || 1,
+    [data?.rows],
   )
 
   const topConsumer = useMemo(() => {
-    const rows = data?.rows ?? []
-    if (!rows.length) return null
-    return [...rows].sort((a, b) => b.traffic_period - a.traffic_period)[0]
-  }, [data?.rows])
+    if (!filteredRows.length) return null
+    return [...filteredRows].sort((a, b) => b.traffic_period - a.traffic_period)[0]
+  }, [filteredRows])
+
+  const configsActiveCount = useMemo(() => countActiveRows(data?.rows ?? []), [data?.rows])
+  const distinctClientsCount = useMemo(() => countDistinctClients(data?.rows ?? []), [data?.rows])
+  const configsCount = data?.rows.length ?? 0
 
   const topUser =
     viewMode === 'users'
@@ -968,16 +1083,22 @@ export default function TrafficPage() {
     setChartMode('custom')
   }
 
-  const handleReset = async () => {
+  const runReset = async () => {
+    const scope = resetScopeRef.current
+    let warnings: string[] = []
     setResetting(true)
     try {
       await withInline(async () => {
-        await resetTraffic(resetScope)
+        warnings = resetWarnings(await resetTraffic(scope))
         await load(false, true)
         await loadDeletedClients()
         await loadNeverConnectedClients()
       }, 'Сброс статистики трафика...')
-      success(`Статистика сброшена (${resetScope})`)
+      if (warnings.length > 0) {
+        notifyWarning(`Статистика сброшена не полностью: ${warnings.join('; ')}`)
+      } else {
+        success(`Статистика сброшена (${scope === 'all' ? 'всё' : protocolLabel(scope)})`)
+      }
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка сброса')
     } finally {
@@ -985,7 +1106,27 @@ export default function TrafficPage() {
     }
   }
 
-  const handleDeleteDeletedClient = async (clientName: string) => {
+  // Сброс необратим (см. docs/traffic-monitoring.md) — подтверждаем через общий ConfirmDialog,
+  // inline-прогресс стартует только после подтверждения.
+  const handleReset = () => {
+    confirm({
+      title: 'Сбросить статистику трафика?',
+      description:
+        'Будет удалена накопленная статистика за всё время. Счётчики обнулятся только в выбранной области.',
+      alert: {
+        variant: 'danger',
+        children: 'Отменить нельзя — восстановить старые цифры невозможно.',
+      },
+      confirmLabel: 'Сбросить',
+      destructive: true,
+      children: (
+        <ResetScopeField initial={resetScope} awg2Enabled={awg2Enabled} awg3Enabled={awg3Enabled} onChange={setResetScope} />
+      ),
+      onConfirm: runReset,
+    })
+  }
+
+  const runDeleteDeletedClient = async (clientName: string) => {
     setMaintenanceLoading(true)
     try {
       await deleteDeletedClientTraffic(clientName)
@@ -998,6 +1139,21 @@ export default function TrafficPage() {
     } finally {
       setMaintenanceLoading(false)
     }
+  }
+
+  // Удаление статистики осиротевшего профиля тоже необратимо — сначала подтверждение.
+  const handleDeleteDeletedClient = (clientName: string) => {
+    confirm({
+      title: 'Удалить статистику клиента?',
+      description: `Статистика клиента «${clientName}» (конфиг уже удалён) будет стёрта из БД трафика.`,
+      alert: {
+        variant: 'danger',
+        children: 'Отменить нельзя — восстановить старые цифры невозможно.',
+      },
+      confirmLabel: 'Удалить',
+      destructive: true,
+      onConfirm: () => runDeleteDeletedClient(clientName),
+    })
   }
 
   const renderTrafficDetails = (row: TrafficClientRow) => (
@@ -1022,7 +1178,7 @@ export default function TrafficPage() {
   )
 
   if (loading && !data) {
-    return <Spinner label="Загрузка статистики трафика..." className="py-16" />
+    return <Spinner label="Загрузка статистики трафика..." className="py-8" />
   }
 
   const hasRows = (data?.rows?.length ?? 0) > 0
@@ -1034,68 +1190,66 @@ export default function TrafficPage() {
     appliedTo,
   )
 
-  return (
-    <div className="space-y-6">
-      <PageSectionHeader
-        icon={Network}
-        title="Мониторинг трафика"
-        docsHref={DOCS.traffic}
-        titleAddon={
-          <>
-            <NodeBadge name={activeNode?.name ?? data?.node_name} status={activeNode?.status} />
-            {liveLoading && (
-              <Badge variant="secondary" className="gap-1 text-[10px]">
-                <Loader2 size={10} className="animate-spin" />
-                Live-статус
-              </Badge>
-            )}
-            {summary?.db_is_stale && (
-              <Badge variant="warning" className="gap-1 text-[10px]">
-                <Database size={10} />
-                БД устарела ({summary.db_age_seconds}с)
-              </Badge>
-            )}
-          </>
-        }
-        description={
-          <>
-            Накопленная статистика RX/TX по клиентам VPN и AntiZapret
-            {data?.timestamp && <> · обновлено {formatDateTime(data.timestamp)}</>}
-          </>
-        }
-        actions={
-          <>
-            <AutoRefreshControl
-              enabled={autoRefresh}
-              onToggle={() => setAutoRefresh((v) => !v)}
-              countdown={countdown}
-              intervalSec={REFRESH_INTERVAL}
-              refreshing={refreshing}
-              onManualRefresh={handleRefresh}
-            />
-            {isAdmin && (
-              <>
-                <Select value={resetScope} onValueChange={(v) => setResetScope(v as typeof resetScope)}>
-                  <SelectTrigger className="h-9 w-full text-xs sm:w-[160px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">Сброс: всё</SelectItem>
-                    <SelectItem value="openvpn">Сброс: OpenVPN</SelectItem>
-                    <SelectItem value="wireguard">Сброс: WG/AWG</SelectItem>
-                    {awg2Enabled && <SelectItem value="amneziawg2">Сброс: AWG 2</SelectItem>}
-                    {awg3Enabled && <SelectItem value="amneziawg3">Сброс: AWG 3</SelectItem>}
-                  </SelectContent>
-                </Select>
-                <Button variant="outline" size="sm" onClick={handleReset} disabled={resetting}>
-                  {resetting ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />}
-                  Сбросить
-                </Button>
-              </>
-            )}
-          </>
-        }
+  const headerActions = (
+    <>
+      <AutoRefreshControl
+        enabled={autoRefresh && overviewMode === 'preset'}
+        onToggle={() => setAutoRefresh((v) => !v)}
+        intervalSec={REFRESH_INTERVAL}
+        refreshing={refreshing}
+        onManualRefresh={handleRefresh}
+        onAutoRefresh={() => load()}
+        onBecomeVisible={() => void load()}
+        resetKey={refreshSeq}
       />
+      {isAdmin && !haReplicaReadonly && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="gap-1.5 text-muted-foreground"
+              disabled={resetting}
+              aria-label="Дополнительные действия"
+            >
+              {resetting ? <Loader2 size={14} className="animate-spin" /> : <MoreHorizontal size={16} />}
+              Ещё
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem
+              className="text-destructive focus:text-destructive"
+              onSelect={handleReset}
+            >
+              <RotateCcw size={14} /> Сброс статистики
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+    </>
+  )
+
+  return (
+    <div className="space-y-4">
+      <ConfirmDialogHost dialogProps={dialogProps} />
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <div className="mr-auto flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {data?.timestamp && <span>Обновлено {formatDateTime(data.timestamp)}</span>}
+          {liveLoading && (
+            <Badge variant="secondary" className="gap-1 text-[10px]">
+              <Loader2 size={10} className="animate-spin" />
+              Live-статус
+            </Badge>
+          )}
+          {summary?.db_is_stale && (
+            <Badge variant="warning" className="gap-1 text-[10px]">
+              <Database size={10} />
+              Данные не обновлялись {summary.db_age_seconds} с
+            </Badge>
+          )}
+        </div>
+        {headerActions}
+      </div>
 
       {data?.ha_context ? (
         <SettingsAlert variant="info" title="Суммарный трафик HA-группы">
@@ -1153,24 +1307,28 @@ export default function TrafficPage() {
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <SummaryCard
               label={viewMode === 'users' ? 'Пользователей' : 'Клиентов'}
-              value={String(viewMode === 'users' ? userGroups.length : (summary?.users_count ?? 0))}
+              value={String(viewMode === 'users' ? userGroups.length : distinctClientsCount)}
               icon={Users}
               sub={
                 viewMode === 'users'
                   ? `конфигов: ${filteredRows.length} · активных: ${userGroups.filter((group) => group.isActive).length}`
-                  : `активных: ${summary?.active_users_count ?? 0}`
+                  : configsCount !== distinctClientsCount
+                    ? `конфигов: ${configsCount} · активных: ${configsActiveCount}`
+                    : `активных: ${configsActiveCount}`
               }
             />
             <SummaryCard
               label="Получено (RX)"
-              value={formatBytes(summary?.total_received ?? 0)}
+              value={formatBytes(summary?.period_received ?? 0)}
               icon={ArrowDownToLine}
+              sub={`за ${periodColumnSubtitle} · всего ${formatBytes(summary?.total_received ?? 0)}`}
               accent="text-primary"
             />
             <SummaryCard
               label="Отправлено (TX)"
-              value={formatBytes(summary?.total_sent ?? 0)}
+              value={formatBytes(summary?.period_sent ?? 0)}
               icon={ArrowUpFromLine}
+              sub={`за ${periodColumnSubtitle} · всего ${formatBytes(summary?.total_sent ?? 0)}`}
               accent="text-amber-500"
             />
             <SummaryCard
@@ -1215,7 +1373,6 @@ export default function TrafficPage() {
                   preset={overviewPreset}
                   customFrom={draftFrom}
                   customTo={draftTo}
-                  showApply
                   onPresetChange={(p) => {
                     if (p === '1h') return
                     handleOverviewPresetChange(p)
@@ -1281,8 +1438,9 @@ export default function TrafficPage() {
                   renderDetails={renderTrafficDetails}
                 />
               ) : (
+                <>
                 <ResponsiveDataView
-                  mobile={filteredRows.map((r) => {
+                  mobile={visibleRows.map((r) => {
                       const expanded =
                         selectedClient === r.common_name && selectedProtocol === r.protocol_type
                       return (
@@ -1339,7 +1497,7 @@ export default function TrafficPage() {
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {filteredRows.map((r) => {
+                        {visibleRows.map((r) => {
                           const expanded =
                             selectedClient === r.common_name && selectedProtocol === r.protocol_type
                           return (
@@ -1362,9 +1520,7 @@ export default function TrafficPage() {
                                 </TableCell>
                                 <TableCell className="font-medium">{r.common_name}</TableCell>
                             <TableCell>
-                              <Badge variant={getProtocolVariant(r.protocol_type)} className="text-[10px]">
-                                {getProtocolLabel(r.protocol_type)}
-                              </Badge>
+                              <ProtocolBadge protocol={r.protocol_type} />
                             </TableCell>
                             <TableCell className="whitespace-nowrap text-right font-mono text-xs">
                               {formatBytes(r.total_received)}
@@ -1376,7 +1532,7 @@ export default function TrafficPage() {
                               {formatBytes(r.total_bytes)}
                             </TableCell>
                             <TableCell>
-                              <TrafficShareBar value={r.total_bytes} max={totalBytes} />
+                              <ShareBar value={r.total_bytes} max={totalBytes} />
                             </TableCell>
                             <TableCell className="whitespace-nowrap text-right font-mono text-xs">
                               {formatBytes(r.traffic_period)}
@@ -1384,7 +1540,7 @@ export default function TrafficPage() {
                             <TableCell className="text-xs text-muted-foreground">
                               <span className="inline-flex items-center gap-1">
                                 <Clock size={12} className="shrink-0" />
-                                {formatLastSeen(r.last_seen_at)}
+                                {formatDateTime(r.last_seen_at)}
                               </span>
                             </TableCell>
                                 <TableCell>
@@ -1428,7 +1584,19 @@ export default function TrafficPage() {
                   mobileClassName="space-y-3"
                   desktopClassName="overflow-x-auto rounded-md border"
                 />
-              )}
+                {filteredRows.length > visibleRows.length && (
+                  <div className="flex justify-center pt-3">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setVisibleCount((v) => v + TRAFFIC_PAGE_SIZE)}
+                    >
+                      Показать ещё ({filteredRows.length - visibleRows.length})
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
             </CardContent>
           </Card>
 
@@ -1483,14 +1651,12 @@ export default function TrafficPage() {
                             <TableRow key={`${row.common_name}-${row.protocol_type}-${row.config_id ?? 'na'}`}>
                               <TableCell className="font-medium">{row.common_name}</TableCell>
                               <TableCell>
-                                <Badge variant={getProtocolVariant(row.protocol_type)} className="text-[10px]">
-                                  {getProtocolLabel(row.protocol_type)}
-                                </Badge>
+                                <ProtocolBadge protocol={row.protocol_type} />
                               </TableCell>
                               <TableCell className="text-xs text-muted-foreground">
                                 <span className="inline-flex items-center gap-1">
                                   <Clock size={12} className="shrink-0" />
-                                  {formatLastSeen(row.created_at)}
+                                  {formatDateTime(row.created_at)}
                                 </span>
                               </TableCell>
                             </TableRow>
@@ -1518,21 +1684,14 @@ export default function TrafficPage() {
                     Клиенты без конфигов: <strong>{deletedSummary?.users_count ?? 0}</strong>, суммарный трафик:{' '}
                     <strong>{formatBytes(deletedSummary?.total_bytes ?? 0)}</strong>
                   </p>
-                  {deletedRows.length === 0 ? (
-                    <EmptyState
-                      icon={Database}
-                      title="Нет осиротевшей статистики"
-                      description="Все записи соответствуют активным конфигам"
-                      className="py-6"
-                    />
-                  ) : (
+                  {
                     <ResponsiveDataView
                       mobile={deletedRows.map((row) => (
                         <DeletedTrafficCard
                           key={`${row.common_name}-${row.protocol_type}`}
                           row={row}
-                          disabled={maintenanceLoading}
-                          onDelete={() => void handleDeleteDeletedClient(row.common_name)}
+                          disabled={maintenanceLoading || haReplicaReadonly}
+                          onDelete={() => handleDeleteDeletedClient(row.common_name)}
                         />
                       ))}
                       desktop={
@@ -1549,15 +1708,15 @@ export default function TrafficPage() {
                             {deletedRows.map((row) => (
                               <TableRow key={`${row.common_name}-${row.protocol_type}`}>
                                 <TableCell>{row.common_name}</TableCell>
-                                <TableCell>{getProtocolLabel(row.protocol_type)}</TableCell>
+                                <TableCell>{protocolLabel(row.protocol_type)}</TableCell>
                                 <TableCell className="text-right font-mono text-xs">{formatBytes(row.total_bytes)}</TableCell>
                                 <TableCell>
                                   <Button
                                     variant="ghost"
                                     size="sm"
                                     className="text-destructive"
-                                    disabled={maintenanceLoading}
-                                    onClick={() => void handleDeleteDeletedClient(row.common_name)}
+                                    disabled={maintenanceLoading || haReplicaReadonly}
+                                    onClick={() => handleDeleteDeletedClient(row.common_name)}
                                   >
                                     <Trash2 size={14} />
                                   </Button>
@@ -1570,7 +1729,7 @@ export default function TrafficPage() {
                       mobileClassName="space-y-3"
                       desktopClassName="overflow-x-auto rounded-md border"
                     />
-                  )}
+                  }
                 </div>
               </CardContent>
             </Card>

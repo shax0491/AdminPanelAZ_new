@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { nodesAwg2Unknown, nodesMissingAwg2, protocolEnabled } from '@/lib/userPlanHelpers'
 import { ArrowRight, ChevronLeft, Users as UsersIcon } from 'lucide-react'
 import { getAssignableConfigs } from '@/api/configs'
 import { getNodeSyncGroups, getNodes } from '@/api/nodes'
@@ -12,8 +13,13 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
+import { REQUEST_PROTOCOLS } from '@/lib/accessRequests'
+import { accessDateToIso } from '@/lib/accessUntil'
 import { formatDate } from '@/lib/datetime'
+import { newPasswordError } from '@/lib/passwordPolicy'
+import { pluralRu } from '@/lib/plural'
 import { cn } from '@/lib/utils'
+import { protocolLabel } from '@/lib/vpnTypes'
 
 type Step = 'who' | 'access' | 'summary'
 type CreateMode = 'provision' | 'from_existing'
@@ -29,18 +35,8 @@ type ConfigOption = {
   owner_is_admin: boolean
 }
 
-const VPN_TYPE_LABEL: Record<string, string> = {
-  wireguard: 'WireGuard',
-  openvpn: 'OpenVPN',
-  amneziawg2: 'AmneziaWG 2.0',
-}
-
-function vpnTypeLabel(vpnType: string): string {
-  return VPN_TYPE_LABEL[vpnType] ?? vpnType
-}
-
 function configOptionSubtitle(cfg: ConfigOption): string {
-  const parts: string[] = [cfg.node_name, vpnTypeLabel(cfg.vpn_type)]
+  const parts: string[] = [cfg.node_name, protocolLabel(cfg.vpn_type)]
   if (cfg.description?.trim()) parts.push(cfg.description.trim())
   if (cfg.owner_username) parts.push(`владелец: ${cfg.owner_username}`)
   else if (cfg.owner_id == null) parts.push('без владельца')
@@ -76,23 +72,6 @@ interface CreateUserDialogProps {
   onApproveRequest?: (id: number, data: CreateUserPayload) => void | Promise<void>
 }
 
-const PROTOCOLS: { id: string; label: string; featureKeys: string[] }[] = [
-  { id: 'wireguard', label: 'WireGuard', featureKeys: ['wireguard', 'amneziawg'] },
-  { id: 'openvpn', label: 'OpenVPN', featureKeys: ['openvpn'] },
-  { id: 'amneziawg2', label: 'AmneziaWG 2.0', featureKeys: ['awg2'] },
-]
-
-function protocolEnabled(
-  isEnabled: (key: string) => boolean,
-  featureKeys: string[],
-): boolean {
-  return featureKeys.some((key) => isEnabled(key))
-}
-
-function nodesMissingAwg2(nodes: Node[], selectedIds: number[]): Node[] {
-  return nodes.filter((n) => selectedIds.includes(n.id) && n.awg2_installed !== true)
-}
-
 export default function CreateUserDialog({
   open,
   onOpenChange,
@@ -103,7 +82,7 @@ export default function CreateUserDialog({
 }: CreateUserDialogProps) {
   const { isEnabled } = useFeatureModules()
   const availableProtocols = useMemo(
-    () => PROTOCOLS.filter((p) => protocolEnabled(isEnabled, p.featureKeys)),
+    () => REQUEST_PROTOCOLS.filter((p) => protocolEnabled(isEnabled, p.featureKeys)),
     [isEnabled],
   )
   const [step, setStep] = useState<Step>('who')
@@ -111,6 +90,9 @@ export default function CreateUserDialog({
   const [nodes, setNodes] = useState<Node[]>([])
   const [replicaIds, setReplicaIds] = useState<Set<number>>(new Set())
   const [nodesLoading, setNodesLoading] = useState(false)
+  const [nodesError, setNodesError] = useState<string | null>(null)
+  const [syncGroupsError, setSyncGroupsError] = useState(false)
+  const [nodesReloadKey, setNodesReloadKey] = useState(0)
   const [presets, setPresets] = useState<PresetResponse[]>([])
   const [selectedPresetId, setSelectedPresetId] = useState<number | null>(null)
 
@@ -128,6 +110,8 @@ export default function CreateUserDialog({
   const [configOptions, setConfigOptions] = useState<ConfigOption[]>([])
   const [configsLoading, setConfigsLoading] = useState(false)
   const [configsLoaded, setConfigsLoaded] = useState(false)
+  const [configsError, setConfigsError] = useState<string | null>(null)
+  const [configsReloadKey, setConfigsReloadKey] = useState(0)
   const [showAllOwners, setShowAllOwners] = useState(false)
   const [configSearch, setConfigSearch] = useState('')
 
@@ -188,11 +172,20 @@ export default function CreateUserDialog({
   }, [open, availableProtocols])
 
   useEffect(() => {
+    if (!open) return
     let cancelled = false
     const load = async () => {
       setNodesLoading(true)
+      setNodesError(null)
+      setSyncGroupsError(false)
       try {
-        const [list, groups] = await Promise.all([getNodes(), getNodeSyncGroups().catch(() => [])])
+        const [list, groups] = await Promise.all([
+          getNodes(),
+          getNodeSyncGroups().catch(() => {
+            if (!cancelled) setSyncGroupsError(true)
+            return []
+          }),
+        ])
         if (cancelled) return
         const replicas = new Set<number>()
         for (const group of groups) {
@@ -206,8 +199,9 @@ export default function CreateUserDialog({
         setNodes(list)
         setReplicaIds(replicas)
         setSelectedNodeIds((prev) => prev.filter((id) => assignableIds.has(id)))
-      } catch {
-        /* узлы необязательны для шага «Доступ» — без них покажем подсказку */
+      } catch (err) {
+        if (cancelled) return
+        setNodesError(err instanceof Error ? err.message : 'Не удалось загрузить узлы')
       } finally {
         if (!cancelled) setNodesLoading(false)
       }
@@ -216,7 +210,7 @@ export default function CreateUserDialog({
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [open, nodesReloadKey])
 
   useEffect(() => {
     if (!open) return
@@ -240,6 +234,7 @@ export default function CreateUserDialog({
     let cancelled = false
     const load = async () => {
       setConfigsLoading(true)
+      setConfigsError(null)
       try {
         const list = await getAssignableConfigs()
         if (cancelled) return
@@ -256,8 +251,11 @@ export default function CreateUserDialog({
           })),
         )
         setConfigsLoaded(true)
-      } catch {
-        if (!cancelled) setConfigOptions([])
+      } catch (err) {
+        if (!cancelled) {
+          setConfigOptions([])
+          setConfigsError(err instanceof Error ? err.message : 'Не удалось загрузить конфиги')
+        }
       } finally {
         if (!cancelled) setConfigsLoading(false)
       }
@@ -266,7 +264,7 @@ export default function CreateUserDialog({
     return () => {
       cancelled = true
     }
-  }, [open, step, mode, configsLoaded])
+  }, [open, step, mode, configsLoaded, configsReloadKey])
 
   /** Прокси и реплики HA выдавать нельзя (сервер проверит ещё раз). */
   const assignableNodes = useMemo(
@@ -276,6 +274,10 @@ export default function CreateUserDialog({
 
   const awg2Blocked = useMemo(
     () => nodesMissingAwg2(assignableNodes, selectedNodeIds),
+    [assignableNodes, selectedNodeIds],
+  )
+  const awg2Unknown = useMemo(
+    () => nodesAwg2Unknown(assignableNodes, selectedNodeIds),
     [assignableNodes, selectedNodeIds],
   )
 
@@ -299,7 +301,7 @@ export default function CreateUserDialog({
           c.name,
           c.node_name,
           c.owner_username ?? '',
-          vpnTypeLabel(c.vpn_type),
+          protocolLabel(c.vpn_type),
           c.vpn_type,
           c.description ?? '',
           String(c.id),
@@ -317,7 +319,7 @@ export default function CreateUserDialog({
     return configIds.map((id) => {
       const c = byId.get(id)
       if (!c) return `#${id}`
-      return `${c.name} · ${c.node_name} · ${vpnTypeLabel(c.vpn_type)}`
+      return `${c.name} · ${c.node_name} · ${protocolLabel(c.vpn_type)}`
     })
   }, [configIds, configOptions])
 
@@ -351,7 +353,7 @@ export default function CreateUserDialog({
     if (step === 'who') {
       if (!username.trim()) return false
       if (mode === 'from_existing') {
-        if (panelLogin && password.length < 4) return false
+        if (panelLogin && newPasswordError(password)) return false
         return true
       }
       return Boolean(clientBaseName.trim())
@@ -365,8 +367,14 @@ export default function CreateUserDialog({
   }
 
   const parsedQuota =
-    configQuota.trim() === '' ? null : Number.parseInt(configQuota, 10) || undefined
-  const parsedAccessUntil = accessUntil.trim() === '' ? undefined : accessUntil
+    configQuota.trim() === ''
+      ? null
+      : (() => {
+          const parsed = Number.parseInt(configQuota, 10)
+          return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined
+        })()
+  const accessUntilSummary = accessDateToIso(accessUntil)
+  const parsedAccessUntil = accessUntil.trim() === '' ? undefined : accessUntilSummary ?? undefined
 
   const handleSubmit = async () => {
     setSubmitting(true)
@@ -599,7 +607,9 @@ export default function CreateUserDialog({
                   className="h-9"
                   disabled={!panelLogin}
                 />
-                <p className="text-xs text-muted-foreground">Минимум 4 символа</p>
+                <p className="text-xs text-muted-foreground">
+                  Не короче 4 символов; остальные требования политики безопасности проверит сервер.
+                </p>
               </div>
             )}
           </>
@@ -638,11 +648,11 @@ export default function CreateUserDialog({
                 max={1000}
                 value={configQuota}
                 onChange={(e) => setConfigQuota(e.target.value)}
-                placeholder="без лимита"
+                placeholder="общий лимит"
                 className="h-9"
               />
               <p className="text-xs text-muted-foreground">
-                Лимит имён конфигов на всех серверах. 0 — общий лимит панели
+                Лимит имён конфигов на всех серверах. Пусто — общий лимит панели, 0 — без лимита
               </p>
             </div>
 
@@ -669,6 +679,20 @@ export default function CreateUserDialog({
               />
               {configsLoading ? (
                 <span className="text-xs text-muted-foreground">Загрузка конфигов…</span>
+              ) : configsError ? (
+                <div className="space-y-2">
+                  <p className="text-xs text-destructive">
+                    Не удалось загрузить конфиги: {configsError}
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setConfigsReloadKey((key) => key + 1)}
+                  >
+                    Повторить
+                  </Button>
+                </div>
               ) : visibleConfigs.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
                   Нет подходящих конфигов. Создайте конфиг на узле или включите «Показать все
@@ -724,8 +748,37 @@ export default function CreateUserDialog({
             )}
             <div className="space-y-1.5">
               <Label>Узлы</Label>
+              {syncGroupsError ? (
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-muted-foreground">
+                    Не удалось получить HA-группы — реплики могут попасть в список узлов.
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setNodesReloadKey((key) => key + 1)}
+                  >
+                    Повторить
+                  </Button>
+                </div>
+              ) : null}
               {nodesLoading ? (
                 <span className="text-xs text-muted-foreground">Загрузка узлов…</span>
+              ) : nodesError ? (
+                <div className="space-y-2">
+                  <p className="text-xs text-destructive">
+                    Не удалось загрузить узлы: {nodesError}
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setNodesReloadKey((key) => key + 1)}
+                  >
+                    Повторить
+                  </Button>
+                </div>
               ) : assignableNodes.length === 0 ? (
                 <p className="text-xs text-muted-foreground">Узлов нет — добавьте позже в карточке абонента</p>
               ) : (
@@ -771,7 +824,7 @@ export default function CreateUserDialog({
                 <legend className="sr-only">Протоколы</legend>
                 {availableProtocols.length === 0 ? (
                   <p className="text-xs text-destructive">
-                    Нет включённых VPN-модулей. Включите OpenVPN / WireGuard / AmneziaWG 2.0 в
+                    Нет включённых VPN-модулей. Включите OpenVPN / WireGuard / AmneziaWG 1.5 / AWG 2.0 в
                     Настройках → Разделы.
                   </p>
                 ) : null}
@@ -795,16 +848,22 @@ export default function CreateUserDialog({
                           else ids.delete(proto.id)
                           setSelectedProtocols(Array.from(ids))
                         }}
-                        aria-label={proto.label}
+                        aria-label={protocolLabel(proto.id)}
                       />
-                      {proto.label}
+                      {protocolLabel(proto.id)}
                     </label>
                   )
                 })}
               </fieldset>
               {awg2Enabled && awg2Blocked.length > 0 ? (
                 <p className="text-xs text-muted-foreground">
-                  AmneziaWG 2.0: AZ-AWG2 не установлен на: {awg2Blocked.map((n) => n.name).join(', ')}
+                  {protocolLabel('amneziawg2')} не установлен на: {awg2Blocked.map((n) => n.name).join(', ')}
+                </p>
+              ) : null}
+              {awg2Enabled && awg2Unknown.length > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  Не удалось проверить наличие {protocolLabel('amneziawg2')} на:{' '}
+                  {awg2Unknown.map((n) => n.name).join(', ')}
                 </p>
               ) : null}
             </div>
@@ -846,9 +905,11 @@ export default function CreateUserDialog({
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground">
-                {totalFiles} файл{totalFiles === 1 ? '' : 'а'} на {selectedNodeIds.length} узел{
-                  selectedNodeIds.length !== 1 ? 'ах' : ''
-                } × {selectedProtocols.length} протокол{selectedProtocols.length === 1 ? '' : 'а'}
+                {totalFiles} {pluralRu(totalFiles, ['файл', 'файла', 'файлов'])} на{' '}
+                {selectedNodeIds.length}{' '}
+                {pluralRu(selectedNodeIds.length, ['узле', 'узлах', 'узлах'])} ×{' '}
+                {selectedProtocols.length}{' '}
+                {pluralRu(selectedProtocols.length, ['протокол', 'протокола', 'протоколов'])}
               </p>
             </div>
 
@@ -875,11 +936,12 @@ export default function CreateUserDialog({
                 max={1000}
                 value={configQuota}
                 onChange={(e) => setConfigQuota(e.target.value)}
-                placeholder="без лимита"
+                placeholder="общий лимит"
                 className="h-9"
               />
               <p className="text-xs text-muted-foreground">
-                Лимит имён конфигов на всех серверах, а не файлов. 0 — общий лимит панели
+                Лимит имён конфигов на всех серверах, а не файлов. Пусто — общий лимит панели, 0 —
+                без лимита
               </p>
             </div>
           </>
@@ -905,7 +967,7 @@ export default function CreateUserDialog({
               {accessUntil ? (
                 <div className="flex items-center gap-2">
                   <span className="font-medium">Срок доступа:</span>
-                  <span className="text-[11px]">{formatDate(accessUntil)}</span>
+                  <span className="text-[11px]">{formatDate(accessUntilSummary)}</span>
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
@@ -953,7 +1015,9 @@ export default function CreateUserDialog({
                 </div>
                 <div className="flex items-center gap-2 mt-1">
                   <span className="font-medium">Протоколы:</span>
-                  <span className="text-[11px]">{selectedProtocols.join(', ') || '—'}</span>
+                  <span className="text-[11px]">
+                    {selectedProtocols.map(protocolLabel).join(', ') || '—'}
+                  </span>
                 </div>
                 <div className="flex items-center gap-2 mt-1">
                   <span className="font-medium">Файлов всего:</span>
@@ -962,7 +1026,7 @@ export default function CreateUserDialog({
                 {accessUntil && (
                   <div className="flex items-center gap-2 mt-1">
                     <span className="font-medium">Срок доступа:</span>
-                    <span className="text-[11px]">{formatDate(accessUntil)}</span>
+                    <span className="text-[11px]">{formatDate(accessUntilSummary)}</span>
                   </div>
                 )}
                 {panelLogin && (
@@ -975,11 +1039,12 @@ export default function CreateUserDialog({
               <div className="rounded-lg border border-amber-500/25 bg-amber-500/8 p-3 text-xs text-amber-950 dark:text-amber-100">
                 <p className="font-medium">Лимит считается по именам, не по файлам.</p>
                 <p className="mt-1">
-                  {planNames.length} конфиг{planNames.length === 1 ? '' : 'а'} ×{' '}
-                  {selectedProtocols.length} протокола × {selectedNodeIds.length} узел{
-                    selectedNodeIds.length !== 1 ? 'а' : ''
-                  } = {totalFiles} файл{totalFiles === 1 ? '' : 'а'}. Трафик со всех серверов считается в один
-                  общий лимит.
+                  {planNames.length} {pluralRu(planNames.length, ['конфиг', 'конфига', 'конфигов'])} ×{' '}
+                  {selectedProtocols.length}{' '}
+                  {pluralRu(selectedProtocols.length, ['протокол', 'протокола', 'протоколов'])} ×{' '}
+                  {selectedNodeIds.length} {pluralRu(selectedNodeIds.length, ['узел', 'узла', 'узлов'])} ={' '}
+                  {totalFiles} {pluralRu(totalFiles, ['файл', 'файла', 'файлов'])}. Трафик со всех серверов
+                  считается в один общий лимит.
                 </p>
               </div>
             </div>

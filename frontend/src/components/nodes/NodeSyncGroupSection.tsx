@@ -18,6 +18,7 @@ import {
   createNodeSyncGroup,
   deleteNodeSyncGroup,
   getNodeSyncGroups,
+  retryNodeSyncGroupSettings,
   setupNodeSyncGroup,
   updateNodeSyncGroup,
   verifyNodeSyncGroup,
@@ -32,7 +33,7 @@ import { useIntervalWhenVisible } from '@/hooks/useIntervalWhenVisible'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import DocsLink from '@/components/shared/DocsLink'
-import { parseTimestamp } from '@/lib/datetime'
+import { formatDateTime } from '@/lib/datetime'
 import { DOCS } from '@/lib/docsUrls'
 import {
   DropdownMenu,
@@ -69,27 +70,40 @@ import {
 } from '@/components/ui/table'
 import { useNotifications } from '@/context/NotificationContext'
 import { HA_PRIMARY, HA_PUSH_FULL, HA_REPLICA, nodeStatusRu } from '@/lib/uiLabels'
+import { protocolLabel } from '@/lib/vpnTypes'
 import HaSyncResultDialog from '@/components/nodes/HaSyncResultDialog'
 import HaVerifyResultDialog from '@/components/nodes/HaVerifyResultDialog'
 import { effectiveHaWireguardDomain, formatHaSharedDomains } from '@/lib/haBadgeLabel'
+import { sameSyncGroups } from '@/lib/nodeHa'
+import { sharedDomainError } from './nodeHelpers'
+import { cn } from '@/lib/utils'
 import { isHaSyncTaskFailed, parseHaSyncTaskResult, type HaSyncResultView } from '@/lib/haSyncSummary'
 import { parseHaVerifyResult, type HaVerifyResultView } from '@/lib/haVerifySummary'
 import { useBackgroundTaskPoll } from '@/hooks/useBackgroundTaskPoll'
-import type { BackgroundTask, Node, NodeSyncGroup, NodeSyncVerifyResult, SyncStatus } from '@/types'
+import type {
+  BackgroundTask,
+  HaSyncMode,
+  Node,
+  NodeSyncGroup,
+  NodeSyncVerifyResult,
+  SyncStatus,
+} from '@/types'
 
 type NodeSyncGroupSectionProps = {
   nodes: Node[]
   initialGroups?: NodeSyncGroup[]
   groupsLoaded?: boolean
+  groupsError?: string | null
   onGroupsChanged?: (groups: NodeSyncGroup[]) => void
+  onRetryGroups?: () => void | Promise<void>
 }
 
 const AUTO_SYNC_POLL_MS = 30_000
 
 /** Target auto-sync scope (roadmap §3). */
 const AUTO_SYNC_OPERATIONS = [
-  'Создание / удаление VPN-клиентов (копия WG conf + профилей и PKI OVPN с основного; shadow VpnConfig в режиме auto)',
-  'Продление сертификата, блокировки (временные/постоянные), разблокировка, лимиты трафика, срок WG',
+  `Создание / удаление VPN-клиентов (копия конфигов ${protocolLabel('wireguard')} + профилей и PKI OpenVPN с основного; shadow VpnConfig в режиме auto)`,
+  `Продление сертификата, блокировки (временные/постоянные), разблокировка, лимиты трафика, срок ${protocolLabel('wireguard')}`,
   'Отключение OpenVPN, метаданные клиента (описание, владелец)',
   'Массовая блокировка / продление / разблокировка, импорт CSV, шаблоны клиентов',
   'Файлы конфигурации AntiZapret: настройки (списки), редактор, файлы маршрутизации + doall',
@@ -98,10 +112,8 @@ const AUTO_SYNC_OPERATIONS = [
   'Политика узла по умолчанию (редактирование только на основном узле)',
 ] as const
 
-function formatTimestamp(value?: string | null): string | null {
-  const date = parseTimestamp(value)
-  if (!date) return null
-  return date.toLocaleString()
+function formatTimestamp(value?: string | null): string {
+  return formatDateTime(value, undefined, '')
 }
 
 type ReadinessBadge = { label: string; variant: 'default' | 'secondary' | 'destructive' | 'outline' }
@@ -165,9 +177,34 @@ function SyncGroupStatusBlock({
   )
 }
 
+function HaDomainsList({
+  group,
+  className,
+}: {
+  group: NodeSyncGroup
+  className?: string
+}) {
+  const ovpn = group.shared_domain.trim()
+  const wg = effectiveHaWireguardDomain(group)
+  if (ovpn === wg) return <div className={className}>{ovpn}</div>
+  return (
+    <div className={cn('space-y-0.5', className)}>
+      <div>
+        <span className="text-xs text-muted-foreground">{protocolLabel('openvpn')}: </span>
+        {ovpn}
+      </div>
+      <div>
+        <span className="text-xs text-muted-foreground">{protocolLabel('wireguard')}: </span>
+        {wg}
+      </div>
+    </div>
+  )
+}
+
 type SyncGroupActionsProps = {
   group: NodeSyncGroup
   actionLoading: number | null
+  locked: boolean
   compact?: boolean
   onSetup: () => void
   onDomain: () => void
@@ -179,6 +216,7 @@ type SyncGroupActionsProps = {
 function SyncGroupActions({
   group,
   actionLoading,
+  locked,
   compact = false,
   onSetup,
   onDomain,
@@ -186,8 +224,10 @@ function SyncGroupActions({
   onEdit,
   onDelete,
 }: SyncGroupActionsProps) {
-  const syncBusy = actionLoading === group.id || group.sync_status === 'pending'
   const actionBusy = actionLoading === group.id
+  const otherBusy = locked && !actionBusy
+  const syncBusy = actionBusy || group.sync_status === 'pending' || otherBusy
+  const actBusy = actionBusy || otherBusy
 
   if (compact) {
     return (
@@ -201,13 +241,13 @@ function SyncGroupActions({
           {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}
           Синхронизировать
         </Button>
-        <Button variant="outline" size="sm" disabled={actionBusy} onClick={onVerify}>
+        <Button variant="outline" size="sm" disabled={actBusy} onClick={onVerify}>
           <ShieldCheck size={14} />
           Проверить
         </Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="sm" disabled={actionBusy}>
+            <Button variant="outline" size="sm" disabled={actBusy}>
               <MoreHorizontal size={14} />
               Ещё
             </Button>
@@ -218,12 +258,12 @@ function SyncGroupActions({
               Домен
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem disabled={actionBusy} onClick={onEdit}>
+            <DropdownMenuItem disabled={actBusy} onClick={onEdit}>
               Изменить
             </DropdownMenuItem>
             <DropdownMenuItem
               className="text-destructive focus:text-destructive"
-              disabled={actionBusy}
+              disabled={actBusy}
               onClick={onDelete}
             >
               <Trash2 size={14} />
@@ -259,17 +299,17 @@ function SyncGroupActions({
       <Button
         variant="outline"
         size="sm"
-        disabled={actionBusy}
+        disabled={actBusy}
         onClick={onVerify}
         title="Только проверить расхождения между основным узлом и репликой (без изменений)"
       >
         <ShieldCheck size={14} />
         Проверить
       </Button>
-      <Button variant="ghost" size="sm" disabled={actionBusy} onClick={onEdit}>
+      <Button variant="ghost" size="sm" disabled={actBusy} onClick={onEdit}>
         Изменить
       </Button>
-      <Button variant="ghost" size="sm" disabled={actionBusy} onClick={onDelete}>
+      <Button variant="ghost" size="sm" disabled={actBusy} onClick={onDelete}>
         <Trash2 size={14} />
       </Button>
     </div>
@@ -279,6 +319,7 @@ function SyncGroupActions({
 function SyncGroupCard({
   group,
   actionLoading,
+  locked,
   onDns,
   onOpenVerifyReport,
   onSetup,
@@ -289,6 +330,7 @@ function SyncGroupCard({
 }: {
   group: NodeSyncGroup
   actionLoading: number | null
+  locked: boolean
   onDns: () => void
   onOpenVerifyReport: () => void
   onSetup: () => void
@@ -313,25 +355,7 @@ function SyncGroupCard({
         <div>
           <dt className="text-xs text-muted-foreground">Домены</dt>
           <dd className="mt-0.5">
-            {(() => {
-              const ovpn = group.shared_domain.trim()
-              const wg = effectiveHaWireguardDomain(group)
-              if (ovpn === wg) {
-                return <div>{ovpn}</div>
-              }
-              return (
-                <div className="space-y-0.5">
-                  <div>
-                    <span className="text-xs text-muted-foreground">OpenVPN: </span>
-                    {ovpn}
-                  </div>
-                  <div>
-                    <span className="text-xs text-muted-foreground">WG/AWG: </span>
-                    {wg}
-                  </div>
-                </div>
-              )
-            })()}
+            <HaDomainsList group={group} />
             <button
               type="button"
               onClick={onDns}
@@ -360,6 +384,7 @@ function SyncGroupCard({
         <SyncGroupActions
           group={group}
           actionLoading={actionLoading}
+          locked={locked}
           compact
           onSetup={onSetup}
           onDomain={onDomain}
@@ -372,10 +397,10 @@ function SyncGroupCard({
   )
 }
 
-function AutoSyncModeDescription({ compact = false }: { compact?: boolean }) {
+function AutoSyncModeDescription() {
   const [expanded, setExpanded] = useState(false)
 
-  if (compact && !expanded) {
+  if (!expanded) {
     return (
       <p className="text-xs text-muted-foreground">
         Правки на основном узле автоматически реплицируются на реплику (клиенты, конфиги, маршрутизация, CIDR).{' '}
@@ -391,7 +416,7 @@ function AutoSyncModeDescription({ compact = false }: { compact?: boolean }) {
   }
 
   return (
-    <SettingsAlert variant="info" className={compact ? 'p-3' : undefined}>
+    <SettingsAlert variant="info" className="p-3">
       <p className="font-medium">Авто: операции на основном узле автоматически реплицируются на реплику.</p>
       <ul className="mt-2 list-disc space-y-0.5 pl-5 text-sm">
         {AUTO_SYNC_OPERATIONS.map((item) => (
@@ -403,15 +428,13 @@ function AutoSyncModeDescription({ compact = false }: { compact?: boolean }) {
         ANTIZAPRET_WARP / VPN_WARP из «Конфиг AntiZapret» — они синхронизируются).
         {HA_PUSH_FULL} — первичное выравнивание и восстановление после рассинхрона.
       </p>
-      {compact ? (
-        <button
-          type="button"
-          className="mt-2 text-xs text-primary underline-offset-2 hover:underline"
-          onClick={() => setExpanded(false)}
-        >
-          Свернуть
-        </button>
-      ) : null}
+      <button
+        type="button"
+        className="mt-2 text-xs text-primary underline-offset-2 hover:underline"
+        onClick={() => setExpanded(false)}
+      >
+        Свернуть
+      </button>
     </SettingsAlert>
   )
 }
@@ -420,11 +443,17 @@ export default function NodeSyncGroupSection({
   nodes,
   initialGroups,
   groupsLoaded = false,
+  groupsError,
   onGroupsChanged,
+  onRetryGroups,
 }: NodeSyncGroupSectionProps) {
   const { success, error: notifyError, warning: notifyWarning } = useNotifications()
   const { task, polling, startPoll } = useBackgroundTaskPoll()
   const [groups, setGroups] = useState<NodeSyncGroup[]>(() => initialGroups ?? [])
+  const groupsRef = useRef<NodeSyncGroup[]>(initialGroups ?? [])
+  useEffect(() => {
+    groupsRef.current = groups
+  }, [groups])
   const [loading, setLoading] = useState(() => !(groupsLoaded && initialGroups !== undefined))
   const [refreshing, setRefreshing] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -432,6 +461,7 @@ export default function NodeSyncGroupSection({
   const [submitting, setSubmitting] = useState(false)
   const [verifyDialogView, setVerifyDialogView] = useState<HaVerifyResultView | null>(null)
   const [verifyDialogOpen, setVerifyDialogOpen] = useState(false)
+  const [verifyDialogGroup, setVerifyDialogGroup] = useState<NodeSyncGroup | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<NodeSyncGroup | null>(null)
   const [setupTarget, setSetupTarget] = useState<NodeSyncGroup | null>(null)
   const [domainApplyTarget, setDomainApplyTarget] = useState<NodeSyncGroup | null>(null)
@@ -447,13 +477,49 @@ export default function NodeSyncGroupSection({
   const [sharedDomainWireguard, setSharedDomainWireguard] = useState('')
   const [primaryId, setPrimaryId] = useState<string>('')
   const [replicaIds, setReplicaIds] = useState<number[]>([])
-  const [syncMode, setSyncMode] = useState('manual_full')
+  const [syncMode, setSyncMode] = useState<HaSyncMode>('manual_full')
   const [autoSetup, setAutoSetup] = useState(true)
 
   const onlineNodes = useMemo(
     () => nodes.filter((n) => n.status === 'online' && (n.node_kind || 'vpn') === 'vpn'),
     [nodes],
   )
+  const editingPrimaryNode = editing
+    ? nodes.find((node) => node.id === editing.primary_node_id) ?? null
+    : null
+  const primaryOptions = useMemo(() => {
+    const list = [...onlineNodes]
+    if (
+      editingPrimaryNode &&
+      String(editingPrimaryNode.id) === primaryId &&
+      !list.some((node) => node.id === editingPrimaryNode.id)
+    ) {
+      list.unshift(editingPrimaryNode)
+    }
+    return list
+  }, [editingPrimaryNode, onlineNodes, primaryId])
+  const replicaOptions = useMemo(() => {
+    const list = onlineNodes.filter((node) => String(node.id) !== primaryId)
+    if (!editing) return list
+    for (const id of editing.replica_node_ids) {
+      if (!replicaIds.includes(id) || list.some((node) => node.id === id)) continue
+      const current = nodes.find((node) => node.id === id)
+      if (current) list.push(current)
+    }
+    return list
+  }, [editing, nodes, onlineNodes, primaryId, replicaIds])
+  const nodeOptionLabel = (node: Node) =>
+    node.status === 'online' ? node.name : `${node.name} (${nodeStatusRu(node.status)})`
+  const actionsLocked =
+    actionLoading !== null || polling || groups.some((group) => group.sync_status === 'pending')
+  const openvpnDomainError = sharedDomainError(sharedDomain, editing?.shared_domain)
+  const wireguardDomainError = sharedDomainWireguard.trim()
+    ? sharedDomainError(
+        sharedDomainWireguard,
+        editing ? effectiveHaWireguardDomain(editing) : null,
+      )
+    : null
+  const domainInvalid = Boolean(openvpnDomainError || wireguardDomainError)
   const prevSyncStatusRef = useRef<Map<number, SyncStatus>>(new Map())
   const notifiedReplicationRef = useRef<Set<string>>(new Set())
   const resumedTaskIdsRef = useRef<Set<string>>(new Set())
@@ -526,21 +592,41 @@ export default function NodeSyncGroupSection({
     }
   }, [applyGroups, fetchGroups, notifyError])
 
+  const retryGroups = useCallback(async () => {
+    if (!onRetryGroups) {
+      await load()
+      return
+    }
+    setRefreshing(true)
+    try {
+      await onRetryGroups()
+    } catch (err) {
+      notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки групп синхронизации')
+    } finally {
+      setRefreshing(false)
+    }
+  }, [load, notifyError, onRetryGroups])
+
   const pollAutoGroups = useCallback(async () => {
     try {
-      applyGroups(await fetchGroups())
+      const nextGroups = await fetchGroups()
+      if (sameSyncGroups(groupsRef.current, nextGroups)) return
+      applyGroups(nextGroups)
     } catch {
       // Background poll: errors surface on next manual refresh.
     }
   }, [applyGroups, fetchGroups])
 
   useEffect(() => {
+    if (groupsError) {
+      setLoading(false)
+      return
+    }
     if (nodes.length < 2) {
       setLoading(false)
       seededFromContextRef.current = false
       return
     }
-    if (seededFromContextRef.current) return
 
     if (groupsLoaded && initialGroups !== undefined) {
       seededFromContextRef.current = true
@@ -550,13 +636,11 @@ export default function NodeSyncGroupSection({
       return
     }
 
-    if (!groupsLoaded) return
+    if (seededFromContextRef.current || !groupsLoaded) return
 
     seededFromContextRef.current = true
     void load()
-  }, [groupsLoaded, initialGroups, load, nodes.length, reportReplicationIssues])
-
-  const hasAutoGroups = useMemo(() => groups.some((g) => g.sync_mode === 'auto'), [groups])
+  }, [groupsError, groupsLoaded, initialGroups, load, nodes.length, reportReplicationIssues])
 
   useIntervalWhenVisible(
     () => {
@@ -564,7 +648,7 @@ export default function NodeSyncGroupSection({
     },
     AUTO_SYNC_POLL_MS,
     {
-      enabled: hasAutoGroups && nodes.length >= 2,
+      enabled: nodes.length >= 2,
       onBecomeVisible: () => {
         void pollAutoGroups()
       },
@@ -587,9 +671,7 @@ export default function NodeSyncGroupSection({
     setEditing(group)
     setName(group.name)
     setSharedDomain(group.shared_domain)
-    setSharedDomainWireguard(
-      (group.shared_domain_wireguard || '').trim() || group.shared_domain,
-    )
+    setSharedDomainWireguard((group.shared_domain_wireguard ?? '').trim())
     setPrimaryId(String(group.primary_node_id))
     setReplicaIds(group.replica_node_ids)
     setSyncMode(group.sync_mode || 'manual_full')
@@ -598,12 +680,19 @@ export default function NodeSyncGroupSection({
   }
 
   const toggleReplica = (nodeId: number) => {
+    if (String(nodeId) === primaryId) return
     setReplicaIds((prev) =>
       prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
     )
   }
 
+  const handlePrimaryChange = (value: string) => {
+    setPrimaryId(value)
+    setReplicaIds((prev) => prev.filter((id) => String(id) !== value))
+  }
+
   const showVerifyResult = useCallback((group: NodeSyncGroup, result: NodeSyncVerifyResult) => {
+    setVerifyDialogGroup(group)
     setVerifyDialogView(parseHaVerifyResult(result, group.name, group.sync_mode))
     setVerifyDialogOpen(true)
   }, [])
@@ -643,7 +732,7 @@ export default function NodeSyncGroupSection({
   }, [])
 
   useEffect(() => {
-    if (loading || polling) return
+    if (loading || polling || actionLoading !== null) return
     for (const group of groups) {
       const taskId = group.last_sync_task_id
       if (group.sync_status !== 'pending' || !taskId) continue
@@ -663,7 +752,7 @@ export default function NodeSyncGroupSection({
       })
       break
     }
-  }, [groups, loading, load, polling, showSyncResult, startPoll])
+  }, [actionLoading, groups, loading, load, polling, showSyncResult, startPoll])
 
   /** Wrap the callback-based background poll in a promise so steps can be chained. */
   const pollToCompletion = useCallback(
@@ -684,6 +773,10 @@ export default function NodeSyncGroupSection({
    */
   const runHaSetup = useCallback(
     async (group: NodeSyncGroup) => {
+      if (actionsLocked) {
+        notifyWarning('Дождитесь завершения текущей операции с HA-группой')
+        return
+      }
       setActionLoading(group.id)
       setSetupStage(`Синхронизация «${group.name}»: домен → копия на реплику → OpenVPN → проверка…`)
       try {
@@ -712,12 +805,16 @@ export default function NodeSyncGroupSection({
         setActionLoading(null)
       }
     },
-    [applyGroups, fetchGroups, load, notifyError, notifyWarning, pollToCompletion, showSyncResult, showVerifyResult, success],
+    [actionsLocked, applyGroups, fetchGroups, load, notifyError, notifyWarning, pollToCompletion, showSyncResult, showVerifyResult, success],
   )
 
   /** Non-destructive: re-apply the shared domain to all members (used after edits). */
   const runDomainApply = useCallback(
     async (group: NodeSyncGroup) => {
+      if (actionsLocked) {
+        notifyWarning('Дождитесь завершения текущей операции с HA-группой')
+        return
+      }
       setActionLoading(group.id)
       setSetupStage(`Применение домена ${formatHaSharedDomains(group)} на узлах (doall.sh + client.sh 7 + OpenVPN)…`)
       try {
@@ -737,13 +834,43 @@ export default function NodeSyncGroupSection({
         await load()
       }
     },
-    [load, notifyError, pollToCompletion, showSyncResult, success],
+    [actionsLocked, load, notifyError, notifyWarning, pollToCompletion, showSyncResult, success],
   )
+
+  const handleRetrySettings = async (group: NodeSyncGroup) => {
+    if (actionsLocked) {
+      notifyWarning('Дождитесь завершения текущей операции с HA-группой')
+      return
+    }
+    setVerifyDialogOpen(false)
+    setActionLoading(group.id)
+    setSetupStage(`Повтор настроек на репликах «${group.name}»…`)
+    try {
+      const accepted = await retryNodeSyncGroupSettings(group.id)
+      await pollToCompletion(accepted.task_id)
+      const fresh = await fetchGroups()
+      applyGroups(fresh)
+      const updated = fresh.find((item) => item.id === group.id)
+      if (updated?.ready) {
+        success('Настройки применены на репликах, расхождений нет')
+      } else if (updated?.last_verify_result) {
+        showVerifyResult(updated, updated.last_verify_result)
+      }
+    } catch (err) {
+      notifyError(err instanceof Error && err.message ? err.message : 'Не удалось повторить настройки')
+      await load()
+    } finally {
+      setSetupStage(null)
+      setActionLoading(null)
+    }
+  }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
+    if (domainInvalid) return
     const primary = Number(primaryId)
-    if (!name.trim() || !sharedDomain.trim() || !primary || replicaIds.length === 0) {
+    const replicas = replicaIds.filter((id) => id !== primary)
+    if (!name.trim() || !sharedDomain.trim() || !primary || replicas.length === 0) {
       notifyError('Заполните имя, домен OpenVPN, основной узел и хотя бы одну реплику')
       return
     }
@@ -753,11 +880,12 @@ export default function NodeSyncGroupSection({
       const payload = {
         name: name.trim(),
         shared_domain: sharedDomain.trim(),
-        shared_domain_wireguard: wireguardTrimmed || sharedDomain.trim(),
+        shared_domain_wireguard: wireguardTrimmed,
         primary_node_id: primary,
-        replica_node_ids: replicaIds,
+        replica_node_ids: replicas,
         sync_mode: syncMode,
       }
+      const payloadWireguardDomain = wireguardTrimmed || payload.shared_domain
       const sortedIds = (ids: number[]) => [...ids].sort((a, b) => a - b)
       const membersChanged =
         editing != null &&
@@ -767,7 +895,7 @@ export default function NodeSyncGroupSection({
       const domainChanged =
         editing != null &&
         (editing.shared_domain.trim() !== payload.shared_domain ||
-          effectiveHaWireguardDomain(editing) !== payload.shared_domain_wireguard)
+          effectiveHaWireguardDomain(editing) !== payloadWireguardDomain)
 
       let savedGroup: NodeSyncGroup
       if (editing) {
@@ -800,7 +928,12 @@ export default function NodeSyncGroupSection({
   }
 
   const handleVerify = async (group: NodeSyncGroup) => {
+    if (actionsLocked) {
+      notifyWarning('Дождитесь завершения текущей операции с HA-группой')
+      return
+    }
     setActionLoading(group.id)
+    const previousVerifyAt = group.last_verify_at ?? null
     try {
       const result = await verifyNodeSyncGroup(group.id)
       patchGroupVerify(group.id, result)
@@ -812,6 +945,20 @@ export default function NodeSyncGroupSection({
       }
       await load()
     } catch (err) {
+      // Проверка синхронная и могла завершиться на сервере, пока браузер терял связь.
+      try {
+        const freshGroups = await fetchGroups()
+        applyGroups(freshGroups)
+        const fresh = freshGroups.find((item) => item.id === group.id)
+        const result = fresh?.last_verify_result
+        if (fresh && result && (fresh.last_verify_at ?? null) !== previousVerifyAt) {
+          showVerifyResult(fresh, result)
+          notifyWarning('Соединение прервалось, но проверка завершилась на сервере — отчёт открыт')
+          return
+        }
+      } catch {
+        // Не удалось перечитать группы — покажем исходную ошибку.
+      }
       notifyError(err instanceof ApiError ? err.message : 'Ошибка verify')
     } finally {
       setActionLoading(null)
@@ -849,6 +996,10 @@ export default function NodeSyncGroupSection({
 
   const handleDelete = async () => {
     if (!deleteTarget) return
+    if (actionsLocked) {
+      notifyWarning('Дождитесь завершения текущей операции с HA-группой')
+      return
+    }
     setActionLoading(deleteTarget.id)
     try {
       await deleteNodeSyncGroup(deleteTarget.id)
@@ -890,6 +1041,27 @@ export default function NodeSyncGroupSection({
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
+          {groupsError ? (
+            <div className="space-y-2">
+              <SettingsAlert variant="danger" title="Не удалось загрузить группы синхронизации">
+                {groupsError}
+              </SettingsAlert>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void retryGroups()}
+                disabled={refreshing}
+              >
+                {refreshing ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <RefreshCw size={14} />
+                )}
+                Повторить
+              </Button>
+            </div>
+          ) : null}
           <InlineProgressBar
             active={polling || setupStage !== null}
             label={setupStage || task?.progress_stage || task?.message || 'Синхронизация HA…'}
@@ -898,10 +1070,12 @@ export default function NodeSyncGroupSection({
           {loading ? (
             <Spinner label="Загрузка групп синхронизации..." className="py-6" />
           ) : groups.length === 0 ? (
-            <SettingsAlert variant="info" className="py-3">
-              Нет групп. Создайте HA-группу для отказоустойчивости на одном домене — мастер проведёт первичную
-              синхронизацию.
-            </SettingsAlert>
+            groupsError ? null : (
+              <SettingsAlert variant="info" className="py-3">
+                Нет групп. Создайте HA-группу для отказоустойчивости на одном домене — мастер проведёт первичную
+                синхронизацию.
+              </SettingsAlert>
+            )
           ) : (
             <ResponsiveDataView
               mobile={groups.map((group) => (
@@ -909,6 +1083,7 @@ export default function NodeSyncGroupSection({
                   key={group.id}
                   group={group}
                   actionLoading={actionLoading}
+                  locked={actionsLocked}
                   onDns={() => setDnsTarget(group)}
                   onOpenVerifyReport={() => openStoredVerifyResult(group)}
                   onSetup={() => setSetupTarget(group)}
@@ -942,25 +1117,7 @@ export default function NodeSyncGroupSection({
                           ) : null}
                         </TableCell>
                         <TableCell>
-                          {(() => {
-                            const ovpn = group.shared_domain.trim()
-                            const wg = effectiveHaWireguardDomain(group)
-                            if (ovpn === wg) {
-                              return <div>{ovpn}</div>
-                            }
-                            return (
-                              <div className="space-y-0.5 text-sm">
-                                <div>
-                                  <span className="text-xs text-muted-foreground">OVPN: </span>
-                                  {ovpn}
-                                </div>
-                                <div>
-                                  <span className="text-xs text-muted-foreground">WG/AWG: </span>
-                                  {wg}
-                                </div>
-                              </div>
-                            )
-                          })()}
+                          <HaDomainsList group={group} className="text-sm" />
                           <button
                             type="button"
                             onClick={() => setDnsTarget(group)}
@@ -987,6 +1144,7 @@ export default function NodeSyncGroupSection({
                           <SyncGroupActions
                             group={group}
                             actionLoading={actionLoading}
+                            locked={actionsLocked}
                             onSetup={() => setSetupTarget(group)}
                             onDomain={() => setDomainApplyTarget(group)}
                             onVerify={() => void handleVerify(group)}
@@ -1018,7 +1176,7 @@ export default function NodeSyncGroupSection({
               <DialogDescription>
                 {editing
                   ? 'Узлы в сети, одинаковая версия AntiZapret.'
-                  : 'Основной + реплика, отдельные домены для OpenVPN и WG/AWG (как в setup.sh). DNS настраивается отдельно.'}
+                  : `Основной + реплика, отдельные домены для ${protocolLabel('openvpn')} и ${protocolLabel('wireguard')} (как в setup.sh). DNS настраивается отдельно.`}
               </DialogDescription>
             </DialogHeader>
             <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
@@ -1045,9 +1203,14 @@ export default function NodeSyncGroupSection({
                   <p className="text-xs text-muted-foreground">
                     Пишется в <code className="text-[0.7rem]">OPENVPN_HOST</code> на всех узлах группы.
                   </p>
+                  {openvpnDomainError ? (
+                    <p className="text-xs text-destructive" role="alert">
+                      {openvpnDomainError}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="grid gap-1.5">
-                  <Label htmlFor="sync-domain-wg">Домен WireGuard / AmneziaWG</Label>
+                  <Label htmlFor="sync-domain-wg">Домен {protocolLabel('wireguard')}</Label>
                   <Input
                     id="sync-domain-wg"
                     value={sharedDomainWireguard}
@@ -1058,17 +1221,22 @@ export default function NodeSyncGroupSection({
                     Пишется в <code className="text-[0.7rem]">WIREGUARD_HOST</code>. Пусто — тот же, что
                     OpenVPN (как один общий домен).
                   </p>
+                  {wireguardDomainError ? (
+                    <p className="text-xs text-destructive" role="alert">
+                      {wireguardDomainError}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="grid gap-1.5">
                   <Label>{HA_PRIMARY}</Label>
-                  <Select value={primaryId} onValueChange={setPrimaryId}>
+                  <Select value={primaryId} onValueChange={handlePrimaryChange}>
                     <SelectTrigger>
                       <SelectValue placeholder="Главный узел" />
                     </SelectTrigger>
                     <SelectContent>
-                      {onlineNodes.map((node) => (
+                      {primaryOptions.map((node) => (
                         <SelectItem key={node.id} value={String(node.id)}>
-                          {node.name}
+                          {nodeOptionLabel(node)}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -1077,24 +1245,25 @@ export default function NodeSyncGroupSection({
                 <div className="grid gap-1.5">
                   <Label>{HA_REPLICA} (мин. 1)</Label>
                   <div className="flex flex-wrap gap-2">
-                    {onlineNodes
-                      .filter((node) => String(node.id) !== primaryId)
-                      .map((node) => (
-                        <Button
-                          key={node.id}
-                          type="button"
-                          size="sm"
-                          variant={replicaIds.includes(node.id) ? 'default' : 'outline'}
-                          onClick={() => toggleReplica(node.id)}
-                        >
-                          {node.name}
-                        </Button>
-                      ))}
+                    {replicaOptions.map((node) => (
+                      <Button
+                        key={node.id}
+                        type="button"
+                        size="sm"
+                        variant={replicaIds.includes(node.id) ? 'default' : 'outline'}
+                        onClick={() => toggleReplica(node.id)}
+                      >
+                        {nodeOptionLabel(node)}
+                      </Button>
+                    ))}
                   </div>
                 </div>
                 <div className="grid gap-1.5">
                   <Label>Режим синхронизации</Label>
-                  <Select value={syncMode} onValueChange={setSyncMode}>
+                  <Select
+                    value={syncMode}
+                    onValueChange={(value) => setSyncMode(value as HaSyncMode)}
+                  >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
@@ -1108,7 +1277,7 @@ export default function NodeSyncGroupSection({
                       Изменения на реплике только по кнопке «Синхронизировать».
                     </p>
                   ) : syncMode === 'auto' ? (
-                    <AutoSyncModeDescription key={String(dialogOpen)} compact />
+                    <AutoSyncModeDescription key={String(dialogOpen)} />
                   ) : null}
                 </div>
                 {!editing ? (
@@ -1137,7 +1306,7 @@ export default function NodeSyncGroupSection({
               <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
                 Отмена
               </Button>
-              <Button type="submit" disabled={submitting}>
+              <Button type="submit" disabled={submitting || domainInvalid}>
                 {submitting ? <Loader2 size={14} className="animate-spin" /> : null}
                 {editing ? 'Сохранить' : 'Создать'}
               </Button>
@@ -1254,7 +1423,7 @@ export default function NodeSyncGroupSection({
                   OpenVPN: <code>{dnsTarget.shared_domain}</code>
                 </p>
                 <p className="mb-1">
-                  WireGuard/AmneziaWG: <code>{effectiveHaWireguardDomain(dnsTarget)}</code>
+                  {protocolLabel('wireguard')}: <code>{effectiveHaWireguardDomain(dnsTarget)}</code>
                 </p>
                 На <strong>каждый</strong> домен создайте A-запись на каждый IP выше. Для
                 автоматического переключения используйте DNS с проверкой доступности (failover).
@@ -1287,6 +1456,9 @@ export default function NodeSyncGroupSection({
         open={verifyDialogOpen}
         onOpenChange={setVerifyDialogOpen}
         result={verifyDialogView}
+        onRetrySettings={() => {
+          if (verifyDialogGroup) void handleRetrySettings(verifyDialogGroup)
+        }}
       />
 
       <ConfirmDialog

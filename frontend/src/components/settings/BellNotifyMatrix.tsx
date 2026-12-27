@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Bell, RefreshCw } from 'lucide-react'
+import SettingsAlert from '@/components/settings/SettingsAlert'
+import {
+  SettingsCard as Card,
+  SettingsCardContent as CardContent,
+  SettingsCardDescription as CardDescription,
+  SettingsCardHeader as CardHeader,
+  SettingsCardTitle as CardTitle,
+} from '@/components/settings/SettingsCard'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import { CATEGORY_ICON, CATEGORY_LABEL } from '@/components/notifications/labels'
+import { useNotificationCenter } from '@/context/NotificationCenterContext'
+import { useNotifications } from '@/context/NotificationContext'
+import { useHaReplicaReadonly } from '@/hooks/useHaReplicaReadonly'
 import {
   fetchBellNotifyAdmins,
   saveBellNotifyAdmin,
@@ -13,9 +23,17 @@ import {
 
 const CATEGORIES: NotificationCategory[] = ['requests', 'security', 'nodes', 'services', 'tasks']
 
+const CATEGORY_TITLE: Record<NotificationCategory, string> = {
+  ...CATEGORY_LABEL,
+  nodes: 'Узлы',
+}
+
 const GRID_COLS = 'grid-cols-[minmax(7rem,1.2fr)_repeat(5,minmax(5.5rem,1fr))]'
 
 export default function BellNotifyMatrix() {
+  const { success, error: notifyError } = useNotifications()
+  const { refetchAll } = useNotificationCenter()
+  const readonly = useHaReplicaReadonly()
   const [admins, setAdmins] = useState<BellNotifyAdmin[]>([])
   const [loading, setLoading] = useState(true)
   const [savingId, setSavingId] = useState<number | null>(null)
@@ -38,7 +56,7 @@ export default function BellNotifyMatrix() {
   }, [load])
 
   const toggle = async (admin: BellNotifyAdmin, key: NotificationCategory, value: boolean) => {
-    if (savingId !== null) return
+    if (readonly || savingId !== null) return
     const previous = admin.categories
     const next = { ...previous, [key]: value }
     setSavingId(admin.user_id)
@@ -49,13 +67,17 @@ export default function BellNotifyMatrix() {
     try {
       const saved = await saveBellNotifyAdmin(admin.user_id, next)
       setAdmins((prev) => prev.map((item) => (item.user_id === saved.user_id ? saved : item)))
+      success('Подписка сохранена')
+      void refetchAll()
     } catch {
       setAdmins((prev) =>
         prev.map((item) =>
           item.user_id === admin.user_id ? { ...item, categories: previous } : item,
         ),
       )
-      setError(`Не удалось сохранить: ${admin.username}`)
+      const message = `Не удалось сохранить: ${admin.username}`
+      setError(message)
+      notifyError(message)
     } finally {
       setSavingId(null)
     }
@@ -64,9 +86,9 @@ export default function BellNotifyMatrix() {
   const renderSwitch = (admin: BellNotifyAdmin, key: NotificationCategory) => (
     <Switch
       checked={admin.categories[key]}
-      disabled={savingId !== null}
+      disabled={readonly || savingId !== null}
       onCheckedChange={(checked) => void toggle(admin, key, checked)}
-      aria-label={`${admin.username}: ${CATEGORY_LABEL[key]}`}
+      aria-label={`${admin.username}: ${CATEGORY_TITLE[key]}`}
     />
   )
 
@@ -74,20 +96,22 @@ export default function BellNotifyMatrix() {
     <Card>
       <CardHeader>
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Bell size={18} />
-              Уведомления в панели
-            </CardTitle>
-            <CardDescription className="mt-1.5">
-              Кто из админов видит категорию в колокольчике и ленте «Уведомления». На Telegram не
-              влияет.
-            </CardDescription>
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <Bell size={18} aria-hidden />
+            </span>
+            <div className="min-w-0">
+              <CardTitle>Матрица подписок</CardTitle>
+              <CardDescription className="mt-1">
+                Кто из админов видит категорию в колокольчике и ленте «Уведомления». На Telegram не
+                влияет.
+              </CardDescription>
+            </div>
           </div>
           <Button
-            variant="ghost"
+            variant="outline"
             size="sm"
-            className="gap-1.5 text-muted-foreground"
+            className="gap-1.5"
             onClick={() => void load()}
             disabled={loading || savingId !== null}
           >
@@ -97,24 +121,31 @@ export default function BellNotifyMatrix() {
         </div>
       </CardHeader>
       <CardContent>
-        {error && <p className="mb-3 text-xs text-destructive">{error}</p>}
+        {error && (
+          <SettingsAlert variant="danger" className="mb-3">
+            {error}
+          </SettingsAlert>
+        )}
         {loading ? (
           <p className="py-6 text-sm text-muted-foreground">Загрузка…</p>
         ) : admins.length === 0 ? (
           <p className="py-6 text-sm text-muted-foreground">Админов нет.</p>
         ) : (
           <>
-            <div className="hidden md:block">
+            <div className="hidden overflow-hidden rounded-lg border border-border/70 md:block">
               <div
-                className={`grid ${GRID_COLS} items-center gap-2 border-b border-border/60 pb-2 text-[11px] uppercase tracking-wide text-muted-foreground`}
+                className={`grid ${GRID_COLS} items-center gap-2 border-b border-border/70 bg-muted/30 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground`}
               >
                 <span>Админ</span>
                 {CATEGORIES.map((key) => {
                   const Icon = CATEGORY_ICON[key]
                   return (
-                    <span key={key} className="flex items-center justify-center gap-1.5">
-                      <Icon size={12} />
-                      {CATEGORY_LABEL[key]}
+                    <span
+                      key={key}
+                      className="flex items-center justify-center gap-1.5 text-center leading-tight"
+                    >
+                      <Icon size={12} className="shrink-0" />
+                      {CATEGORY_TITLE[key]}
                     </span>
                   )
                 })}
@@ -122,7 +153,7 @@ export default function BellNotifyMatrix() {
               {admins.map((admin) => (
                 <div
                   key={admin.user_id}
-                  className={`grid ${GRID_COLS} items-center gap-2 border-b border-border/40 py-2.5 last:border-0 hover:bg-muted/30`}
+                  className={`grid ${GRID_COLS} items-center gap-2 border-b border-border/40 px-3 py-2.5 transition-colors last:border-0 hover:bg-muted/30`}
                 >
                   <span className="truncate text-sm font-medium">{admin.username}</span>
                   {CATEGORIES.map((key) => (
@@ -134,21 +165,27 @@ export default function BellNotifyMatrix() {
               ))}
             </div>
 
-            <div className="flex flex-col gap-3 md:hidden">
+            <div className="flex flex-col gap-2.5 md:hidden">
               {admins.map((admin) => (
-                <div key={admin.user_id} className="rounded-xl border border-border/60 p-3">
+                <div
+                  key={admin.user_id}
+                  className="rounded-lg border border-border/70 bg-card/40 p-3"
+                >
                   <p className="mb-2 text-sm font-medium">{admin.username}</p>
                   <div className="flex flex-col gap-2">
                     {CATEGORIES.map((key) => {
                       const Icon = CATEGORY_ICON[key]
                       return (
-                        <label key={key} className="flex items-center justify-between gap-3 text-xs">
+                        <div
+                          key={key}
+                          className="flex items-center justify-between gap-3 rounded-lg border border-border/50 px-2.5 py-1.5 text-xs"
+                        >
                           <span className="flex items-center gap-1.5 text-muted-foreground">
-                            <Icon size={12} />
-                            {CATEGORY_LABEL[key]}
+                            <Icon size={12} className="shrink-0" />
+                            {CATEGORY_TITLE[key]}
                           </span>
                           {renderSwitch(admin, key)}
-                        </label>
+                        </div>
                       )
                     })}
                   </div>

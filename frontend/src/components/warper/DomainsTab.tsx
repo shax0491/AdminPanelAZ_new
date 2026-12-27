@@ -7,7 +7,7 @@ import {
   setWarperDomainList,
 } from '@/api/client'
 import StatusPanel from '@/components/noc/StatusPanel'
-import EmptyState from '@/components/ui/EmptyState'
+import LoadError from '@/components/shared/LoadError'
 import Spinner from '@/components/ui/Spinner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -17,8 +17,14 @@ import { useNode } from '@/context/NodeContext'
 import { useNotifications } from '@/context/NotificationContext'
 import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { runLatest } from '@/lib/latestRequest'
+import {
+  resolveWarperDomainsSeedText,
+  warperDomainsPayloadMatchesState,
+  warperDomainsSeedKey,
+  withSavedWarperDomainsText,
+} from '@/lib/warperDomainsSeed'
 import type { WarperDomainsResponse, WarperHealthResponse } from '@/types'
-import { buildUserDomainsTextFromItems, countActiveTextLines, isWarperDisabled } from './utils'
+import { countActiveTextLines, isWarperDisabled } from './utils'
 
 const BUILTIN_LISTS = {
   gemini: { title: 'Google Gemini', description: 'Домены сервисов Gemini' },
@@ -32,30 +38,49 @@ interface DomainsTabProps {
    * `undefined` = parent still loading (wait); `null` = parent finished without data (fetch here).
    */
   initialDomains?: WarperDomainsResponse | null
+  /** HA replica: домены только для просмотра. */
+  readonly?: boolean
   onDomainsChange?: (count: number) => void
+  onDomainsPayload?: (payload: WarperDomainsResponse) => void
 }
 
-export default function DomainsTab({ health, initialDomains, onDomainsChange }: DomainsTabProps) {
+export default function DomainsTab({
+  health,
+  initialDomains,
+  readonly = false,
+  onDomainsChange,
+  onDomainsPayload,
+}: DomainsTabProps) {
   const { activeNode } = useNode()
   const { success, error: notifyError } = useNotifications()
-  const disabled = isWarperDisabled(health)
+  const disabled = isWarperDisabled(health) || readonly
 
   const [savedText, setSavedText] = useState('')
   const [draftText, setDraftText] = useState('')
+  /** Список узла получен: до этого поле нельзя править — «Сохранить» заменил бы весь список. */
+  const [loaded, setLoaded] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [listBusy, setListBusy] = useState<string | null>(null)
   const [listStatus, setListStatus] = useState({ gemini: false, chatgpt: false })
   const appliedInitialKeyRef = useRef<string | null>(null)
+  const payloadRef = useRef<WarperDomainsResponse | null>(null)
+  const draftTextRef = useRef('')
+  const savedTextRef = useRef('')
   const requests = useLatestRequest(activeNode?.id ?? null)
   const saveRequests = useLatestRequest(activeNode?.id ?? null)
 
+  draftTextRef.current = draftText
+  savedTextRef.current = savedText
+
   useEffect(() => {
+    setLoaded(false)
     setSavedText('')
     setDraftText('')
     setLoadError(null)
     setLoading(true)
+    payloadRef.current = null
   }, [activeNode?.id])
 
   const dirty = draftText !== savedText
@@ -63,18 +88,21 @@ export default function DomainsTab({ health, initialDomains, onDomainsChange }: 
 
   const applyPayload = useCallback(
     (listsData: WarperDomainsResponse) => {
-      const content =
-        listsData.user_text?.trim() ||
-        buildUserDomainsTextFromItems(listsData.domains ?? [])
+      const content = resolveWarperDomainsSeedText(listsData)
+      // A refresh (parent or list toggle) must never overwrite text the admin is editing.
+      const hasDraft = draftTextRef.current !== savedTextRef.current
+      payloadRef.current = listsData
       setSavedText(content)
-      setDraftText(content)
+      if (!hasDraft) setDraftText(content)
+      setLoaded(true)
       setListStatus({
         gemini: listsData.lists?.gemini ?? false,
         chatgpt: listsData.lists?.chatgpt ?? false,
       })
-      onDomainsChange?.(countActiveTextLines(content))
+      onDomainsPayload?.(listsData)
+      onDomainsChange?.(countActiveTextLines(hasDraft ? draftTextRef.current : content))
     },
-    [onDomainsChange],
+    [onDomainsChange, onDomainsPayload],
   )
 
   const load = useCallback(async () => {
@@ -109,11 +137,23 @@ export default function DomainsTab({ health, initialDomains, onDomainsChange }: 
       return
     }
 
-    const seedKey = `${activeNode?.id ?? 'local'}:${initialDomains ? 'seeded' : 'fetch'}`
+    const seedKey = warperDomainsSeedKey(activeNode?.id, initialDomains)
     if (appliedInitialKeyRef.current === seedKey) return
     appliedInitialKeyRef.current = seedKey
 
     if (initialDomains) {
+      if (
+        warperDomainsPayloadMatchesState(initialDomains, {
+          savedText: savedTextRef.current,
+          draftText: draftTextRef.current,
+          lists: listStatus,
+        })
+      ) {
+        setLoaded(true)
+        setLoadError(null)
+        setLoading(false)
+        return
+      }
       requests.begin()
       applyPayload(initialDomains)
       setLoadError(null)
@@ -122,7 +162,7 @@ export default function DomainsTab({ health, initialDomains, onDomainsChange }: 
     }
 
     void load()
-  }, [activeNode?.id, applyPayload, health?.installed, initialDomains, load, requests])
+  }, [activeNode?.id, applyPayload, health?.installed, initialDomains, listStatus, load, requests])
 
   async function handleSave() {
     if (!dirty) return
@@ -134,6 +174,9 @@ export default function DomainsTab({ health, initialDomains, onDomainsChange }: 
       success(result.message ?? 'Домены сохранены')
       if (!isCurrent()) return
       setSavedText(savedDraft)
+      const nextPayload = withSavedWarperDomainsText(payloadRef.current, savedDraft, listStatus)
+      payloadRef.current = nextPayload
+      onDomainsPayload?.(nextPayload)
       onDomainsChange?.(countActiveTextLines(savedDraft))
     } catch (err) {
       notifyError(err instanceof Error ? err.message : 'Не удалось сохранить домены')
@@ -180,7 +223,9 @@ export default function DomainsTab({ health, initialDomains, onDomainsChange }: 
 
   return (
     <div className="space-y-4">
-      {loadError && <EmptyState title="Ошибка загрузки" description={loadError} />}
+      {loadError && (
+        <LoadError title="Не удалось загрузить домены" message={loadError} onRetry={() => void load()} />
+      )}
 
       <StatusPanel title="Встроенные списки" icon={Bot}>
         <p className="mb-3 text-sm text-muted-foreground">
@@ -246,14 +291,14 @@ export default function DomainsTab({ health, initialDomains, onDomainsChange }: 
         <Textarea
           value={draftText}
           onChange={(e) => setDraftText(e.target.value)}
-          disabled={disabled || saving}
+          disabled={disabled || saving || !loaded}
           spellCheck={false}
           className="min-h-[20rem] resize-y font-mono text-xs leading-relaxed"
           placeholder={'# Пользовательские домены:\nexample.com\n*.cdn.example.com'}
         />
 
         <div className="mt-4 flex flex-wrap gap-2">
-          <Button disabled={disabled || saving || !dirty} onClick={() => void handleSave()}>
+          <Button disabled={disabled || saving || !loaded || !dirty} onClick={() => void handleSave()}>
             <Save className="mr-1.5 h-4 w-4" />
             {saving ? 'Сохранение…' : 'Сохранить'}
           </Button>

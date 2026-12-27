@@ -10,7 +10,7 @@ import {
   StickyNote,
   UserCog,
 } from 'lucide-react'
-import { formatDate } from '@/lib/datetime'
+import { formatDate, parseTimestamp } from '@/lib/datetime'
 import { formatBytes } from '@/lib/trafficFormat'
 import type { UserUpdatePayload, UserProvisioningCard, UserProvisionSummary } from '@/types'
 import { Badge } from '@/components/ui/badge'
@@ -33,9 +33,15 @@ const UserHistorySection = lazy(() => import('./UserHistorySection'))
 
 interface UserCardProps {
   card: UserProvisioningCard
-  onSave: (id: number, data: Partial<UserUpdatePayload>, message?: string) => void
-  onDelete: (user: UserProvisionSummary) => void
+  onSave: (
+    id: number,
+    data: Partial<UserUpdatePayload>,
+    message?: string,
+  ) => boolean | void | Promise<boolean | void>
+  onDelete: (user: UserProvisionSummary, options?: { deleteConfigs?: boolean }) => void
   onRefresh: () => void
+  /** Есть несохранённые изменения плана: закрытие карточки должно предупредить. */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 type BadgeVariant = 'default' | 'secondary' | 'destructive' | 'outline' | 'success' | 'warning'
@@ -47,7 +53,7 @@ const STATE_LABEL: Record<string, { label: string; variant: BadgeVariant }> = {
   ok: { label: 'Готово', variant: 'success' },
 }
 
-export default function UserCard({ card, onSave, onDelete, onRefresh }: UserCardProps) {
+export default function UserCard({ card, onSave, onDelete, onRefresh, onDirtyChange }: UserCardProps) {
   const { user } = card
   const rootRef = useRef<HTMLDivElement>(null)
   const { isEnabled } = useFeatureModules()
@@ -56,6 +62,10 @@ export default function UserCard({ card, onSave, onDelete, onRefresh }: UserCard
   const rightsVisible = user.role === 'user'
   const [chatUnread, setChatUnread] = useState(0)
   const [planDirty, setPlanDirty] = useState(false)
+  useEffect(() => {
+    onDirtyChange?.(planDirty)
+    return () => onDirtyChange?.(false)
+  }, [planDirty, onDirtyChange])
   const [searchParams, setSearchParams] = useSearchParams()
 
   const allowedTabs = useMemo(() => {
@@ -87,6 +97,12 @@ export default function UserCard({ card, onSave, onDelete, onRefresh }: UserCard
     }
   }, [chatEnabled, user.id])
 
+  // Вкладка прав остаётся смонтированной после первого открытия: иначе ввод теряется при переключении.
+  const [rightsVisited, setRightsVisited] = useState(false)
+  useEffect(() => {
+    if (activeTab === 'rights') setRightsVisited(true)
+  }, [activeTab])
+
   const handleTabChange = (value: string) => {
     setActiveTab(value)
     setSearchParams(
@@ -101,10 +117,16 @@ export default function UserCard({ card, onSave, onDelete, onRefresh }: UserCard
     rootRef.current?.parentElement?.scrollTo({ top: 0 })
   }
 
-  const stateMeta = STATE_LABEL[user.provision_state ?? 'unmanaged']
+  const activeTask =
+    card.last_task?.status === 'queued' || card.last_task?.status === 'running'
+  const stateKey =
+    user.provision_state === 'pending' && !activeTask
+      ? 'partial'
+      : (user.provision_state ?? 'unmanaged')
+  const stateMeta = STATE_LABEL[stateKey]
 
   const now = new Date()
-  const accessUntil = user.access_until ? new Date(user.access_until) : null
+  const accessUntil = parseTimestamp(user.access_until)
   const accessExpired = accessUntil != null && accessUntil.getTime() < now.getTime()
   const accessExpiring =
     accessUntil != null && !accessExpired && accessUntil.getTime() <= now.getTime() + 7 * 86400000
@@ -229,16 +251,20 @@ export default function UserCard({ card, onSave, onDelete, onRefresh }: UserCard
           <UserMetric
             icon={KeyRound}
             label="Конфиги"
-            value={`${configCount}${quota != null ? ` / ${quota}` : ''}`}
-            hint={quota != null ? 'лимит имён' : 'без квоты'}
+            value={
+              quota == null
+                ? `${configCount} / общий`
+                : `${configCount} / ${quota === 0 ? '∞' : quota}`
+            }
+            hint={quota == null ? 'общий лимит панели' : quota === 0 ? 'без лимита' : 'лимит имён'}
           />
         </div>
       </div>
 
       <Tabs value={activeTab} onValueChange={handleTabChange} className="w-full">
-        <div className="sticky top-14 z-20 border-b bg-background/95 px-3 py-2 backdrop-blur sm:px-4">
+        <div className="sticky top-0 z-20 border-b bg-background/95 px-3 py-2 backdrop-blur sm:px-4">
           <div className="flex items-center gap-2">
-            <TabsList className="h-auto min-w-0 flex-1 justify-start gap-1 overflow-x-auto bg-muted/60 p-1">
+            <TabsList className="h-auto min-w-0 flex-1 flex-wrap justify-start gap-1 bg-muted/50 p-1">
               <TabsTrigger value="access" className="gap-1.5" title="Срок доступа, пауза и ключ продления">
                 <CalendarClock size={14} aria-hidden />
                 Доступ
@@ -315,7 +341,7 @@ export default function UserCard({ card, onSave, onDelete, onRefresh }: UserCard
           <TabsContent value="traffic" className="mt-0 space-y-4">
             <UserTrafficSection card={card} onRefresh={onRefresh} />
           </TabsContent>
-          <TabsContent value="configs" className="mt-0">
+          <TabsContent value="configs" forceMount className="mt-0 data-[state=inactive]:hidden">
             <UserConfigsSection
               userId={user.id}
               card={card}
@@ -324,11 +350,15 @@ export default function UserCard({ card, onSave, onDelete, onRefresh }: UserCard
             />
           </TabsContent>
           {rightsVisible && (
-            <TabsContent value="rights" className="mt-0">
+            <TabsContent
+              value="rights"
+              forceMount={rightsVisited || undefined}
+              className="mt-0 data-[state=inactive]:hidden"
+            >
               <UserRightsSection user={user} onRefresh={onRefresh} />
             </TabsContent>
           )}
-          <TabsContent value="account" className="mt-0">
+          <TabsContent value="account" forceMount className="mt-0 data-[state=inactive]:hidden">
             <UserAccountSection user={user} onSave={onSave} onDelete={onDelete} />
           </TabsContent>
           <TabsContent value="history" className="mt-0">

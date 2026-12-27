@@ -14,7 +14,8 @@ interface PageSectionHeaderProps {
   /** GitHub docs URL — shows «Инструкция» next to actions. */
   docsHref?: string
   docsLabel?: string
-  className?: string
+  /** Wrap the header in the standard gradient hero card (off inside a custom card). */
+  card?: boolean
   iconClassName?: string
 }
 
@@ -30,19 +31,16 @@ export default function PageSectionHeader({
   actions,
   docsHref,
   docsLabel,
-  className,
+  card = true,
   iconClassName,
 }: PageSectionHeaderProps) {
   const docsControl = docsHref ? (
     <DocsLink href={docsHref} label={docsLabel} variant="button" />
   ) : null
 
-  return (
+  const content = (
     <div
-      className={cn(
-        'flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between',
-        className,
-      )}
+      className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between"
     >
       <div className="flex items-start gap-3">
         <div
@@ -55,7 +53,7 @@ export default function PageSectionHeader({
         </div>
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-2xl font-bold tracking-tight">{title}</h2>
+            <h1 className="text-2xl font-bold tracking-tight">{title}</h1>
             {titleAddon}
           </div>
           {description ? <div className="text-sm text-muted-foreground">{description}</div> : null}
@@ -63,10 +61,20 @@ export default function PageSectionHeader({
       </div>
       {actions || docsControl ? (
         <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
-          {docsControl}
           {actions}
+          {/* Рабочие контролы выше справки; в колонке ссылка не растягивается на всю ширину. */}
+          {docsControl ? <div className="self-start sm:self-auto">{docsControl}</div> : null}
         </div>
       ) : null}
+    </div>
+  )
+
+  if (!card) return content
+
+  return (
+    <div className="relative overflow-hidden rounded-2xl border border-border/80 bg-gradient-to-br from-primary/5 via-card to-card p-5 shadow-sm">
+      <div className="pointer-events-none absolute -right-10 -top-10 h-40 w-40 rounded-full bg-primary/10 blur-3xl" />
+      <div className="relative">{content}</div>
     </div>
   )
 }

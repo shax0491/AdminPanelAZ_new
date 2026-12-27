@@ -9,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Server,
   ServerCrash,
   Sparkles,
   Timer,
@@ -28,18 +29,29 @@ import {
   updateRetentionSettings,
 } from '@/api/client'
 import { purgeChatAttachments } from '@/api/maintenance'
-import { getVpnServiceLabel } from '@/components/settings/settingsLabels'
-import { SettingsCollapsible, SettingsMetaLine, SettingsToolbar } from '@/components/settings/SettingsChrome'
 import SettingsAlert from '@/components/settings/SettingsAlert'
+import LoadError from '@/components/shared/LoadError'
+import { getVpnServiceLabel } from '@/components/settings/settingsLabels'
+import {
+  SettingsCollapsible,
+  SettingsDangerZone,
+  SettingsStatCard,
+} from '@/components/settings/SettingsChrome'
+import {
+  SettingsCard as Card,
+  SettingsCardContent as CardContent,
+  SettingsCardDescription as CardDescription,
+  SettingsCardHeader as CardHeader,
+  SettingsCardTitle as CardTitle,
+} from '@/components/settings/SettingsCard'
+import ToggleRow from '@/components/settings/ToggleRow'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
 import { NodeStatusBadge } from '@/components/NodeSelector'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
-import { Switch } from '@/components/ui/switch'
 import { useNotifications } from '@/context/NotificationContext'
 import { useNode } from '@/context/NodeContext'
 import { useProgress } from '@/context/ProgressContext'
@@ -59,48 +71,34 @@ const SERVICES = [
 ] as const
 
 const RETENTION_PRESETS = [
-  { id: 'compact', label: 'Экономия (трафик 14д)', traffic: 14, logs: 14, metrics: 7 },
-  { id: 'balanced', label: 'Стандарт (трафик 30д)', traffic: 30, logs: 30, metrics: 14 },
-  { id: 'long', label: 'Долго (трафик 90д)', traffic: 90, logs: 90, metrics: 30 },
+  { id: 'compact', label: 'Экономия (трафик 14д)', traffic: 14, sessions: 14, logs: 14, metrics: 7 },
+  { id: 'balanced', label: 'Стандарт (трафик 30д)', traffic: 30, sessions: 30, logs: 30, metrics: 14 },
+  { id: 'long', label: 'Долго (трафик 90д)', traffic: 90, sessions: 90, logs: 90, metrics: 30 },
 ] as const
 
 const INTERVAL_PRESETS = [6, 12, 24] as const
 
-interface MaintenanceTabProps {
-  settings: AppSettings | null
+export function validateRetention(snapshot: RetentionSettings): string | null {
+  if (!Number.isInteger(snapshot.interval_hours) || snapshot.interval_hours < 1 || snapshot.interval_hours > 168) {
+    return 'Интервал проверки: от 1 до 168 часов'
+  }
+  const dayFields: Array<[number, string]> = [
+    [snapshot.traffic_sample_retention_days, 'Трафик'],
+    [snapshot.traffic_session_retention_days, 'Сессии VPN'],
+    [snapshot.action_log_retention_days, 'Журнал действий'],
+    [snapshot.resource_metrics_retention_days, 'Метрики узлов'],
+    [snapshot.panel_resource_metrics_retention_days, 'Метрики панели'],
+  ]
+  for (const [days, label] of dayFields) {
+    if (!Number.isInteger(days) || days < 1 || days > 3650) {
+      return `«${label}»: от 1 до 3650 дней`
+    }
+  }
+  return null
 }
 
-function ToggleRow({
-  id,
-  label,
-  description,
-  checked,
-  disabled,
-  onCheckedChange,
-}: {
-  id: string
-  label: string
-  description?: string
-  checked: boolean
-  disabled?: boolean
-  onCheckedChange: (checked: boolean) => void
-}) {
-  return (
-    <div
-      className={cn(
-        'flex items-start justify-between gap-4 rounded-xl border bg-card/50 p-4 transition-colors',
-        disabled && 'opacity-60',
-      )}
-    >
-      <div className="min-w-0 space-y-1">
-        <Label htmlFor={id} className={cn('font-medium', !disabled && 'cursor-pointer')}>
-          {label}
-        </Label>
-        {description && <p className="text-xs leading-relaxed text-muted-foreground">{description}</p>}
-      </div>
-      <Switch id={id} checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
-    </div>
-  )
+interface MaintenanceTabProps {
+  settings: AppSettings | null
 }
 
 function ActionRow({
@@ -168,13 +166,16 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
   const [service, setService] = useState<string>(SERVICES[0])
   const [busy, setBusy] = useState<string | null>(null)
   const [nodes, setNodes] = useState<Node[]>([])
+  const [nodesError, setNodesError] = useState(false)
   const [rebootNodeId, setRebootNodeId] = useState<number | null>(null)
-  const [pendingReboot, setPendingReboot] = useState<ServerRebootPendingItem | null>(null)
-  const [rebootCountdownSec, setRebootCountdownSec] = useState(0)
-  const [rebootCancelling, setRebootCancelling] = useState(false)
+  const [pendingReboots, setPendingReboots] = useState<ServerRebootPendingItem[]>([])
+  const [pendingRebootsError, setPendingRebootsError] = useState<string | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [rebootCancelling, setRebootCancelling] = useState<string | null>(null)
   const [rebootScheduling, setRebootScheduling] = useState(false)
   const [retention, setRetention] = useState<RetentionSettings | null>(null)
   const [purgingPhotos, setPurgingPhotos] = useState(false)
+  const [retentionError, setRetentionError] = useState(false)
   const [retentionSaving, setRetentionSaving] = useState(false)
   const [geoIpStatus, setGeoIpStatus] = useState<GeoIpStatus | null>(null)
   const [geoIpLoading, setGeoIpLoading] = useState(false)
@@ -191,78 +192,75 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
     }
   }, [])
 
-  useEffect(() => {
+  const loadRetention = useCallback(() => {
+    setRetentionError(false)
     void getRetentionSettings()
-      .then(setRetention)
-      .catch(() => setRetention(null))
-    void loadGeoIpStatus()
-  }, [loadGeoIpStatus])
+      .then((snapshot) => {
+        setRetention(snapshot)
+      })
+      .catch(() => setRetentionError(true))
+  }, [])
 
   useEffect(() => {
+    loadRetention()
+    void loadGeoIpStatus()
+  }, [loadRetention, loadGeoIpStatus])
+
+  const loadNodes = useCallback(() => {
+    setNodesError(false)
     void getNodes()
       .then((list) => {
         setNodes(list.filter((n) => (n.node_kind || 'vpn') === 'vpn'))
       })
-      .catch(() => setNodes([]))
+      .catch(() => {
+        setNodes([])
+        setNodesError(true)
+      })
   }, [])
+
+  useEffect(() => {
+    loadNodes()
+  }, [loadNodes])
 
   useEffect(() => {
     if (rebootNodeId != null || !activeNode) return
     setRebootNodeId(activeNode.id)
   }, [activeNode, rebootNodeId])
 
-  useEffect(() => {
+  const pollPendingReboot = useCallback(() => {
     void getPendingServerReboots()
       .then((resp) => {
-        if (resp.items.length > 0) setPendingReboot(resp.items[0])
+        setPendingReboots(resp.items)
+        setPendingRebootsError(null)
       })
-      .catch(() => {})
+      .catch((err) => {
+        setPendingRebootsError(
+          err instanceof ApiError ? err.message : 'Не удалось проверить запланированные перезагрузки',
+        )
+      })
   }, [])
 
-  useIntervalWhenVisible(
-    () => {
-      void getPendingServerReboots()
-        .then((resp) => {
-          const item = resp.items.find((i) => i.reboot_id === pendingReboot?.reboot_id)
-          setPendingReboot(item ?? null)
-        })
-        .catch(() => {})
-    },
-    1000,
-    {
-      enabled: Boolean(pendingReboot),
-      runOnMount: true,
-      restartKey: pendingReboot?.reboot_id ?? null,
-      onBecomeVisible: () => {
-        void getPendingServerReboots()
-          .then((resp) => {
-            const item = resp.items.find((i) => i.reboot_id === pendingReboot?.reboot_id)
-            setPendingReboot(item ?? null)
-          })
-          .catch(() => {})
-      },
-    },
-  )
+  useEffect(() => {
+    pollPendingReboot()
+  }, [pollPendingReboot])
+
+  useIntervalWhenVisible(pollPendingReboot, pendingReboots.length > 0 ? 3000 : 15000, {
+    enabled: true,
+    onBecomeVisible: pollPendingReboot,
+  })
 
   useEffect(() => {
-    if (!pendingReboot) {
-      setRebootCountdownSec(0)
-      return
-    }
-    const tick = () => {
-      const sec = Math.max(
-        0,
-        Math.ceil((new Date(pendingReboot.execute_at).getTime() - Date.now()) / 1000),
-      )
-      setRebootCountdownSec(sec)
-    }
-    tick()
-    const id = window.setInterval(tick, 1000)
+    if (pendingReboots.length === 0) return
+    setNowMs(Date.now())
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
     return () => window.clearInterval(id)
-  }, [pendingReboot])
+  }, [pendingReboots.length])
 
-  const vpnNodes = nodes
-  const selectedRebootNode = vpnNodes.find((n) => n.id === rebootNodeId) ?? null
+  const rebootCountdown = (reboot: ServerRebootPendingItem) =>
+    Math.max(0, Math.ceil((new Date(reboot.execute_at).getTime() - nowMs) / 1000))
+
+  const pendingNodeIds = new Set(pendingReboots.map((reboot) => reboot.node_id))
+  const selectedRebootNode = nodes.find((n) => n.id === rebootNodeId) ?? null
 
   const handlePurgeChatPhotos = () => {
     confirm({
@@ -286,7 +284,7 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
   }
 
   const handleScheduleReboot = () => {
-    if (rebootNodeId == null || pendingReboot) return
+    if (rebootNodeId == null || pendingNodeIds.has(rebootNodeId)) return
     const nodeName = selectedRebootNode?.name ?? String(rebootNodeId)
     confirm({
       title: 'Перезагрузить ОС сервера?',
@@ -309,7 +307,10 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
         setRebootScheduling(true)
         try {
           const resp = await scheduleServerReboot(rebootNodeId, 'REBOOT')
-          setPendingReboot(resp)
+          setPendingReboots((prev) => [
+            ...prev.filter((item) => item.reboot_id !== resp.reboot_id),
+            resp,
+          ])
           success(resp.message || 'Перезагрузка ОС запланирована')
         } catch (err) {
           notifyError(err instanceof ApiError ? err.message : 'Не удалось запланировать перезагрузку')
@@ -320,21 +321,26 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
     })
   }
 
-  const handleCancelReboot = async () => {
-    if (!pendingReboot || rebootCancelling) return
-    setRebootCancelling(true)
+  const handleCancelReboot = async (reboot: ServerRebootPendingItem) => {
+    if (rebootCancelling) return
+    setRebootCancelling(reboot.reboot_id)
     try {
-      await cancelServerReboot(pendingReboot.reboot_id)
-      setPendingReboot(null)
+      await cancelServerReboot(reboot.reboot_id)
+      setPendingReboots((prev) => prev.filter((item) => item.reboot_id !== reboot.reboot_id))
       success('Перезагрузка ОС отменена')
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Не удалось отменить перезагрузку')
     } finally {
-      setRebootCancelling(false)
+      setRebootCancelling(null)
     }
   }
 
   const saveRetention = async (snapshot: RetentionSettings) => {
+    const invalid = validateRetention(snapshot)
+    if (invalid) {
+      notifyError(invalid)
+      return
+    }
     setRetentionSaving(true)
     try {
       const updated = await updateRetentionSettings(snapshot)
@@ -347,11 +353,18 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
     }
   }
 
-  const saveRetentionPatch = (patch: Partial<RetentionSettings>) => {
-    if (!retention) return
-    const next = { ...retention, ...patch }
-    setRetention(next)
-    void saveRetention(next)
+  /** Переключатель сохраняет только себя: набранные, но не сохранённые сроки остаются в форме. */
+  const toggleRetention = async (enabled: boolean) => {
+    setRetentionSaving(true)
+    try {
+      const updated = await updateRetentionSettings({ enabled })
+      setRetention((prev) => (prev ? { ...prev, enabled: updated.enabled } : updated))
+      success('Настройки очистки сохранены')
+    } catch (err) {
+      notifyError(err instanceof ApiError ? err.message : 'Не удалось сохранить настройки очистки')
+    } finally {
+      setRetentionSaving(false)
+    }
   }
 
   const applyRetentionPreset = (preset: (typeof RETENTION_PRESETS)[number]) => {
@@ -359,6 +372,7 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
     setRetention({
       ...retention,
       traffic_sample_retention_days: preset.traffic,
+      traffic_session_retention_days: preset.sessions,
       action_log_retention_days: preset.logs,
       resource_metrics_retention_days: preset.metrics,
     })
@@ -376,6 +390,27 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
     }
   }
 
+  const handleRestartService = () => {
+    confirm({
+      title: 'Перезапустить службу?',
+      description: (
+        <>
+          Служба <strong>{getVpnServiceLabel(service)}</strong> будет перезапущена.
+        </>
+      ),
+      alert: {
+        variant: 'danger',
+        title: 'Клиенты будут отключены',
+        children:
+          'Все клиенты выбранной службы потеряют соединение на несколько секунд и подключатся заново.',
+      },
+      confirmLabel: 'Перезапустить',
+      destructive: true,
+      onConfirm: () =>
+        run('restart', `Перезапуск ${getVpnServiceLabel(service)}...`, () => restartService(service)),
+    })
+  }
+
   const copyPath = async (path: string) => {
     try {
       await navigator.clipboard.writeText(path)
@@ -390,6 +425,7 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
     ? RETENTION_PRESETS.find(
         (p) =>
           p.traffic === retention.traffic_sample_retention_days &&
+          p.sessions === retention.traffic_session_retention_days &&
           p.logs === retention.action_log_retention_days &&
           p.metrics === retention.resource_metrics_retention_days,
       )?.id
@@ -400,21 +436,45 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
       <ConfirmDialogHost dialogProps={dialogProps} />
       <InlineProgressBar active={retentionSaving} label="Сохранение настроек очистки..." />
 
-      <SettingsToolbar
-        title="Обслуживание"
-        meta={
-          <SettingsMetaLine
-            items={[
-              { label: 'геолокация', value: geoIpStatus ? (geoLoaded ? 'локальная база' : 'онлайн-сервис') : '…' },
-              { label: 'автоочистка', value: retention?.enabled ? 'активна' : 'выключена' },
-            ]}
-          />
-        }
-      />
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <SettingsStatCard
+          label="VPN-узлы"
+          value={nodesError ? '—' : nodes.length}
+          hint="доступны для перезагрузки ОС"
+          icon={Server}
+        />
+        <SettingsStatCard
+          label="Страна по IP"
+          value={geoIpStatus ? (geoLoaded ? 'Локально' : 'Онлайн') : '…'}
+          hint={
+            geoIpStatus
+              ? geoLoaded
+                ? 'база GeoLite2 на сервере'
+                : 'внешний сервис геолокации'
+              : 'состояние не загружено'
+          }
+          icon={MapPin}
+        />
+        <SettingsStatCard
+          label="Автоочистка"
+          value={retention ? (retention.enabled ? 'Вкл' : 'Выкл') : '…'}
+          hint={
+            retention?.enabled
+              ? `проверка каждые ${retention.interval_hours} ч`
+              : 'по расписанию не выполняется'
+          }
+          icon={Timer}
+        />
+      </div>
 
-      <Card className="shadow-sm">
+      <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">Операции с VPN</CardTitle>
+          <CardTitle className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <Sparkles size={16} aria-hidden />
+            </span>
+            Операции с VPN
+          </CardTitle>
           <CardDescription>
             Запускайте в период низкой нагрузки — клиенты могут кратковременно отключиться
           </CardDescription>
@@ -479,6 +539,13 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
         title="Хранение и карта"
         description="Автоочистка журналов, метрик и трафика; база стран для дашборда"
       >
+        {retentionError && (
+          <LoadError
+            title="Не удалось загрузить настройки очистки"
+            message="Панель не ответила. Сроки хранения на сервере не изменились."
+            onRetry={loadRetention}
+          />
+        )}
         {retention && (
           <div className="space-y-3 rounded-lg border bg-card/50 p-3">
             <ToggleRow
@@ -486,7 +553,7 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
               label="Автоочистка по расписанию"
               description="Удаление устаревших данных без ручного вмешательства"
               checked={retention.enabled}
-              onCheckedChange={(checked) => saveRetentionPatch({ enabled: checked })}
+              onCheckedChange={(checked) => void toggleRetention(checked)}
             />
 
             <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
@@ -522,7 +589,7 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
                           className={cn(
                             'rounded-lg border px-3 py-1.5 text-sm font-medium transition-all',
                             activePresetId === preset.id
-                              ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary'
+                              ? 'border-primary/40 bg-primary/5 text-primary ring-1 ring-primary/20'
                               : 'hover:border-muted-foreground/30 hover:bg-muted/50',
                           )}
                         >
@@ -546,7 +613,7 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
                           className={cn(
                             'rounded-lg border px-3 py-1.5 text-sm transition-colors',
                             retention.interval_hours === h
-                              ? 'border-primary bg-primary/10 text-primary'
+                              ? 'border-primary/40 bg-primary/5 text-primary ring-1 ring-primary/20'
                               : 'hover:bg-muted/50',
                           )}
                         >
@@ -735,10 +802,12 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
         </div>
       </SettingsCollapsible>
 
-      <Card className="border-destructive/30 shadow-sm">
+      <Card className="border-destructive/30">
         <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base text-destructive">
-            <ServerCrash size={18} />
+          <CardTitle className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
+              <ServerCrash size={16} aria-hidden />
+            </span>
             Перезапуск службы
           </CardTitle>
           <CardDescription>Только если обычное обновление не помогло</CardDescription>
@@ -749,41 +818,53 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
             <span>Все клиенты выбранной службы будут отключены на несколько секунд.</span>
           </div>
 
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <fieldset
+            className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3"
+            aria-label="Служба для перезапуска"
+          >
+            <legend className="sr-only">Служба для перезапуска</legend>
             {SERVICES.map((s) => (
               <button
                 key={s}
                 type="button"
-                onClick={() => setService(s)}
+                aria-pressed={service === s}
+                onClick={() => {
+                  setService(s)
+                }}
                 className={cn(
                   'rounded-lg border px-3 py-2.5 text-left text-sm transition-all',
                   service === s
-                    ? 'border-destructive bg-destructive/10 ring-1 ring-destructive/50'
+                    ? 'border-destructive/40 bg-destructive/[0.06] ring-1 ring-destructive/30'
                     : 'hover:border-muted-foreground/30 hover:bg-muted/40',
                 )}
               >
                 <span className="font-medium">{getVpnServiceLabel(s)}</span>
               </button>
             ))}
-          </div>
+          </fieldset>
 
           <Button
-            className="w-full"
+            className="w-full px-4"
             variant="destructive"
             size="lg"
             disabled={!!busy}
-            onClick={() => run('restart', `Перезапуск ${service}...`, () => restartService(service))}
+            onClick={handleRestartService}
           >
             <ServerCrash size={18} />
-            {busy === 'restart' ? 'Перезапуск...' : `Перезапустить: ${getVpnServiceLabel(service)}`}
+            <span className="flex min-w-0 flex-col items-start text-left leading-tight">
+              <span>{busy === 'restart' ? 'Перезапуск...' : 'Перезапустить службу'}</span>
+              <span className="text-xs font-normal opacity-90">{getVpnServiceLabel(service)}</span>
+            </span>
           </Button>
         </CardContent>
       </Card>
 
-      <Card className="border-destructive/40 shadow-sm">
+      <Card className="border-destructive/40">
         <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base text-destructive">
-            <Power size={18} />
+          <CardTitle className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
+              <Power size={16} aria-hidden />
+            </span>
             Перезагрузка сервера
           </CardTitle>
           <CardDescription>
@@ -792,52 +873,58 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {pendingReboot && (
-            <SettingsAlert variant="danger" title="Перезагрузка ОС запланирована">
+          {pendingRebootsError && (
+            <SettingsAlert variant="warning" title="Не удалось проверить запланированные перезагрузки">
+              {pendingRebootsError}
+            </SettingsAlert>
+          )}
+
+          {pendingReboots.map((reboot) => (
+            <SettingsAlert key={reboot.reboot_id} variant="danger" title="Перезагрузка ОС запланирована">
               <div className="space-y-2">
                 <p>
-                  Узел «{pendingReboot.node_name}» будет перезагружен через{' '}
-                  <strong>{rebootCountdownSec} с</strong>.
+                  Узел «{reboot.node_name}» будет перезагружен через{' '}
+                  <strong>{rebootCountdown(reboot)} с</strong>.
                 </p>
-                {pendingReboot.warning && (
-                  <p className="text-destructive">{pendingReboot.warning}</p>
-                )}
+                {reboot.warning && <p className="text-destructive">{reboot.warning}</p>}
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={rebootCancelling}
-                  onClick={() => void handleCancelReboot()}
+                  disabled={rebootCancelling !== null}
+                  onClick={() => void handleCancelReboot(reboot)}
                 >
-                  {rebootCancelling ? 'Отмена...' : 'Отменить перезагрузку'}
+                  {rebootCancelling === reboot.reboot_id ? 'Отмена...' : 'Отменить перезагрузку'}
                 </Button>
               </div>
             </SettingsAlert>
-          )}
+          ))}
 
-          <div className="flex items-start gap-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-xs text-muted-foreground">
-            <AlertTriangle size={14} className="mt-0.5 shrink-0 text-destructive" />
-            <span>
-              Сервер будет полностью перезагружен. Все службы на узле остановятся на время загрузки ОС.
-            </span>
-          </div>
-
-          {vpnNodes.length === 0 ? (
-            <p className="text-sm text-muted-foreground">VPN-узлы не найдены</p>
+          {nodesError ? (
+            <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-destructive/40 px-3 py-4 text-center text-sm">
+              <p className="text-destructive">Не удалось загрузить узлы</p>
+              <Button type="button" variant="outline" size="sm" onClick={loadNodes}>
+                Повторить
+              </Button>
+            </div>
+          ) : nodes.length === 0 ? (
+            <p className="rounded-lg border border-dashed border-border/80 px-3 py-4 text-center text-sm text-muted-foreground">
+              VPN-узлы не найдены
+            </p>
           ) : (
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {vpnNodes.map((node) => (
+              {nodes.map((node) => (
                 <button
                   key={node.id}
                   type="button"
-                  disabled={!!pendingReboot}
+                  disabled={pendingNodeIds.has(node.id)}
                   onClick={() => setRebootNodeId(node.id)}
                   className={cn(
                     'rounded-lg border px-3 py-2.5 text-left text-sm transition-all',
                     rebootNodeId === node.id
-                      ? 'border-destructive bg-destructive/10 ring-1 ring-destructive/50'
+                      ? 'border-destructive/40 bg-destructive/[0.06] ring-1 ring-destructive/30'
                       : 'hover:border-muted-foreground/30 hover:bg-muted/40',
-                    pendingReboot && 'opacity-60',
+                    pendingNodeIds.has(node.id) && 'opacity-60',
                   )}
                 >
                   <span className="flex flex-wrap items-center gap-2">
@@ -854,16 +941,21 @@ export default function MaintenanceTab({ settings }: MaintenanceTabProps) {
             </div>
           )}
 
-          <Button
-            className="w-full"
-            variant="destructive"
-            size="lg"
-            disabled={!!busy || !!pendingReboot || rebootNodeId == null || rebootScheduling}
-            onClick={handleScheduleReboot}
+          <SettingsDangerZone
+            title="Перезагрузить ОС сервера"
+            description="Сервер будет полностью перезагружен. Все службы на узле остановятся на время загрузки ОС."
           >
-            <Power size={18} />
-            {rebootScheduling ? 'Планирование...' : 'Перезагрузить ОС сервера'}
-          </Button>
+            <Button
+              className="w-full sm:w-auto"
+              variant="destructive"
+              size="sm"
+              disabled={!!busy || rebootNodeId == null || pendingNodeIds.has(rebootNodeId) || rebootScheduling}
+              onClick={handleScheduleReboot}
+            >
+              <Power size={16} />
+              {rebootScheduling ? 'Планирование...' : 'Перезагрузить ОС'}
+            </Button>
+          </SettingsDangerZone>
         </CardContent>
       </Card>
     </div>

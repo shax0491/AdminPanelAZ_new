@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Copy,
+  AlertTriangle,
   Download,
   FileKey,
   Loader2,
@@ -14,21 +14,25 @@ import {
 import {
   ApiError,
   downloadConfigsExport,
-  downloadProfile,
-  fetchQrBlob,
   getClientPolicies,
   getConfigProfileFiles,
   getConfigQuota,
   getConfigs,
-  getAwg2Health,
   getEffectiveVisibleVpnProfiles,
   getMonitoring,
   getUsers,
   importConfigsCsv,
   syncConfigs,
 } from '@/api/client'
+import { downloadUserConfigFile } from '@/api/users'
 import { buildDashboardSummary } from '@/lib/dashboardSummary'
-import DocsLink from '@/components/shared/DocsLink'
+import { resolveDashboardCreateAvailability } from '@/lib/dashboardCreation'
+import {
+  describeConfigCsvImportResponse,
+  describeConfigCsvImportTask,
+} from '@/lib/configCsvImportTask'
+import { formatDate } from '@/lib/datetime'
+import PageSectionHeader from '@/components/shared/PageSectionHeader'
 import { DOCS } from '@/lib/docsUrls'
 import ConfigCardsSection from '@/components/dashboard/ConfigCardsSection'
 import CreateClientDialog from '@/components/dashboard/CreateClientDialog'
@@ -41,24 +45,23 @@ import EmptyState from '@/components/ui/EmptyState'
 import Spinner from '@/components/ui/Spinner'
 import { Button } from '@/components/ui/button'
 import ToolbarButton from '@/components/shared/ToolbarButton'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import NodeSelector, { NodeBadge } from '@/components/NodeSelector'
+import { NodeBadge } from '@/components/NodeSelector'
 import { useAuth } from '@/context/AuthContext'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useNode } from '@/context/NodeContext'
 import { useHaReplicaReadonly } from '@/hooks/useHaReplicaReadonly'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useNotifications } from '@/context/NotificationContext'
 import { useProgress } from '@/context/ProgressContext'
 import { useBackgroundTaskPoll } from '@/hooks/useBackgroundTaskPoll'
 import { buildClientConnectionMap, type ClientConnectionMap } from '@/lib/configCardUtils'
+import {
+  loadClientsTrafficPeriod,
+  saveClientsTrafficPeriod,
+  type ClientsTrafficPeriod,
+} from '@/lib/clientsTrafficPeriod'
 import { cn } from '@/lib/utils'
+import { protocolLabel } from '@/lib/vpnTypes'
 import type {
   ClientPoliciesResponseEntry,
   DashboardSummary,
@@ -68,29 +71,49 @@ import type {
   VpnConfig,
 } from '@/types'
 
+/** Стабильные ключи плейсхолдеров скелетона: без индексов массива в key. */
+const SKELETON_TABS = ['tab-1', 'tab-2', 'tab-3', 'tab-4']
+const SKELETON_CARDS = ['card-1', 'card-2', 'card-3', 'card-4', 'card-5', 'card-6']
+
 export default function DashboardPage() {
   const { user } = useAuth()
   const { isEnabled } = useFeatureModules()
+  const isAdmin = user?.role === 'admin'
   const [visibilityPolicy, setVisibilityPolicy] = useState<VisibleVpnProfilesPolicy | null>(null)
+  const [visibilityLoaded, setVisibilityLoaded] = useState(false)
+  const [visibilityError, setVisibilityError] = useState<string | null>(null)
+  const visibilityReady =
+    isAdmin || (visibilityLoaded && !visibilityError && visibilityPolicy != null)
   const openvpnEnabled =
+    visibilityReady &&
     isEnabled('openvpn') &&
-    (user?.role === 'admin' || visibilityPolicy == null || visibilityPolicy.protocols.includes('openvpn')) &&
-    (user?.role === 'admin' ||
-      visibilityPolicy == null ||
-      (visibilityPolicy.openvpn_groups?.length ?? 0) > 0)
+    (isAdmin ||
+      (visibilityPolicy != null &&
+        visibilityPolicy.protocols.includes('openvpn') &&
+        (visibilityPolicy.openvpn_groups?.length ?? 0) > 0))
   const wireguardEnabled =
+    visibilityReady &&
     (isEnabled('wireguard') || isEnabled('amneziawg')) &&
-    (user?.role === 'admin' ||
-      visibilityPolicy == null ||
-      visibilityPolicy.protocols.includes('wireguard') ||
-      visibilityPolicy.protocols.includes('amneziawg'))
+    (isAdmin ||
+      (visibilityPolicy != null &&
+        (visibilityPolicy.protocols.includes('wireguard') ||
+          visibilityPolicy.protocols.includes('amneziawg'))))
   const awg2ToggleOn = isEnabled('awg2')
   const awg2Visible =
+    visibilityReady &&
     awg2ToggleOn &&
-    (user?.role === 'admin' ||
-      visibilityPolicy == null ||
-      visibilityPolicy.protocols.includes('amneziawg2'))
+    (isAdmin ||
+      (visibilityPolicy != null && visibilityPolicy.protocols.includes('amneziawg2')))
+  const awg3CreateEnabled =
+    visibilityReady &&
+    isEnabled('awg3') &&
+    (isAdmin ||
+      (visibilityPolicy != null && visibilityPolicy.protocols.includes('amneziawg3')))
   const { activeNode, loading: nodeLoading } = useNode()
+  const activeNodeId = activeNode?.id ?? null
+  const listRequests = useLatestRequest(activeNodeId)
+  const policyRequests = useLatestRequest(activeNodeId)
+  const profileFilesRequests = useLatestRequest(activeNodeId)
   const haReplicaReadonly = useHaReplicaReadonly()
   const { success, error: notifyError, warning: notifyWarning, info: notifyInfo } = useNotifications()
   const { startGlobal, doneGlobal, withInline } = useProgress()
@@ -100,69 +123,85 @@ export default function DashboardPage() {
   const [csvImporting, setCsvImporting] = useState(false)
   const [configs, setConfigs] = useState<VpnConfig[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [loadingFiles, setLoadingFiles] = useState(false)
   const [summaryLoading, setSummaryLoading] = useState(true)
   const [showForm, setShowForm] = useState(false)
   const [syncing, setSyncing] = useState(false)
-  const [awg2Installed, setAwg2Installed] = useState(false)
   const [summary, setSummary] = useState<DashboardSummary | null>(null)
-  const [qrPreview, setQrPreview] = useState<{
-    url: string
-    filename: string
-    contentMode: import('../api/client').QrContentMode
-    downloadUrl?: string
-  } | null>(null)
   const [policies, setPolicies] = useState<Record<string, ClientPoliciesResponseEntry>>({})
+  const [policiesError, setPoliciesError] = useState<string | null>(null)
+  const [trafficPeriod, setTrafficPeriod] = useState<ClientsTrafficPeriod>(() =>
+    loadClientsTrafficPeriod(),
+  )
+  const trafficPeriodRef = useRef(trafficPeriod)
   const [connectionMap, setConnectionMap] = useState<ClientConnectionMap | null>(null)
   const [panelUsers, setPanelUsers] = useState<User[]>([])
   const [quota, setQuota] = useState<SelfServiceQuota | null>(null)
-  const isAdmin = user?.role === 'admin'
+  const [quotaLoaded, setQuotaLoaded] = useState(false)
+  const [quotaError, setQuotaError] = useState<string | null>(null)
+  // Состояние узла видит только администратор; остальным об отсутствии слоя ответит сервер (409).
+  const awg2Installed = awg2ToggleOn && (!isAdmin || activeNode?.awg2_installed === true)
   const awg2CreateEnabled = awg2Visible && awg2Installed
-  const awg3CreateEnabled = isEnabled('awg3')
-  // Hide create when can_create is false (flag off or quota exhausted) — including unlimited quota.
-  const createBlocked = !isAdmin && quota != null && !quota.can_create
+  const {
+    subscriptionExpired,
+    quotaReached,
+    createBlocked,
+    createDisabledByAdmin,
+    quotaFailed,
+  } = resolveDashboardCreateAvailability({
+    isAdmin,
+    quota,
+    quotaLoaded,
+    quotaFailed: quotaError != null,
+  })
   const canCreateClient = (openvpnEnabled || wireguardEnabled || awg2CreateEnabled || awg3CreateEnabled) && !createBlocked
-  const quotaReached = createBlocked && quota != null && !quota.unlimited
-  const createDisabledByAdmin = createBlocked && quota != null && quota.unlimited
 
   useEffect(() => {
-    void getEffectiveVisibleVpnProfiles()
-      .then((data) => setVisibilityPolicy(data.policy))
-      .catch(() => setVisibilityPolicy(null))
-  }, [user?.id])
+    trafficPeriodRef.current = trafficPeriod
+  }, [trafficPeriod])
 
   useEffect(() => {
-    if (!awg2ToggleOn) {
-      setAwg2Installed(false)
-      return
-    }
-    // Health is admin-only; users with visibility rely on backend 409 if layer missing.
-    if (!isAdmin) {
-      setAwg2Installed(true)
-      return
-    }
-    if (nodeLoading) return
+    // Ограничение видимости действует только на обычных пользователей.
+    if (isAdmin) return
+    setVisibilityLoaded(false)
+    setVisibilityError(null)
     let cancelled = false
-    void getAwg2Health()
-      .then((health) => {
-        if (!cancelled) setAwg2Installed(Boolean(health.installed))
+    void getEffectiveVisibleVpnProfiles()
+      .then((data) => {
+        if (!cancelled) {
+          setVisibilityPolicy(data.policy)
+          setVisibilityLoaded(true)
+        }
       })
-      .catch(() => {
-        if (!cancelled) setAwg2Installed(false)
+      .catch((err) => {
+        if (!cancelled) {
+          setVisibilityPolicy(null)
+          setVisibilityLoaded(true)
+          const message =
+            err instanceof ApiError ? err.message : 'Ошибка загрузки видимости профилей'
+          setVisibilityError(message)
+          notifyError(message)
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [awg2ToggleOn, isAdmin, nodeLoading, activeNode?.id])
+  }, [user?.id, isAdmin, notifyError])
 
   const nodeOffline = activeNode?.status === 'offline'
   const nodeUnknown = activeNode?.status === 'unknown'
 
   const loadProfileFiles = async (configsData: VpnConfig[]) => {
-    if (configsData.length === 0) return
+    if (configsData.length === 0) {
+      setLoadingFiles(false)
+      return
+    }
+    const isFilesCurrent = profileFilesRequests.begin()
     setLoadingFiles(true)
     try {
-      const filesMap = await getConfigProfileFiles(configsData.map((c) => c.id))
+      const filesMap = await getConfigProfileFiles()
+      if (!isFilesCurrent()) return
       setConfigs((prev) =>
         prev.map((config) => ({
           ...config,
@@ -170,14 +209,18 @@ export default function DashboardPage() {
         })),
       )
     } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки файлов профилей')
+      if (isFilesCurrent()) {
+        notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки файлов профилей')
+      }
     } finally {
-      setLoadingFiles(false)
+      if (isFilesCurrent()) setLoadingFiles(false)
     }
   }
 
   const load = async (opts: { silent?: boolean } = {}) => {
+    const isCurrent = listRequests.begin()
     if (!opts.silent) {
+      setLoadError(null)
       setLoading(true)
       setSummaryLoading(true)
       startGlobal()
@@ -190,65 +233,131 @@ export default function DashboardPage() {
       user?.role === 'admin'
         ? getMonitoring('all', 'dedupe')
             .then((data) => {
-              setConnectionMap(
-                buildClientConnectionMap(
-                  data.openvpn_clients,
-                  data.wireguard_peers,
-                  data.amneziawg2_peers,
-                ),
-              )
+              if (isCurrent()) {
+                setConnectionMap(
+                  buildClientConnectionMap(
+                    data.openvpn_clients,
+                    data.wireguard_peers,
+                    data.amneziawg2_peers ?? [],
+                  ),
+                )
+              }
               return data
             })
             .catch((err) => {
-              setConnectionMap(null)
-              notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки мониторинга')
+              if (isCurrent()) {
+                setConnectionMap(null)
+                notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки мониторинга')
+              }
               return null
             })
         : Promise.resolve(null)
 
     try {
       const configsData = await getConfigs(false)
+      if (!isCurrent()) return
       setConfigs(configsData)
       if (user?.role !== 'admin') {
         getConfigQuota()
-          .then(setQuota)
-          .catch(() => setQuota(null))
+          .then((q) => {
+            if (isCurrent()) {
+              setQuota(q)
+              setQuotaLoaded(true)
+              setQuotaError(null)
+            }
+          })
+          .catch((err) => {
+            if (isCurrent()) {
+              const message = err instanceof ApiError ? err.message : 'Ошибка загрузки квоты'
+              setQuota(null)
+              setQuotaLoaded(false)
+              setQuotaError(message)
+              notifyError(message)
+            }
+          })
       } else {
         setQuota(null)
       }
       if (configsData.length > 0) {
         const names = [...new Set(configsData.map((c) => c.client_name))].join(',')
-        getClientPolicies(names).then(setPolicies).catch(() => setPolicies({}))
+        const isPolicyCurrent = policyRequests.begin()
+        getClientPolicies(names, trafficPeriodRef.current)
+          .then((p) => {
+            if (isPolicyCurrent()) {
+              setPolicies(p)
+              setPoliciesError(null)
+            }
+          })
+          .catch((err) => {
+            if (isPolicyCurrent()) {
+              const message = err instanceof ApiError ? err.message : 'Ошибка загрузки политик'
+              setPoliciesError(message)
+              notifyError(message)
+            }
+          })
       } else {
         setPolicies({})
+        setPoliciesError(null)
       }
-      const monitoring = await monitoringPromise
       if (user?.role !== 'admin') {
         setConnectionMap(null)
       }
-      setSummary(buildDashboardSummary(configsData, monitoring, activeNode?.name))
+      // Мониторинг опрашивает все узлы: список клиентов и файлы его не ждут.
+      setLoadError(null)
+      if (!opts.silent) setLoading(false)
       void loadProfileFiles(configsData)
+      const monitoring = await monitoringPromise
+      if (!isCurrent()) return
+      setSummary(buildDashboardSummary(configsData, monitoring, activeNode?.name))
     } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки конфигураций')
-      try {
-        const monitoring = await monitoringPromise
-        setSummary(buildDashboardSummary([], monitoring, activeNode?.name))
-      } catch {
-        setSummary(null)
-      }
+      if (!isCurrent()) return
+      const message = err instanceof ApiError ? err.message : 'Ошибка загрузки конфигураций'
+      notifyError(message)
+      // Сводку из пустого списка не пересчитываем: «0 клиентов» маскирует
+      // потерю связи. Старые карточки и сводку оставляем до успешного повтора.
+      setLoadError(message)
     } finally {
-      setSummaryLoading(false)
+      // Ответ устаревшего запроса не должен гасить состояние живой загрузки.
+      if (isCurrent()) setSummaryLoading(false)
       if (!opts.silent) {
-        setLoading(false)
+        if (isCurrent()) setLoading(false)
+        // Счётчик прогресса парный к startGlobal выше: снимать его нужно всегда.
         doneGlobal()
       }
     }
   }
 
+  const handleTrafficPeriodChange = (period: ClientsTrafficPeriod) => {
+    const previous = trafficPeriodRef.current
+    if (period === previous) return
+    trafficPeriodRef.current = period
+    setTrafficPeriod(period)
+    saveClientsTrafficPeriod(period)
+    const names = [...new Set(configs.map((config) => config.client_name))].join(',')
+    if (!names) return
+    const isPeriodCurrent = policyRequests.begin()
+    getClientPolicies(names, period)
+      .then((p) => {
+        if (isPeriodCurrent()) {
+          setPolicies(p)
+          setPoliciesError(null)
+        }
+      })
+      .catch((err) => {
+        if (isPeriodCurrent()) {
+          const message = err instanceof ApiError ? err.message : 'Ошибка загрузки трафика'
+          notifyError(message)
+          trafficPeriodRef.current = previous
+          setTrafficPeriod(previous)
+          saveClientsTrafficPeriod(previous)
+        }
+      })
+  }
+
   useEffect(() => {
     if (nodeLoading) return
     load()
-  }, [nodeLoading, activeNode?.id])
+  }, [nodeLoading, activeNodeId])
 
   useEffect(() => {
     if (!isAdmin) {
@@ -260,19 +369,27 @@ export default function DashboardPage() {
       .then((users) => {
         if (!cancelled) setPanelUsers(users)
       })
-      .catch(() => {
-        if (!cancelled) setPanelUsers([])
+      .catch((err) => {
+        if (!cancelled) {
+          setPanelUsers([])
+          notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки пользователей')
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [isAdmin])
+  }, [isAdmin, notifyError])
 
   const handleDownload = async (config: VpnConfig, path: string, filename: string) => {
+    const ownerId = config.owner_id
+    if (ownerId == null) {
+      notifyError('У конфига не указан владелец — скачивание недоступно')
+      return
+    }
     try {
       let downloadName = filename
       await withInline(async () => {
-        const res = await downloadProfile(config.id, path)
+        const res = await downloadUserConfigFile(ownerId, config.id, path)
         const blob = await res.blob()
         downloadName =
           parseContentDispositionFilename(res.headers.get('Content-Disposition')) ?? filename
@@ -281,28 +398,6 @@ export default function DashboardPage() {
       success(`Файл «${downloadName}» скачан`)
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка скачивания файла')
-    }
-  }
-
-  const handleQr = async (config: VpnConfig, path: string, filename: string) => {
-    try {
-      await withInline(async () => {
-        const { blob, contentMode, downloadUrl } = await fetchQrBlob(config.id, path)
-        const url = URL.createObjectURL(blob)
-        setQrPreview({ url, filename, contentMode, downloadUrl })
-      }, 'Генерация QR-кода...')
-    } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка генерации QR')
-    }
-  }
-
-  const copyQrDownloadUrl = async () => {
-    if (!qrPreview?.downloadUrl) return
-    try {
-      await navigator.clipboard.writeText(qrPreview.downloadUrl)
-      success('Ссылка скопирована в буфер')
-    } catch {
-      notifyError('Не удалось скопировать ссылку')
     }
   }
 
@@ -329,12 +424,7 @@ export default function DashboardPage() {
       const blob = await response.blob()
       const disposition = response.headers.get('content-disposition') || ''
       const filename = parseContentDispositionFilename(disposition) || 'vpn-configs.csv'
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = filename
-      link.click()
-      URL.revokeObjectURL(url)
+      triggerFileDownload(blob, filename)
       success('CSV экспортирован')
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка экспорта CSV')
@@ -350,7 +440,10 @@ export default function DashboardPage() {
       if (result.queued && result.task_id) {
         startImportPoll(result.task_id, {
           onComplete: async (task) => {
-            success(task.message || 'Импорт CSV завершён')
+            const notice = describeConfigCsvImportTask(task)
+            if (notice.type === 'success') success(notice.message)
+            else if (notice.type === 'warning') notifyWarning(notice.message)
+            else notifyError(notice.message)
             await load({ silent: true })
             setCsvImporting(false)
           },
@@ -362,7 +455,10 @@ export default function DashboardPage() {
         success(result.message)
         return
       }
-      success(result.message)
+      const notice = describeConfigCsvImportResponse(result)
+      if (notice.type === 'success') success(notice.message)
+      else if (notice.type === 'warning') notifyWarning(notice.message)
+      else notifyError(notice.message)
       await load({ silent: true })
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка импорта CSV')
@@ -373,33 +469,27 @@ export default function DashboardPage() {
 
   return (
     <div className="space-y-4">
-      <div className="relative overflow-hidden rounded-2xl border border-border/80 bg-gradient-to-br from-primary/5 via-card to-card p-5 shadow-sm">
-        <div className="pointer-events-none absolute -right-10 -top-10 h-40 w-40 rounded-full bg-primary/10 blur-3xl" />
-        <div className="relative flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-          <div className="flex items-start gap-4">
-            <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-primary/15 text-primary shadow-sm">
-              <Shield size={26} strokeWidth={2} />
-            </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-xl font-semibold tracking-tight sm:text-2xl">Клиенты</h2>
-                <NodeBadge name={activeNode?.name} status={activeNode?.status} />
-              </div>
-              <p className="mt-1 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-                OpenVPN и WireGuard / AmneziaWG.
-                {activeNode?.is_local ? ' Узел: локальный controller.' : ''}
-              </p>
-              {user?.role === 'admin' && (
-                <div className="mt-2 flex items-center gap-2">
-                  <span className="text-xs text-muted-foreground">Узел:</span>
-                  <NodeSelector />
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="flex w-full flex-wrap gap-2 lg:max-w-xl lg:justify-end">
-            <DocsLink href={DOCS.configurations} variant="button" />
+      <PageSectionHeader
+        card
+        icon={Shield}
+        title="Клиенты"
+        titleAddon={<NodeBadge name={activeNode?.name} status={activeNode?.status} />}
+        description={
+          <>
+            VPN-клиенты на узле{' '}
+            <strong className="font-medium text-foreground">{activeNode?.name ?? summary?.node_name ?? 'не выбран'}</strong>
+            {activeNode?.is_local ? ' (локальный controller)' : activeNode ? ' (удалённый node agent)' : ''}.
+            {[openvpnEnabled && 'openvpn', wireguardEnabled && 'wireguard', awg2Visible && 'amneziawg2', awg3CreateEnabled && 'amneziawg3']
+              .filter((key): key is string => Boolean(key))
+              .map(protocolLabel)
+              .join(', ')}
+            .
+            {!isAdmin && user?.access_until ? ` Доступ до ${formatDate(user.access_until)}.` : ''}
+          </>
+        }
+        docsHref={DOCS.configurations}
+        actions={
+          <>
             {user?.role === 'admin' && (
               <>
                 <ToolbarButton
@@ -459,16 +549,35 @@ export default function DashboardPage() {
                 disabled={quotaReached || haReplicaReadonly}
               />
             )}
-          </div>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       <HaReplicaBanner />
 
-      {(importPolling || importTask || csvImporting) && user?.role === 'admin' && (
+      {(importPolling || csvImporting) && user?.role === 'admin' && (
         <SettingsAlert variant="info" title="Импорт CSV">
           {importTask?.progress_stage || importTask?.message || 'Импорт выполняется…'}
           {importTask?.progress_percent != null ? ` (${importTask.progress_percent}%)` : ''}
+        </SettingsAlert>
+      )}
+
+      {visibilityError && !isAdmin && (
+        <SettingsAlert variant="danger" title="Не удалось загрузить видимость профилей">
+          {visibilityError}. Список доступных протоколов неизвестен, создание временно недоступно.
+        </SettingsAlert>
+      )}
+
+      {subscriptionExpired && (
+        <SettingsAlert variant="warning" title="Срок доступа истёк">
+          Доступ был до {user?.access_until ? formatDate(user.access_until) : '—'}. Создание новых
+          конфигов недоступно, существующие работают и скачиваются. Продлите доступ у администратора.
+        </SettingsAlert>
+      )}
+
+      {quotaError && !subscriptionExpired && (
+        <SettingsAlert variant="danger" title="Не удалось проверить квоту">
+          {quotaError}. Создание новых конфигураций временно недоступно, чтобы не превысить лимит.
         </SettingsAlert>
       )}
 
@@ -478,7 +587,7 @@ export default function DashboardPage() {
         </SettingsAlert>
       )}
 
-      {quota && !quota.unlimited && (
+      {quota && !quota.unlimited && !quotaFailed && (
         <SettingsAlert variant={quotaReached ? 'warning' : 'info'} title="Лимит конфигураций">
           Использовано <strong>{quota.used}</strong> из <strong>{quota.limit}</strong> разрешённых клиентов.
           {quotaReached ? ' Удалите конфиг или обратитесь к администратору для увеличения квоты.' : ''}
@@ -509,7 +618,7 @@ export default function DashboardPage() {
           <MetricCard
             label={isAdmin ? 'Всего клиентов' : 'Мои конфигурации'}
             value={String(summary.total_configs)}
-            sub={`OVPN ${summary.openvpn_configs} · WG ${summary.wireguard_configs}`}
+            sub={`${protocolLabel('openvpn')} ${summary.openvpn_configs} · ${protocolLabel('wireguard')} ${summary.wireguard_configs}${summary.amneziawg2_configs ? ` · ${protocolLabel('amneziawg2')} ${summary.amneziawg2_configs}` : ''}`}
             icon={Users}
             accent="cyan"
           />
@@ -517,8 +626,12 @@ export default function DashboardPage() {
             <>
               <MetricCard
                 label="Онлайн"
-                value={String(summary.connected_openvpn + summary.connected_wireguard)}
-                sub={`OVPN ${summary.connected_openvpn} · WG ${summary.connected_wireguard}`}
+                value={String(
+                  summary.connected_openvpn +
+                    summary.connected_wireguard +
+                    summary.connected_amneziawg2,
+                )}
+                sub={`${protocolLabel('openvpn')} ${summary.connected_openvpn} · ${protocolLabel('wireguard')} ${summary.connected_wireguard}${awg2ToggleOn ? ` · ${protocolLabel('amneziawg2')} ${summary.connected_amneziawg2}` : ''}`}
                 icon={Wifi}
                 accent="green"
               />
@@ -559,54 +672,73 @@ export default function DashboardPage() {
         withProgress={withInline}
       />
 
-      <Dialog
-        open={!!qrPreview}
-        onOpenChange={(open) => {
-          if (!open && qrPreview) {
-            URL.revokeObjectURL(qrPreview.url)
-            setQrPreview(null)
-          }
-        }}
-      >
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FileKey size={18} />
-              {qrPreview?.contentMode === 'download-link' ? 'QR: ссылка для скачивания' : 'QR-код профиля'}
-            </DialogTitle>
-            <DialogDescription>
-              {qrPreview?.filename}
-              {qrPreview?.contentMode === 'download-link' ? (
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  Профиль не помещается в один QR (типично для AntiZapret WG/AWG и OpenVPN). Отсканируйте
-                  камерой телефона — откроется ссылка для скачивания файла, не импорт в VPN-приложение.
-                </span>
-              ) : (
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  Отсканируйте VPN-приложением для импорта профиля.
-                </span>
-              )}
-            </DialogDescription>
-          </DialogHeader>
-          {qrPreview && (
-            <div className="flex justify-center rounded-lg border bg-muted/30 p-6">
-              <img src={qrPreview.url} alt="QR-код конфигурации" className="max-h-72 rounded-md" />
-            </div>
-          )}
-          {qrPreview?.downloadUrl && (
-            <DialogFooter className="sm:justify-center">
-              <Button type="button" variant="outline" onClick={() => void copyQrDownloadUrl()}>
-                <Copy size={14} />
-                Скопировать ссылку
-              </Button>
-            </DialogFooter>
-          )}
-        </DialogContent>
-      </Dialog>
+      {policiesError && configs.length > 0 && (
+        <SettingsAlert variant="warning" title="Не удалось загрузить статусы клиентов">
+          {policiesError}. Блокировки, лимиты и сроки на карточках могут быть неполными.
+        </SettingsAlert>
+      )}
 
-      {loading ? (
-        <div className="rounded-xl border bg-card p-6">
-          <Spinner label="Загрузка конфигураций..." className="py-16" />
+      {loadError && configs.length > 0 && (
+        <SettingsAlert variant="danger" title="Не удалось обновить список клиентов">
+          <p>{loadError}. Показаны данные предыдущей загрузки.</p>
+          <Button size="sm" variant="outline" className="mt-2" onClick={() => void load()}>
+            <RefreshCw size={16} />
+            Повторить
+          </Button>
+        </SettingsAlert>
+      )}
+
+      {loadError && configs.length === 0 ? (
+        <div className="overflow-hidden rounded-2xl border bg-card shadow-sm">
+          <div className="h-1 bg-gradient-to-r from-destructive/70 to-destructive/10" />
+          <div className="p-6">
+            <EmptyState
+              icon={AlertTriangle}
+              title="Не удалось загрузить клиентов"
+              description={`${loadError}. Проверьте связь с сервером и повторите попытку.`}
+              action={
+                <Button onClick={() => void load()}>
+                  <RefreshCw size={16} />
+                  Повторить
+                </Button>
+              }
+              className="py-8"
+            />
+          </div>
+        </div>
+      ) : loading ? (
+        <div
+          className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-sm"
+          role="status"
+          aria-busy="true"
+          aria-label="Загрузка клиентов"
+        >
+          <div className="h-1 bg-gradient-to-r from-primary/80 via-primary/40 to-transparent" />
+          <div className="border-b border-border/60 bg-muted/15 p-4 sm:p-5">
+            <div className="h-4 w-40 animate-pulse rounded bg-muted" />
+            <div className="mt-2 h-3 w-56 animate-pulse rounded bg-muted" />
+            <div className="mt-4 flex flex-wrap gap-2">
+              {SKELETON_TABS.map((slot) => (
+                <div key={slot} className="h-7 w-24 animate-pulse rounded bg-muted" />
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-3 p-4 sm:p-5 md:grid-cols-2 lg:grid-cols-3">
+            {SKELETON_CARDS.map((slot) => (
+              <div key={slot} className="space-y-3 rounded-xl border bg-card p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="h-4 w-32 animate-pulse rounded bg-muted" />
+                  <div className="h-5 w-16 animate-pulse rounded-full bg-muted" />
+                </div>
+                <div className="space-y-2">
+                  <div className="h-3 w-3/4 animate-pulse rounded bg-muted" />
+                  <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
+                  <div className="h-3 w-1/2 animate-pulse rounded bg-muted" />
+                </div>
+                <div className="h-9 w-full animate-pulse rounded-lg bg-muted" />
+              </div>
+            ))}
+          </div>
         </div>
       ) : configs.length === 0 ? (
         <div className="overflow-hidden rounded-2xl border bg-card shadow-sm">
@@ -642,7 +774,9 @@ export default function DashboardPage() {
       ) : user ? (
         <ConfigCardsSection
           configs={configs}
+          activeNodeId={activeNodeId}
           policies={policies}
+          policiesError={policiesError}
           visibilityPolicy={visibilityPolicy}
           userRole={user.role}
           currentUserId={user.id}
@@ -650,10 +784,12 @@ export default function DashboardPage() {
           ownerCandidates={panelUsers}
           connectionMap={connectionMap}
           filesLoading={loadingFiles}
+          trafficPeriod={trafficPeriod}
+          onTrafficPeriodChange={handleTrafficPeriodChange}
           onRefresh={() => load({ silent: true })}
-          onQr={handleQr}
           onDownload={handleDownload}
           onNotifySuccess={success}
+          onNotifyWarning={notifyWarning}
           onNotifyError={notifyError}
         />
       ) : null}

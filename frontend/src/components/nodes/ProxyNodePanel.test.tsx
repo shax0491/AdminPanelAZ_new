@@ -1,43 +1,64 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getProxyNodeStatus } from '@/api/client'
-import type { Node } from '@/types'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ProxyNodePanel from './ProxyNodePanel'
+import type { Node, ProxyStatusResponse } from '@/types'
 
-const notify = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
-vi.mock('@/context/NotificationContext', () => ({ useNotifications: () => notify }))
-vi.mock('@/api/client', () => ({
-  ApiError: class extends Error {},
-  getProxyNodeStatus: vi.fn(),
-  putProxyDestination: vi.fn(),
-  putProxyNodeStatus: vi.fn(),
+const api = vi.hoisted(() => ({
+  ApiError: class ApiError extends Error {
+    status: number
+    constructor(message: string, status = 500) {
+      super(message)
+      this.name = 'ApiError'
+      this.status = status
+    }
+  },
+  getProxyNodeStatus: vi.fn<() => Promise<ProxyStatusResponse>>(),
+  putProxyNodeStatus: vi.fn<() => Promise<ProxyStatusResponse>>(),
+  putProxyDestination: vi.fn<() => Promise<ProxyStatusResponse>>(),
+  updateNode: vi.fn(),
 }))
 
+const notif = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
+
+vi.mock('@/api/client', () => api)
+vi.mock('@/context/NotificationContext', () => ({ useNotifications: () => notif }))
+
+const node = {
+  id: 5,
+  name: 'proxy-a',
+  destination_ip: '1.1.1.1',
+  linked_vpn_node_id: null,
+} as unknown as Node
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  api.getProxyNodeStatus.mockResolvedValue({ installed: true, destination_ip: '1.1.1.1' })
+})
+
 afterEach(cleanup)
-const relay = { id: 13, name: 'RU3_DE4', node_kind: 'proxy' } as Node
 
-describe('ProxyNodePanel', () => {
-  it('прокси на nftables: правила активны, без предупреждения про proxy.sh', async () => {
-    vi.mocked(getProxyNodeStatus).mockResolvedValue({
-      installed: true,
-      destination_ip: '203.0.113.10',
-      backend: 'nftables',
-      rules: [{ proto: 'udp', port: '6506', to: '203.0.113.10:51821' }],
+describe('ProxyNodePanel: DESTINATION во время обновления статуса', () => {
+  it('ответ кнопки «Статус» не затирает несохранённый ввод', async () => {
+    render(<ProxyNodePanel node={node} />)
+    const input = (await screen.findByLabelText('DESTINATION IP')) as HTMLInputElement
+    fireEvent.change(input, { target: { value: '2.2.2.2' } })
+
+    let resolveStatus!: (value: ProxyStatusResponse) => void
+    api.putProxyNodeStatus.mockReturnValueOnce(
+      new Promise<ProxyStatusResponse>((resolve) => {
+        resolveStatus = resolve
+      }),
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /Статус/ }))
+    await waitFor(() => expect(api.putProxyNodeStatus).toHaveBeenCalled())
+
+    act(() => {
+      resolveStatus({ installed: true, destination_ip: '1.1.1.1' })
     })
-    render(<ProxyNodePanel node={relay} />)
-    expect(await screen.findByText('Правила активны: nftables')).toBeTruthy()
-    expect(screen.getByText('udp 6506 → 203.0.113.10:51821')).toBeTruthy()
-    expect(document.body.textContent).not.toMatch(/proxy\.sh|iptables/)
-  })
 
-  it('старый агент без backend и сервер без правил', async () => {
-    vi.mocked(getProxyNodeStatus).mockResolvedValueOnce({ installed: true, destination_ip: '203.0.113.10' })
-    render(<ProxyNodePanel node={relay} />)
-    expect(await screen.findByText('Правила активны: iptables')).toBeTruthy()
-    cleanup()
-    vi.mocked(getProxyNodeStatus).mockResolvedValueOnce({ installed: false })
-    render(<ProxyNodePanel node={relay} />)
-    expect(await screen.findByText('На сервере нет правил проброса на VPN-узел')).toBeTruthy()
+    await waitFor(() => expect(notif.success).toHaveBeenCalled())
+    expect(input.value).toBe('2.2.2.2')
   })
 })

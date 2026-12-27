@@ -1,11 +1,20 @@
 import { apiFetch } from './http'
+import type { ClientsTrafficPeriod } from '../lib/clientsTrafficPeriod'
 import type { ClientPoliciesResponseEntry } from '../types'
 
-export async function getClientPolicies(clients: string) {
-  const params = new URLSearchParams({ clients })
-  return apiFetch<Record<string, ClientPoliciesResponseEntry>>(
-    `/client-access/policies?${params}`,
-  )
+export async function getClientPolicies(
+  clients: string | string[],
+  trafficPeriod?: ClientsTrafficPeriod,
+) {
+  const names = (Array.isArray(clients) ? clients : clients.split(','))
+    .map((name) => name.trim())
+    .filter(Boolean)
+  const body: { clients: string[]; traffic_period?: ClientsTrafficPeriod } = { clients: names }
+  if (trafficPeriod) body.traffic_period = trafficPeriod
+  return apiFetch<Record<string, ClientPoliciesResponseEntry>>('/client-access/policies', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
 }
 
 export async function openvpnTempBlock(clientName: string, days: number) {
@@ -181,10 +190,13 @@ export async function awg2ClearTrafficLimit(clientName: string) {
   })
 }
 
-export async function openvpnDisconnect(clientName: string) {
+export async function openvpnDisconnect(clientName: string, nodeId?: number | null) {
   return apiFetch('/client-access/openvpn/disconnect', {
     method: 'POST',
-    body: JSON.stringify({ client_name: clientName }),
+    body: JSON.stringify({
+      client_name: clientName,
+      ...(nodeId != null ? { node_id: nodeId } : {}),
+    }),
   })
 }
 

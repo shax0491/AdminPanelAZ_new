@@ -12,9 +12,18 @@ import { formatDateTime } from '@/lib/datetime'
 import { passkeyDeleteConfirm } from '@/lib/passkeyConfirm'
 import { registerPasskey } from '@/lib/passkeys'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
+import AppDialog from '@/components/shared/AppDialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  SettingsCard as Card,
+  SettingsCardContent as CardContent,
+  SettingsCardDescription as CardDescription,
+  SettingsCardHeader as CardHeader,
+  SettingsCardTitle as CardTitle,
+} from '@/components/settings/SettingsCard'
+import LoadError from '@/components/shared/LoadError'
+import Spinner from '@/components/ui/Spinner'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { InlineProgressBar } from '@/components/ui/ProgressBar'
@@ -25,7 +34,7 @@ import type { PasskeyCredential } from '@/api/client'
 
 function ListRow({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return (
-    <li className="flex items-center justify-between gap-3 rounded-xl border bg-card/50 px-3 py-2.5 transition-colors hover:bg-muted/30">
+    <li className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 px-3 py-2.5 transition-colors hover:bg-muted/40">
       <div className="min-w-0 flex-1">{children}</div>
       {action ? <div className="flex shrink-0 gap-2">{action}</div> : null}
     </li>
@@ -35,16 +44,24 @@ function ListRow({ children, action }: { children: ReactNode; action?: ReactNode
 export default function PasskeysTab({ className }: { className?: string }) {
   const { success, error: notifyError } = useNotifications()
   const { confirm, dialogProps } = useConfirmDialog()
-  const [credentials, setCredentials] = useState<PasskeyCredential[]>([])
+  const [credentials, setCredentials] = useState<PasskeyCredential[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [nickname, setNickname] = useState('')
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [renameTarget, setRenameTarget] = useState<PasskeyCredential | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [renaming, setRenaming] = useState(false)
 
   const load = async () => {
+    setLoadError(null)
     try {
       const data = await getPasskeys()
       setCredentials(data.credentials)
     } catch (err) {
-      notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки passkeys')
+      const message = err instanceof ApiError ? err.message : 'Ошибка загрузки passkeys'
+      setLoadError(message)
+      notifyError(message)
     }
   }
 
@@ -55,10 +72,12 @@ export default function PasskeysTab({ className }: { className?: string }) {
   const handleRegister = async () => {
     setLoading(true)
     try {
-      const { options } = await getPasskeyRegisterOptions()
+      const password = currentPassword.trim() || undefined
+      const { options } = await getPasskeyRegisterOptions(password)
       const { sessionKey, credential } = await registerPasskey(options)
-      await verifyPasskeyRegister(sessionKey, credential, nickname.trim() || undefined)
+      await verifyPasskeyRegister(sessionKey, credential, nickname.trim() || undefined, password)
       setNickname('')
+      setCurrentPassword('')
       success('Passkey добавлен')
       await load()
     } catch (err) {
@@ -90,42 +109,61 @@ export default function PasskeysTab({ className }: { className?: string }) {
     })
   }
 
-  const handleRename = async (id: number, current: string) => {
-    const next = window.prompt('Название passkey', current)
-    if (!next || next.trim() === current) return
-    setLoading(true)
+  const openRename = (item: PasskeyCredential) => {
+    setRenameTarget(item)
+    setRenameValue(item.nickname)
+  }
+
+  const handleRename = async () => {
+    if (!renameTarget) return
+    const next = renameValue.trim()
+    if (!next) {
+      notifyError('Укажите название passkey')
+      return
+    }
+    if (next === renameTarget.nickname) {
+      setRenameTarget(null)
+      return
+    }
+    setRenaming(true)
     try {
-      await renamePasskey(id, next.trim())
+      await renamePasskey(renameTarget.id, next)
       success('Passkey переименован')
+      setRenameTarget(null)
       await load()
     } catch (err) {
       notifyError(err instanceof ApiError ? err.message : 'Ошибка переименования')
     } finally {
-      setLoading(false)
+      setRenaming(false)
     }
   }
 
   return (
-    <Card className={cn('flex h-full flex-col shadow-sm', className)}>
-      <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0 pb-3">
-        <div>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Fingerprint size={18} />
-            Вход по отпечатку или ключу
-          </CardTitle>
-          <CardDescription className="mt-1.5">
-            Touch ID, Face ID, Windows Hello или USB-ключ
-          </CardDescription>
+    <Card className={cn('flex h-full flex-col', className)}>
+      <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <Fingerprint size={16} aria-hidden />
+          </span>
+          <div className="min-w-0">
+            <CardTitle>Вход по отпечатку или ключу</CardTitle>
+            <CardDescription className="mt-0.5">
+              Touch ID, Face ID, Windows Hello или USB-ключ
+            </CardDescription>
+          </div>
         </div>
-        <Badge variant={credentials.length > 0 ? 'success' : 'secondary'} className="shrink-0">
-          {credentials.length > 0 ? credentials.length : '0'}
+        <Badge
+          variant={credentials?.length ? 'success' : 'secondary'}
+          className="shrink-0 tabular-nums"
+        >
+          {credentials ? credentials.length : '—'}
         </Badge>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="flex flex-1 flex-col space-y-4">
         <InlineProgressBar active={loading} label="Обработка..." />
 
-        <div className="rounded-xl border bg-muted/20 p-4">
-          <div className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
+        <div className="rounded-lg border border-border/70 bg-muted/20 p-3 sm:p-4">
+          <div className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
             <div className="space-y-2">
               <Label htmlFor="passkey-nickname">Название (необязательно)</Label>
               <Input
@@ -136,14 +174,27 @@ export default function PasskeysTab({ className }: { className?: string }) {
                 maxLength={128}
               />
             </div>
+            <div className="space-y-2">
+              <Label htmlFor="passkey-password">Текущий пароль от панели</Label>
+              <Input
+                id="passkey-password"
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                autoComplete="current-password"
+              />
+            </div>
             <Button type="button" onClick={() => void handleRegister()} disabled={loading} className="gap-1.5">
               <Plus size={16} />
               Добавить
             </Button>
           </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Если у аккаунта нет пароля — войдите в панель заново и повторите добавление.
+          </p>
         </div>
 
-        {credentials.length > 0 ? (
+        {credentials && credentials.length > 0 ? (
           <ul className="space-y-2">
             {credentials.map((item) => (
               <ListRow
@@ -155,7 +206,7 @@ export default function PasskeysTab({ className }: { className?: string }) {
                       variant="outline"
                       size="icon"
                       className="h-8 w-8"
-                      onClick={() => void handleRename(item.id, item.nickname)}
+                      onClick={() => openRename(item)}
                       disabled={loading}
                       title="Переименовать"
                     >
@@ -190,12 +241,54 @@ export default function PasskeysTab({ className }: { className?: string }) {
               </ListRow>
             ))}
           </ul>
+        ) : credentials == null ? (
+          loadError ? (
+            <LoadError title="Не удалось загрузить список passkey" message={loadError} onRetry={() => void load()} />
+          ) : (
+            <Spinner label="Загрузка..." className="py-4" />
+          )
         ) : (
-          <p className="text-center text-xs text-muted-foreground">
+          <p className="rounded-lg border border-dashed border-border/70 px-4 py-6 text-center text-xs text-muted-foreground">
             Passkey не настроен — добавьте ключ или биометрию для быстрого входа
           </p>
         )}
       </CardContent>
+      <AppDialog
+        open={renameTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !renaming) setRenameTarget(null)
+        }}
+        title="Название passkey"
+        description="Так ключ будет называться в списке устройств."
+        size="sm"
+        hideClose={renaming}
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setRenameTarget(null)}
+              disabled={renaming}
+            >
+              Отмена
+            </Button>
+            <Button type="button" onClick={() => void handleRename()} disabled={renaming}>
+              {renaming ? 'Сохранение…' : 'Сохранить'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-2">
+          <Label htmlFor="passkey-rename">Название</Label>
+          <Input
+            id="passkey-rename"
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            maxLength={128}
+            autoFocus
+          />
+        </div>
+      </AppDialog>
       <ConfirmDialogHost dialogProps={dialogProps} />
     </Card>
   )

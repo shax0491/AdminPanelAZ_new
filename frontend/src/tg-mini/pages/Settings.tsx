@@ -114,7 +114,7 @@ function CopyableValue({ value, label }: { value: string; label: string }) {
   )
 }
 
-export function MiniNotifyGroupsAccordion({
+function MiniNotifyGroupsAccordion({
   groups,
   events,
   eventToggles,
@@ -328,8 +328,12 @@ export default function Settings() {
       })
       applyTelegram(updated)
       setBotToken('')
-      window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
-      setFeedback({ tone: 'success', text: 'Настройки Telegram сохранены' })
+      if (updated.webhook_error) {
+        setFeedback({ tone: 'error', text: updated.webhook_error })
+      } else {
+        window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
+        setFeedback({ tone: 'success', text: 'Настройки Telegram сохранены' })
+      }
     } catch (err) {
       setFeedback({
         tone: 'error',
@@ -386,7 +390,7 @@ export default function Settings() {
       <Card className="tg-mini-warper-hero">
         <CardContent className="space-y-3 p-4">
           <div className="flex items-start gap-3">
-            <div className="tg-mini-warper-icon" aria-hidden>
+            <div aria-hidden>
               <User size={22} />
             </div>
             <div className="min-w-0 flex-1">

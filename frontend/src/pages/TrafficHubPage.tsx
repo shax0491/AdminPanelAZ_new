@@ -2,14 +2,15 @@ import { useSearchParams } from 'react-router-dom'
 import AwgMonitorView from '@/components/awg2/AwgMonitorView'
 import { useAuth } from '@/context/AuthContext'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
+import { protocolLabel } from '@/lib/vpnTypes'
 import TrafficPage from '@/pages/TrafficPage'
 
 type View = 'traffic' | 'awg2' | 'awg3'
 
 const LABELS: Record<View, string> = {
   traffic: 'Трафик',
-  awg2: 'AmneziaWG 2',
-  awg3: 'AmneziaWG 3',
+  awg2: protocolLabel('amneziawg2'),
+  awg3: protocolLabel('amneziawg3'),
 }
 
 /** One "Мониторинг трафика" tab: accumulated traffic plus live AmneziaWG 2/3 peers (former separate pages). */

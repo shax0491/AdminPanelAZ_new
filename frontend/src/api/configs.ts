@@ -1,15 +1,8 @@
-import {
-  apiFetch,
-  apiFetchResponse,
-} from './http'
+import { apiFetch, apiFetchResponse } from './http'
 import type {
   VpnConfig,
   SelfServiceQuota,
-  SelfServiceLimits,
   EffectiveVisibleVpnProfilesResponse,
-  UserGraceSettings,
-  VisibleVpnProfilesDefaultResponse,
-  VisibleVpnProfilesPolicy,
   VpnType,
   ConfigTag,
   ConfigCsvImportResponse,
@@ -25,7 +18,7 @@ export async function getConfigs(includeFiles = false, tagIds?: number[]) {
 }
 
 /** Admin: primary configs on all nodes (create-user «привязать существующие»). */
-export type AssignableConfig = {
+type AssignableConfig = {
   id: number
   client_name: string
   vpn_type: string
@@ -49,50 +42,8 @@ export async function getEffectiveVisibleVpnProfiles() {
   return apiFetch<EffectiveVisibleVpnProfilesResponse>('/configs/visible-vpn-profiles')
 }
 
-export async function getUserVpnVisibilityDefault() {
-  return apiFetch<VisibleVpnProfilesDefaultResponse>(
-    '/settings/user-vpn-visibility-default',
-  )
-}
-
-export async function setUserVpnVisibilityDefault(policy: VisibleVpnProfilesPolicy) {
-  return apiFetch<VisibleVpnProfilesDefaultResponse>(
-    '/settings/user-vpn-visibility-default',
-    {
-      method: 'PUT',
-      body: JSON.stringify({ policy }),
-    },
-  )
-}
-
-export async function getSelfServiceLimits() {
-  return apiFetch<SelfServiceLimits>('/settings/self-service')
-}
-
-export async function updateSelfServiceLimits(data: Partial<SelfServiceLimits>) {
-  return apiFetch<SelfServiceLimits>('/settings/self-service', {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  })
-}
-
-/** Срок удержания конфигов после истечения доступа (месяцы; 0 — выключено). */
-export async function getUserGraceSettings() {
-  return apiFetch<UserGraceSettings>('/settings/user-grace')
-}
-
-export async function updateUserGraceSettings(graceMonths: number) {
-  return apiFetch<UserGraceSettings>('/settings/user-grace', {
-    method: 'PATCH',
-    body: JSON.stringify({ grace_months: graceMonths }),
-  })
-}
-
-export async function getConfigProfileFiles(ids?: number[]) {
-  const query = ids?.length ? `?ids=${ids.join(',')}` : ''
-  return apiFetch<Record<string, VpnConfig['profile_files']>>(
-    `/configs/profile-files${query}`,
-  )
+export async function getConfigProfileFiles() {
+  return apiFetch<Record<string, VpnConfig['profile_files']>>('/configs/profile-files')
 }
 
 export async function createConfig(data: {
@@ -163,10 +114,6 @@ export async function bulkConfigOp(data: {
     method: 'POST',
     body: JSON.stringify(data),
   })
-}
-
-export function downloadProfile(configId: number, path: string) {
-  return apiFetchResponse(`/configs/${configId}/download?path=${encodeURIComponent(path)}`)
 }
 
 export function downloadConfigsExport() {

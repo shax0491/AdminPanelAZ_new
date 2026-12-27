@@ -1,12 +1,9 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Loader2, Plus } from 'lucide-react'
 import {
   ApiError,
-  awg2SetTrafficLimit,
   createConfig,
-  openvpnSetTrafficLimit,
   setClientAccessUntil,
-  wgSetTrafficLimit,
 } from '@/api/client'
 import { setClientIpv6Profile, type ClientIpv6Profile } from '@/api/ipv6'
 import ClientIpv6Select from '@/components/dashboard/ClientIpv6Select'
@@ -28,43 +25,21 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import DatePickerField from '@/components/ui/DatePickerField'
-import { endOfDayIso } from '@/lib/datetime'
+import { CLIENT_NAME_HINT, isValidClientName } from '@/lib/clientName'
+import { accessDateToIso } from '@/lib/accessUntil'
+import { setProfileTrafficLimits } from '@/lib/profileTrafficLimit'
 import { panelToday } from '@/lib/trafficPeriod'
+import { protocolLabel } from '@/lib/vpnTypes'
 import { cn } from '@/lib/utils'
 import type { User, VpnType } from '@/types'
 
 const PROTOCOL_ORDER: VpnType[] = ['openvpn', 'wireguard', 'amneziawg2', 'amneziawg3']
 
-function vpnLabel(type: VpnType): string {
-  if (type === 'openvpn') return 'OpenVPN'
-  if (type === 'wireguard') return 'WireGuard / AmneziaWG'
-  if (type === 'amneziawg3') return 'AmneziaWG 3'
-  return 'AmneziaWG 2'
-}
-
 function vpnHint(type: VpnType): string {
   if (type === 'openvpn') return 'Сертификат + .ovpn'
-  if (type === 'wireguard') return 'WG / AWG профиль'
+  if (type === 'wireguard') return 'Профиль WG/AWG 1.5'
   if (type === 'amneziawg3') return 'AWG 3 peer'
-  return 'AWG 2 peer'
-}
-
-async function setTrafficLimitForProtocol(
-  protocol: VpnType,
-  clientName: string,
-  value: number,
-  unit: string,
-  periodDays: number | null,
-) {
-  if (protocol === 'openvpn') {
-    await openvpnSetTrafficLimit(clientName, value, unit, periodDays)
-    return
-  }
-  if (protocol === 'amneziawg2') {
-    await awg2SetTrafficLimit(clientName, value, unit, periodDays)
-    return
-  }
-  await wgSetTrafficLimit(clientName, value, unit, periodDays)
+  return 'AWG 2.0 peer'
 }
 
 interface CreateClientDialogProps {
@@ -115,8 +90,6 @@ export default function CreateClientDialog({
     [openvpnEnabled, wireguardEnabled, awg2CreateEnabled, awg3CreateEnabled],
   )
 
-  const showAwg2MissingHint = false // в форке AWG2 нативный: create включён только при установленном модуле
-
   const [clientName, setClientName] = useState('')
   const [description, setDescription] = useState('')
   const [entryHost, setEntryHost] = useState('')
@@ -133,11 +106,23 @@ export default function CreateClientDialog({
   const [ipv6Profile, setIpv6Profile] = useState<ClientIpv6Profile>('default')
   const [submitting, setSubmitting] = useState(false)
 
+  const availableRef = useRef(availableProtocols)
+  availableRef.current = availableProtocols
+
   useEffect(() => {
     if (!open) return
-    setSelectedProtocols(availableProtocols)
+    setSelectedProtocols(availableRef.current)
     setOwnerId(currentUserId ?? null)
-  }, [open, availableProtocols, currentUserId])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only when the dialog opens; protocol availability changes are intersected below
+  }, [open, currentUserId])
+
+  useEffect(() => {
+    if (!open) return
+    setSelectedProtocols((prev) => {
+      const next = prev.filter((protocol) => availableProtocols.includes(protocol))
+      return next.length ? next : availableProtocols
+    })
+  }, [availableProtocols, open])
 
   const resetForm = () => {
     setClientName('')
@@ -167,7 +152,7 @@ export default function CreateClientDialog({
 
   const applyAccessUntil = async (name: string, protocol: VpnType, dateValue: string) => {
     if (!isAdmin || !dateValue) return
-    const iso = endOfDayIso(dateValue)
+    const iso = accessDateToIso(dateValue)
     if (!iso) {
       onWarning(`Клиент «${name}» создан, но дата доступа некорректна — задайте её в карточке`)
       return
@@ -177,8 +162,8 @@ export default function CreateClientDialog({
     } catch (err) {
       onWarning(
         err instanceof ApiError
-          ? `Клиент создан, но срок доступа не сохранён (${vpnLabel(protocol)}): ${err.message}`
-          : `Клиент «${name}» создан, но срок доступа не сохранён (${vpnLabel(protocol)})`,
+          ? `Клиент создан, но срок доступа не сохранён (${protocolLabel(protocol)}): ${err.message}`
+          : `Клиент «${name}» создан, но срок доступа не сохранён (${protocolLabel(protocol)})`,
       )
     }
   }
@@ -193,21 +178,19 @@ export default function CreateClientDialog({
     if (period != null && ![1, 7, 30].includes(period)) {
       return 'период лимита: 1, 7 или 30 дней'
     }
-    const failed: string[] = []
-    for (const protocol of created) {
-      try {
-        await setTrafficLimitForProtocol(protocol, name, value, limitUnit, period)
-      } catch (err) {
-        failed.push(
-          `${vpnLabel(protocol)}: ${err instanceof ApiError ? err.message : 'ошибка'}`,
-        )
-      }
+    const { applied, failed } = await setProfileTrafficLimits(
+      name,
+      created,
+      value,
+      limitUnit,
+      period,
+    )
+    const failures = failed.map((item) => `${protocolLabel(item.protocol)}: ${item.message}`)
+    if (applied.length === 0) {
+      return `лимит трафика не применён (${failures.join('; ')})`
     }
-    if (failed.length === created.length) {
-      return `лимит трафика не применён (${failed.join('; ')})`
-    }
-    if (failed.length > 0) {
-      return `лимит частично не применён (${failed.join('; ')})`
+    if (failures.length > 0) {
+      return `лимит частично не применён (${failures.join('; ')})`
     }
     return null
   }
@@ -220,8 +203,8 @@ export default function CreateClientDialog({
       onError('Укажите имя клиента')
       return
     }
-    if (!/^[a-zA-Z0-9_-]{1,32}$/.test(trimmedName)) {
-      onError('Имя: латиница, цифры, _ и -, до 32 символов')
+    if (!isValidClientName(trimmedName)) {
+      onError(CLIENT_NAME_HINT)
       return
     }
     if (selectedProtocols.length === 0) {
@@ -288,7 +271,7 @@ export default function CreateClientDialog({
             }
             const detail = err instanceof ApiError ? err.message : 'ошибка создания'
             onWarning(
-              `Создано: ${created.map(vpnLabel).join(', ')}. Не удалось: ${vpnLabel(vpnType)} — ${detail}`,
+              `Создано: ${created.map(protocolLabel).join(', ')}. Не удалось: ${protocolLabel(vpnType)} — ${detail}`,
             )
             break
           }
@@ -313,11 +296,11 @@ export default function CreateClientDialog({
       if (created.length === ordered.length && created.length > 0) {
         onSuccess(
           created.length === 1
-            ? `Клиент «${trimmedName}» создан (${vpnLabel(created[0])})${limitNote}`
-            : `Профиль «${trimmedName}»: ${created.map(vpnLabel).join(', ')}${limitNote}`,
+            ? `Клиент «${trimmedName}» создан (${protocolLabel(created[0])})${limitNote}`
+            : `Профиль «${trimmedName}»: ${created.map(protocolLabel).join(', ')}${limitNote}`,
         )
       } else if (created.length > 0) {
-        onSuccess(`Профиль «${trimmedName}»: создано ${created.map(vpnLabel).join(', ')}${limitNote}`)
+        onSuccess(`Профиль «${trimmedName}»: создано ${created.map(protocolLabel).join(', ')}${limitNote}`)
       }
       if (trafficWarning) {
         onWarning(`Профиль создан, но ${trafficWarning}`)
@@ -383,7 +366,7 @@ export default function CreateClientDialog({
                 className={fieldClass}
                 value={clientName}
                 onChange={(e) => setClientName(e.target.value)}
-                placeholder="my-client"
+                placeholder="ivan"
                 autoFocus
                 disabled={submitting}
               />
@@ -415,7 +398,7 @@ export default function CreateClientDialog({
                         checked ? 'border-primary bg-primary/10 text-primary' : 'hover:bg-muted/50',
                       )}
                     >
-                      <span className="block font-medium leading-tight">{vpnLabel(type)}</span>
+                      <span className="block font-medium leading-tight">{protocolLabel(type)}</span>
                       <span className="mt-0.5 block text-xs text-muted-foreground lg:mt-1 lg:text-sm">
                         {checked ? vpnHint(type) : 'Не выбрано'}
                       </span>
@@ -423,31 +406,26 @@ export default function CreateClientDialog({
                   )
                 })}
               </div>
-              {showAwg2MissingHint && (
-                <p className={hintClass}>AZ-AWG2 не установлен на активном узле.</p>
-              )}
               {availableProtocols.length === 0 && (
                 <p className="text-xs text-destructive lg:text-sm">Нет доступных протоколов на этом узле.</p>
               )}
             </div>
 
-            {showOpenVpnOpts && (
-              <div className="grid grid-cols-1 gap-4">
-                <div className="space-y-2">
-                  <Label htmlFor="createCertDays" className="lg:text-base">
-                    Срок сертификата OpenVPN (дней)
-                  </Label>
-                  <Input
-                    id="createCertDays"
-                    className={fieldClass}
-                    type="number"
-                    min={1}
-                    max={3650}
-                    value={certDays}
-                    onChange={(e) => setCertDays(Number(e.target.value))}
-                    disabled={submitting}
-                  />
-                </div>
+            {isAdmin && showOpenVpnOpts && (
+              <div className="space-y-2">
+                <Label htmlFor="createCertDays" className="lg:text-base">
+                  Срок сертификата OpenVPN (дней)
+                </Label>
+                <Input
+                  id="createCertDays"
+                  className={fieldClass}
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={certDays}
+                  onChange={(e) => setCertDays(Number(e.target.value))}
+                  disabled={submitting}
+                />
               </div>
             )}
 

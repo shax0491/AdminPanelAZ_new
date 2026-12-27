@@ -10,7 +10,7 @@ export function docsUrl(path: string): string {
 export const DOCS = {
   index: docsUrl('README.md'),
   configurations: docsUrl('konfiguracii.md'),
-  noc: docsUrl('noc-monitoring.md'),
+  monitoring: docsUrl('monitoring.md'),
   traffic: docsUrl('traffic-monitoring.md'),
   routing: docsUrl('routing-cidr.md'),
   antizapretConfig: docsUrl('antizapret-config.md'),
@@ -47,3 +47,5 @@ export const DOCS = {
 /** AntiZapret upstream: proxy.sh setup (not panel docs). */
 export const AZ_PROXY_SH_DOCS_URL =
   'https://github.com/shax0491/AntiZapret-VPN_new#настроить-прокси-сервер'
+
+export const REPO_URL = 'https://github.com/shax0491/AdminPanelAZ_new'

@@ -15,24 +15,23 @@ import { Label } from '@/components/ui/label'
 import { formatBlockStatus, formatCertExpiry } from '@/lib/configCardUtils'
 import { cn } from '@/lib/utils'
 import {
-  deleteTgPanelConfig,
-  getTgClientPolicy,
-  getTgPanelConfig,
-  getTgPanelUsers,
-  tgOpenvpnPermanentBlock,
-  tgOpenvpnTempBlock,
-  tgOpenvpnUnblock,
-  tgWgPermanentBlock,
-  tgWgTempBlock,
-  tgWgUnblock,
-  updateTgPanelConfig,
-} from '@/tg-mini/api'
-import type { ClientAccessPolicy, TgMiniConfig, User, VpnType } from '@/types'
+  getClientPolicies,
+  openvpnPermanentBlock,
+  openvpnTempBlock,
+  openvpnUnblock,
+  wgPermanentBlock,
+  wgTempBlock,
+  wgUnblock,
+} from '@/api/vpnAccess'
+import { deleteConfig, updateConfig } from '@/api/configs'
+import { deleteTgMeConfig, getTgConfig, getTgMeConfig, updateTgMeConfig } from '@/tg-mini/api'
+import type { ClientAccessPolicy, TgMeConfigDetails, TgMiniConfig, User, VpnConfig, VpnType } from '@/types'
 import type { ReactNode } from 'react'
 
 interface ConfigManagePanelProps {
   config: TgMiniConfig
   isAdmin: boolean
+  users: User[]
   onDeleted: () => void
   onUpdated: () => void
 }
@@ -55,18 +54,36 @@ function policyForConfig(policy: ClientAccessPolicy | null) {
 }
 
 async function blockClient(vpnType: VpnType, clientName: string, days: number) {
-  if (vpnType === 'openvpn') await tgOpenvpnTempBlock(clientName, days)
-  else if (vpnType === 'wireguard') await tgWgTempBlock(clientName, days)
+  if (vpnType === 'openvpn') await openvpnTempBlock(clientName, days)
+  else if (vpnType === 'wireguard') await wgTempBlock(clientName, days)
 }
 
 async function permanentBlockClient(vpnType: VpnType, clientName: string) {
-  if (vpnType === 'openvpn') await tgOpenvpnPermanentBlock(clientName)
-  else if (vpnType === 'wireguard') await tgWgPermanentBlock(clientName)
+  if (vpnType === 'openvpn') await openvpnPermanentBlock(clientName)
+  else if (vpnType === 'wireguard') await wgPermanentBlock(clientName)
 }
 
 async function unblockClient(vpnType: VpnType, clientName: string) {
-  if (vpnType === 'openvpn') await tgOpenvpnUnblock(clientName)
-  else if (vpnType === 'wireguard') await tgWgUnblock(clientName)
+  if (vpnType === 'openvpn') await openvpnUnblock(clientName)
+  else if (vpnType === 'wireguard') await wgUnblock(clientName)
+}
+
+async function fetchClientPolicy(
+  clientName: string,
+  vpnType: VpnType,
+): Promise<ClientAccessPolicy | null> {
+  const entry = (await getClientPolicies(clientName))[clientName]
+  if (!entry) return null
+  if (vpnType === 'openvpn') return entry.openvpn
+  if (vpnType === 'amneziawg2') return entry.amneziawg2 ?? null
+  return entry.wireguard
+}
+
+type ManagedConfig = TgMeConfigDetails & Partial<Pick<VpnConfig, 'owner_id' | 'owner_username'>>
+
+/** Абонент управляет своим конфигом на любом сервере, админ — списком активного узла. */
+function loadConfig(configId: number, isAdmin: boolean): Promise<ManagedConfig> {
+  return isAdmin ? getTgConfig(configId) : getTgMeConfig(configId)
 }
 
 function ManageSection({
@@ -105,14 +122,13 @@ function ManageSection({
   )
 }
 
-export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdated }: ConfigManagePanelProps) {
+export default function ConfigManagePanel({ config, isAdmin, users, onDeleted, onUpdated }: ConfigManagePanelProps) {
   const [loading, setLoading] = useState(true)
   const [description, setDescription] = useState('')
   const [certDays, setCertDays] = useState('3650')
   const [certExpiry, setCertExpiry] = useState<string | null>(null)
   const [ownerId, setOwnerId] = useState<number | null>(null)
   const [ownerUsername, setOwnerUsername] = useState<string | undefined>()
-  const [users, setUsers] = useState<User[]>([])
   const [policy, setPolicy] = useState<ClientAccessPolicy | null>(null)
   const [blockDays, setBlockDays] = useState('7')
   const [confirmPermBlock, setConfirmPermBlock] = useState(false)
@@ -120,14 +136,14 @@ export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdate
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
 
-  const vpnType = config.vpn_type as VpnType
+  const vpnType = config.vpn_type
   const tgBlockSupported = vpnType !== 'amneziawg2'
   const { isBlocked, status: blockStatus } = policyForConfig(policy)
 
   const reloadPolicy = async () => {
     if (!isAdmin) return
     try {
-      setPolicy(await getTgClientPolicy(config.client_name, vpnType))
+      setPolicy(await fetchClientPolicy(config.client_name, vpnType))
     } catch {
       setPolicy(null)
     }
@@ -139,18 +155,16 @@ export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdate
     setConfirmPermBlock(false)
     setFeedback(null)
     void Promise.all([
-      getTgPanelConfig(config.id),
-      isAdmin ? getTgClientPolicy(config.client_name, vpnType) : Promise.resolve(null),
-      isAdmin ? getTgPanelUsers() : Promise.resolve([] as User[]),
+      loadConfig(config.id, isAdmin),
+      isAdmin ? fetchClientPolicy(config.client_name, vpnType) : Promise.resolve(null),
     ])
-      .then(([details, policyData, panelUsers]) => {
+      .then(([details, policyData]) => {
         setDescription(details.description ?? '')
         setCertDays(String(details.cert_expire_days ?? 3650))
         setCertExpiry(formatCertExpiry(details))
-        setOwnerId(details.owner_id)
+        setOwnerId(details.owner_id ?? null)
         setOwnerUsername(details.owner_username ?? undefined)
         setPolicy(policyData)
-        setUsers(panelUsers)
       })
       .catch((err) => {
         setFeedback({
@@ -161,11 +175,14 @@ export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdate
       .finally(() => setLoading(false))
   }, [config.id, config.client_name, isAdmin, vpnType])
 
+  const saveConfig = isAdmin ? updateConfig : updateTgMeConfig
+  const removeConfig = isAdmin ? deleteConfig : deleteTgMeConfig
+
   const handleSaveDescription = async () => {
     setBusy('save')
     setFeedback(null)
     try {
-      await updateTgPanelConfig(config.id, { description: description.trim() || '' })
+      await saveConfig(config.id, { description: description.trim() || '' })
       setFeedback({ tone: 'success', text: 'Описание сохранено' })
       onUpdated()
     } catch (err) {
@@ -183,7 +200,7 @@ export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdate
     setBusy('owner')
     setFeedback(null)
     try {
-      await updateTgPanelConfig(config.id, { owner_id: ownerId })
+      await updateConfig(config.id, { owner_id: ownerId })
       setFeedback({ tone: 'success', text: 'Владелец изменён' })
       onUpdated()
     } catch (err) {
@@ -202,7 +219,7 @@ export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdate
     setBusy('renew')
     setFeedback(null)
     try {
-      const updated = await updateTgPanelConfig(config.id, { cert_expire_days: days })
+      const updated = await saveConfig(config.id, { cert_expire_days: days })
       setCertExpiry(formatCertExpiry(updated))
       setFeedback({ tone: 'success', text: 'Сертификат обновлён' })
       onUpdated()
@@ -277,7 +294,7 @@ export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdate
     setBusy('delete')
     setFeedback(null)
     try {
-      await deleteTgPanelConfig(config.id)
+      await removeConfig(config.id)
       window.Telegram?.WebApp.HapticFeedback?.notificationOccurred('success')
       onDeleted()
     } catch (err) {
@@ -488,7 +505,7 @@ export default function ConfigManagePanel({ config, isAdmin, onDeleted, onUpdate
       <ManageSection title="Удаление" summary="Безвозвратно" defaultOpen={false} tone="danger">
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">
-            Конфиг и файлы профиля будут удалены с активного узла
+            Конфиг и файлы профиля будут удалены с сервера
           </p>
           <Button
             type="button"

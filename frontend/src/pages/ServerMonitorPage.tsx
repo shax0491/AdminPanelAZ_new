@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDownToLine,
@@ -25,10 +25,8 @@ import {
   YAxis,
 } from 'recharts'
 import { ChartResponsive } from '@/components/monitoring/ChartResponsive'
+import { MONITORING_LEGEND_LABEL_STYLE } from '@/components/monitoring/monitoringChartTheme'
 import ResourceHistoryCharts from '@/components/monitoring/ResourceHistoryCharts'
-import DocsLink from '@/components/shared/DocsLink'
-import { DOCS } from '@/lib/docsUrls'
-import { Navigate } from 'react-router-dom'
 import {
   ApiError,
   getBandwidthChart,
@@ -37,7 +35,6 @@ import {
   getServerMetrics,
   getStreamTicket,
 } from '@/api/client'
-import { NodeBadge } from '@/components/NodeSelector'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import EmptyState from '@/components/ui/EmptyState'
 import Spinner from '@/components/ui/Spinner'
@@ -52,19 +49,23 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { useAuth } from '@/context/AuthContext'
+import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useNode } from '@/context/NodeContext'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useNotifications } from '@/context/NotificationContext'
 import { useProgress } from '@/context/ProgressContext'
 import { PercentBar } from '@/components/ui/percent-bar'
-import { formatDate, formatDateTime, formatTime } from '@/lib/datetime'
+import { bandwidthPointLabel } from '@/lib/bandwidthPointLabel'
+import { formatDateTime } from '@/lib/datetime'
+import { formatBytes } from '@/lib/trafficFormat'
 import { cn } from '@/lib/utils'
 import type { BandwidthChart, ResourceHistory, ServerMetrics } from '@/types'
 
-import { apiBase as API_BASE } from '@/lib/panelBase'
+import { buildServerMonitorWsUrl } from '@/lib/serverMonitorWs'
 
-const CHART_RX = 'hsl(187, 72%, 45%)'
-const CHART_TX = 'hsl(38, 92%, 50%)'
+// RX/TX — нейтральная пара bandwidth, не цвета протоколов.
+const CHART_RX = '#5D8AA8'
+const CHART_TX = '#8A94A6'
 
 const RANGE_LABELS: Record<'1d' | '7d' | '30d', string> = {
   '1d': '1 день',
@@ -77,7 +78,7 @@ const GROUP_LABELS: Record<string, string> = {
   vpn: 'VPN',
   antizapret: 'AntiZapret',
   openvpn: 'OpenVPN',
-  wireguard: 'WireGuard / AWG',
+  wireguard: 'WG/AWG 1.5',
 }
 
 function interfaceTransport(name: string): 'UDP' | 'TCP' | null {
@@ -133,14 +134,14 @@ function formatInterfaceLabel(
     return `${scope} · ${proto} (${name})`
   }
   if (scope && protocol === 'wireguard') {
-    return `${scope} · WireGuard / AWG (${name})`
+    return `${scope} · WG/AWG 1.5 (${name})`
   }
   if (protocol === 'openvpn') {
     const proto = transport ? `OpenVPN (${transport})` : 'OpenVPN'
     return `${proto} (${name})`
   }
   if (protocol === 'wireguard') {
-    return `WireGuard / AWG (${name})`
+    return `WG/AWG 1.5 (${name})`
   }
   return name
 }
@@ -155,10 +156,6 @@ function getUsageTextColor(percent: number) {
   if (percent >= 80) return 'text-destructive'
   if (percent >= 60) return 'text-amber-500'
   return 'text-emerald-500'
-}
-
-function formatGb(bytes: number) {
-  return `${(bytes / 1e9).toFixed(1)} GB`
 }
 
 function getInterfaceGroups(
@@ -176,10 +173,9 @@ type ResourceGaugeProps = {
   value: number
   icon: typeof Cpu
   sub?: string
-  unit?: string
 }
 
-function ResourceGauge({ label, value, icon: Icon, sub, unit = '%' }: ResourceGaugeProps) {
+function ResourceGauge({ label, value, icon: Icon, sub }: ResourceGaugeProps) {
   const clamped = Math.min(Math.max(value, 0), 100)
   return (
     <Card>
@@ -195,7 +191,7 @@ function ResourceGauge({ label, value, icon: Icon, sub, unit = '%' }: ResourceGa
             </div>
           </div>
           <span className={cn('mono text-2xl font-bold tabular-nums', getUsageTextColor(clamped))}>
-            {Number.isFinite(value) ? `${Math.round(value)}${unit}` : '—'}
+            {Number.isFinite(value) ? `${Math.round(value)}%` : '—'}
           </span>
         </div>
         <PercentBar
@@ -236,34 +232,142 @@ function LiveMetricCard({ label, value, icon: Icon, direction }: LiveMetricProps
   )
 }
 
+interface BandwidthPoint {
+  label: string
+  rx: number
+  tx: number
+}
+
+function bandwidthPoints(chart: BandwidthChart | null, range: '1d' | '7d' | '30d'): BandwidthPoint[] {
+  return (
+    chart?.labels?.flatMap((label, i) => {
+      const timestamp = chart.timestamps?.[i] ?? ''
+      if (!label && !timestamp) return []
+      return [
+        {
+          label: bandwidthPointLabel(range, label, timestamp),
+          rx: chart.rx_mbps[i] ?? 0,
+          tx: chart.tx_mbps[i] ?? 0,
+        },
+      ]
+    }) ?? []
+  )
+}
+
+/** Отдельно от страницы: живые показатели обновляют её каждые пару секунд, а график при этом тот же. */
+const BandwidthAreaChart = memo(function BandwidthAreaChart({ data }: { data: BandwidthPoint[] }) {
+  return (
+    <ChartResponsive height={300}>
+      {({ width, height }) => (
+        <AreaChart width={width} height={height} data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <defs>
+            <linearGradient id="bwRx" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="5%" stopColor={CHART_RX} stopOpacity={0.35} />
+              <stop offset="95%" stopColor={CHART_RX} stopOpacity={0.02} />
+            </linearGradient>
+            <linearGradient id="bwTx" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="5%" stopColor={CHART_TX} stopOpacity={0.35} />
+              <stop offset="95%" stopColor={CHART_TX} stopOpacity={0.02} />
+            </linearGradient>
+          </defs>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.15} vertical={false} />
+          <XAxis
+            dataKey="label"
+            tick={{ fontSize: 11 }}
+            tickLine={false}
+            axisLine={false}
+            interval="preserveStartEnd"
+          />
+          <YAxis
+            tick={{ fontSize: 11 }}
+            tickLine={false}
+            axisLine={false}
+            unit=" Mbps"
+            width={56}
+          />
+          <Tooltip
+            cursor={{ stroke: 'hsl(var(--muted-foreground))', strokeWidth: 1, strokeDasharray: '4 4' }}
+            formatter={(value, name) => [
+              `${Number(value ?? 0).toFixed(2)} Mbps`,
+              name === 'rx' ? 'Приём (RX)' : 'Передача (TX)',
+            ]}
+            labelFormatter={(label) => `Период: ${label}`}
+          />
+          <Legend formatter={(value) => (value === 'rx' ? 'Приём (RX)' : 'Передача (TX)')} labelStyle={MONITORING_LEGEND_LABEL_STYLE} />
+          <Area
+            type="monotone"
+            dataKey="rx"
+            name="rx"
+            stroke={CHART_RX}
+            fill="url(#bwRx)"
+            strokeWidth={2}
+            activeDot={{ r: 5, strokeWidth: 2, stroke: 'hsl(var(--background))' }}
+          />
+          <Area
+            type="monotone"
+            dataKey="tx"
+            name="tx"
+            stroke={CHART_TX}
+            fill="url(#bwTx)"
+            strokeWidth={2}
+            activeDot={{ r: 5, strokeWidth: 2, stroke: 'hsl(var(--background))' }}
+          />
+        </AreaChart>
+      )}
+    </ChartResponsive>
+  )
+})
+
+type LiveHostSnapshot = {
+  diskPercent: number | null
+  memoryUsed: number | null
+  memoryTotal: number | null
+  loadAverage: Record<string, number> | null
+  uptime: string | null
+  timestamp: string | null
+}
+
 export default function ServerMonitorPage() {
-  const { user } = useAuth()
   const { activeNode, loading: nodeLoading } = useNode()
-  const { error: notifyError, success } = useNotifications()
+  const { isEnabled } = useFeatureModules()
+  const resourceCollectionEnabled = isEnabled('resource_monitor') && isEnabled('resource_metrics')
+  const activeNodeId = activeNode?.id ?? null
+  const { error: notifyError, success, warning } = useNotifications()
   const { startGlobal, doneGlobal, withInline } = useProgress()
   const [metrics, setMetrics] = useState<ServerMetrics | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [liveCpu, setLiveCpu] = useState<number | null>(null)
   const [liveRam, setLiveRam] = useState<number | null>(null)
   const [liveBw, setLiveBw] = useState<{ rx: number; tx: number } | null>(null)
+  const [liveHost, setLiveHost] = useState<LiveHostSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [bwLoading, setBwLoading] = useState(false)
   const [wsConnected, setWsConnected] = useState(false)
+  const [wsError, setWsError] = useState<string | null>(null)
   const [iface, setIface] = useState('')
   const [ifaces, setIfaces] = useState<string[]>([])
   const [primaryInterface, setPrimaryInterface] = useState<string | null>(null)
   const [interfaceGroups, setInterfaceGroups] = useState<Record<string, string[]>>({})
   const [range, setRange] = useState<'1d' | '7d' | '30d'>('1d')
   const [resourceHistory, setResourceHistory] = useState<ResourceHistory | null>(null)
+  const [resourceHistoryKey, setResourceHistoryKey] = useState<string | null>(null)
+  const [resourceError, setResourceError] = useState<{ key: string; message: string } | null>(null)
   const [resourceLoading, setResourceLoading] = useState(false)
   const [resourcePeriod, setResourcePeriod] = useState<'1d' | '7d' | '30d'>('1d')
   const [bwChart, setBwChart] = useState<BandwidthChart | null>(null)
-  const wsRef = useRef<WebSocket | null>(null)
+  const [bwChartKey, setBwChartKey] = useState<string | null>(null)
+  const [bwError, setBwError] = useState<{ key: string; message: string } | null>(null)
+  // Ответы, начатые для прежнего узла/интерфейса/периода, к текущему экрану не относятся.
+  const nodeRequests = useLatestRequest(activeNodeId)
+  const bwRequests = useLatestRequest(`${activeNodeId}|${iface}|${range}`)
+  const historyRequests = useLatestRequest(`${activeNodeId}|${resourcePeriod}`)
 
   const loadMetrics = useCallback(async () => {
+    const isCurrent = nodeRequests.begin()
     try {
       const [m, ifData] = await Promise.all([getServerMetrics(), getServerInterfaces()])
+      if (!isCurrent()) return true
       setMetrics(m)
       setLoadError(null)
       const list = ifData.interfaces || []
@@ -271,118 +375,259 @@ export default function ServerMonitorPage() {
       setInterfaceGroups(ifData.groups || {})
       setPrimaryInterface(ifData.primary_interface ?? null)
       setIface((current) => {
+        // «Обновить» не должно менять выбор: основной интерфейс берём, только если выбора ещё нет.
+        if (list.includes(current)) return current
         const preferred = ifData.primary_interface
         if (preferred && list.includes(preferred)) return preferred
-        if (list.length && (!current || !list.includes(current))) return list[0]
-        return current || list[0] || ''
+        return list[0] ?? current
       })
-      return m
+      return true
     } catch (err) {
-      const message = err instanceof ApiError ? err.message : 'Ошибка загрузки метрик'
-      setLoadError(message)
-      notifyError(message)
-      return null
+      if (isCurrent()) {
+        const message = err instanceof ApiError ? err.message : 'Ошибка загрузки метрик'
+        setLoadError(message)
+        notifyError(message)
+      }
+      return false
     }
-  }, [notifyError])
+  }, [notifyError, nodeRequests])
 
   const loadBandwidth = useCallback(
     async (targetIface: string, targetRange: '1d' | '7d' | '30d') => {
-      if (!targetIface) return
+      if (!targetIface) return true
+      const isCurrent = bwRequests.begin()
+      const key = `${activeNodeId}|${targetIface}|${targetRange}`
       setBwLoading(true)
       try {
-        setBwChart(await getBandwidthChart(targetIface, targetRange))
+        const chart = await getBandwidthChart(targetIface, targetRange)
+        if (isCurrent()) {
+          setBwChart(chart)
+          setBwChartKey(key)
+          setBwError(null)
+        }
+        return true
       } catch (err) {
-        notifyError(err instanceof ApiError ? err.message : 'Ошибка vnStat')
+        if (isCurrent()) {
+          const message = err instanceof ApiError ? err.message : 'Ошибка vnStat'
+          setBwChart(null)
+          setBwChartKey(key)
+          setBwError({ key, message })
+          notifyError(message)
+        }
+        return false
       } finally {
-        setBwLoading(false)
+        if (isCurrent()) setBwLoading(false)
       }
     },
-    [notifyError],
+    [activeNodeId, notifyError, bwRequests],
   )
 
   const loadResourceHistory = useCallback(
     async (period: '1d' | '7d' | '30d') => {
+      const isCurrent = historyRequests.begin()
+      const key = `${activeNodeId}|${period}`
       setResourceLoading(true)
       try {
-        setResourceHistory(await getResourceHistory(period))
+        const hist = await getResourceHistory(period)
+        if (isCurrent()) {
+          setResourceHistory(hist)
+          setResourceHistoryKey(key)
+          setResourceError(null)
+        }
+        return true
       } catch (err) {
-        notifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки истории ресурсов')
+        if (isCurrent()) {
+          const message = err instanceof ApiError ? err.message : 'Ошибка загрузки истории ресурсов'
+          setResourceHistory(null)
+          setResourceHistoryKey(key)
+          setResourceError({ key, message })
+          notifyError(message)
+        }
+        return false
       } finally {
-        setResourceLoading(false)
+        if (isCurrent()) setResourceLoading(false)
       }
     },
-    [notifyError],
+    [activeNodeId, notifyError, historyRequests],
   )
 
+  const stateNodeIdRef = useRef(activeNodeId)
+  // Смена активного узла: метрики, график и история прежнего узла к новому не относятся.
   useEffect(() => {
-    if (user?.role !== 'admin' || nodeLoading) return
+    if (stateNodeIdRef.current === activeNodeId) return
+    stateNodeIdRef.current = activeNodeId
+    setMetrics(null)
+    setIface('')
+    setBwChart(null)
+    setBwChartKey(null)
+    setBwError(null)
+    setResourceHistory(null)
+    setResourceHistoryKey(null)
+    setResourceError(null)
+    setLiveCpu(null)
+    setLiveRam(null)
+    setLiveBw(null)
+    setLiveHost(null)
+    setWsError(null)
+    setLoadError(null)
+    setLoading(true)
+  }, [activeNodeId])
+
+  useEffect(() => {
+    if (nodeLoading) return
     startGlobal()
+    const startedForNode = activeNodeId
     loadMetrics()
       .finally(() => {
-        setLoading(false)
+        // Догоняющий ответ прежнего узла не должен гасить загрузку нового.
+        if (stateNodeIdRef.current === startedForNode) setLoading(false)
+        // Счётчик прогресса парный к startGlobal: снимать всегда.
         doneGlobal()
       })
-  }, [user?.role, nodeLoading, loadMetrics, activeNode?.id, startGlobal, doneGlobal])
+  }, [nodeLoading, loadMetrics, activeNodeId, startGlobal, doneGlobal])
 
   useEffect(() => {
-    if (user?.role !== 'admin' || !iface) return
+    if (!iface) return
     loadBandwidth(iface, range)
-  }, [user?.role, iface, range, loadBandwidth, activeNode?.id])
+  }, [iface, range, loadBandwidth, activeNodeId])
 
   useEffect(() => {
-    if (user?.role !== 'admin' || nodeLoading) return
+    if (nodeLoading) return
     loadResourceHistory(resourcePeriod)
-  }, [user?.role, nodeLoading, loadResourceHistory, resourcePeriod, activeNode?.id])
+  }, [nodeLoading, loadResourceHistory, resourcePeriod, activeNodeId])
 
   useEffect(() => {
-    if (user?.role !== 'admin' || !iface) return
+    setLiveCpu(null)
+    setLiveRam(null)
+    setLiveBw(null)
+    setLiveHost(null)
+    setWsError(null)
+    setWsConnected(false)
+    if (!iface) return
 
     let ws: WebSocket | null = null
     let attempt = 0
+    let reconnectTimer: number | null = null
+    let disposed = false
+    let lastNotified: string | null = null
 
-    const disconnect = () => {
-      attempt += 1
-      ws?.close()
+    const reportError = (message: string) => {
+      setWsError(message)
+      if (lastNotified !== message) {
+        lastNotified = message
+        notifyError(message)
+      }
+    }
+
+    const clearReconnect = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+    }
+
+    const closeSocket = () => {
+      const current = ws
       ws = null
-      wsRef.current = null
-      setWsConnected(false)
+      if (current) {
+        current.onclose = null
+        current.onerror = null
+        current.close()
+      }
+    }
+
+    const scheduleReconnect = () => {
+      if (disposed || (typeof document !== 'undefined' && document.hidden)) return
+      clearReconnect()
+      const delay = Math.min(30_000, 1_000 * 2 ** Math.min(5, Math.max(0, attempt - 1)))
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null
+        void connect()
+      }, delay)
     }
 
     const connect = async () => {
-      disconnect()
+      clearReconnect()
+      closeSocket()
+      if (disposed) return
+      attempt += 1
       const current = attempt
       let ticket: string
       try {
         ticket = await getStreamTicket('server_monitor')
-      } catch {
+      } catch (err) {
+        if (disposed || current !== attempt) return
+        reportError(err instanceof ApiError ? err.message : 'Не удалось подключиться к потоку метрик')
+        scheduleReconnect()
         return
       }
-      if (current !== attempt) return
-      const query = new URLSearchParams({ ticket, iface })
-      const wsUrl = `${API_BASE.replace('/api', '')}/api/server-monitor/ws?${query.toString()}`.replace('http', 'ws')
-      ws = new WebSocket(wsUrl)
-      wsRef.current = ws
+      if (disposed || current !== attempt) return
+      const socket = new WebSocket(buildServerMonitorWsUrl({ ticket, iface }))
+      ws = socket
 
-      ws.onopen = () => setWsConnected(true)
-      ws.onclose = () => setWsConnected(false)
-      ws.onerror = () => setWsConnected(false)
-      ws.onmessage = (ev) => {
+      socket.onopen = () => {
+        attempt = 0
+        setWsConnected(true)
+      }
+      socket.onclose = () => {
+        setWsConnected(false)
+        if (ws === socket) {
+          ws = null
+        }
+        scheduleReconnect()
+      }
+      socket.onerror = () => setWsConnected(false)
+      socket.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data)
-          setLiveCpu(data.cpu_percent)
-          setLiveRam(data.memory_percent)
+          if (typeof data.error === 'string' && data.error) {
+            setLiveCpu(null)
+            setLiveRam(null)
+            setLiveBw(null)
+            setLiveHost(null)
+            reportError(data.error)
+            return
+          }
+          if (typeof data.cpu_percent === 'number') setLiveCpu(data.cpu_percent)
+          if (typeof data.memory_percent === 'number') setLiveRam(data.memory_percent)
           if (data.bandwidth) {
             setLiveBw({ rx: data.bandwidth.rx_mbps_latest, tx: data.bandwidth.tx_mbps_latest })
+          } else {
+            setLiveBw(null)
           }
+          const hasHostFields =
+            typeof data.disk_percent === 'number' ||
+            typeof data.memory_used === 'number' ||
+            typeof data.memory_total === 'number' ||
+            (data.load_average && typeof data.load_average === 'object') ||
+            typeof data.uptime === 'string' ||
+            typeof data.timestamp === 'string'
+          if (hasHostFields) {
+            setLiveHost((prev) => ({
+              diskPercent: typeof data.disk_percent === 'number' ? data.disk_percent : (prev?.diskPercent ?? null),
+              memoryUsed: typeof data.memory_used === 'number' ? data.memory_used : (prev?.memoryUsed ?? null),
+              memoryTotal: typeof data.memory_total === 'number' ? data.memory_total : (prev?.memoryTotal ?? null),
+              loadAverage:
+                data.load_average && typeof data.load_average === 'object'
+                  ? data.load_average
+                  : (prev?.loadAverage ?? null),
+              uptime: typeof data.uptime === 'string' ? data.uptime : (prev?.uptime ?? null),
+              timestamp: typeof data.timestamp === 'string' ? data.timestamp : (prev?.timestamp ?? null),
+            }))
+          }
+          setWsError(null)
+          lastNotified = null
         } catch {
-          /* ignore */
+          reportError('Некорректный ответ потока метрик сервера')
         }
       }
     }
 
     const onVisibility = () => {
       if (document.hidden) {
-        disconnect()
+        closeSocket()
+        clearReconnect()
+        setWsConnected(false)
         return
       }
       void connect()
@@ -394,100 +639,92 @@ export default function ServerMonitorPage() {
     document.addEventListener('visibilitychange', onVisibility)
 
     return () => {
-      disconnect()
+      disposed = true
+      clearReconnect()
+      closeSocket()
+      setWsConnected(false)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [user?.role, iface, activeNode?.id])
+  }, [iface, activeNode?.id, notifyError])
 
   const handleRefresh = async () => {
     setRefreshing(true)
     try {
+      let allOk = true
       await withInline(async () => {
-        await loadMetrics()
-        await loadBandwidth(iface, range)
-        await loadResourceHistory(resourcePeriod)
+        const metricsOk = await loadMetrics()
+        const bwOk = await loadBandwidth(iface, range)
+        const historyOk = await loadResourceHistory(resourcePeriod)
+        allOk = metricsOk && bwOk && historyOk
       }, 'Обновление метрик сервера...')
-      success('Метрики сервера обновлены')
+      if (allOk) success('Метрики сервера обновлены')
+      else warning('Часть данных сервера обновить не удалось')
     } finally {
       setRefreshing(false)
     }
   }
 
-  if (user?.role !== 'admin') {
-    return <Navigate to="/" replace />
-  }
+  const bwKey = `${activeNodeId}|${iface}|${range}`
+  const activeBwChart = bwChartKey === bwKey ? bwChart : null
+  const activeBwError = bwError?.key === bwKey ? bwError.message : null
+  const chartData = useMemo(() => bandwidthPoints(activeBwChart, range), [activeBwChart, range])
 
   if (loading) {
-    return <Spinner label="Загрузка метрик сервера..." className="py-16" />
+    return <Spinner label="Загрузка метрик сервера..." className="py-8" />
   }
 
   const nodeOffline = activeNode?.status === 'offline'
   const nodeUnknown = activeNode?.status === 'unknown'
-  const metricsUnavailable = !!loadError || (!metrics && !liveCpu && !liveRam)
+  const metricsUnavailable = !metrics && liveCpu === null && liveRam === null
 
   const cpu = liveCpu ?? metrics?.cpu_percent ?? 0
   const ram = liveRam ?? metrics?.memory_percent ?? 0
-  const disk = metrics?.disk_percent ?? 0
-  const ramSub = metrics
-    ? `${formatGb(metrics.memory_used)} / ${formatGb(metrics.memory_total)}`
-    : undefined
+  const disk = liveHost?.diskPercent ?? metrics?.disk_percent ?? 0
+  const memoryUsed = liveHost?.memoryUsed ?? metrics?.memory_used ?? null
+  const memoryTotal = liveHost?.memoryTotal ?? metrics?.memory_total ?? null
+  const ramSub =
+    memoryUsed !== null && memoryTotal !== null
+      ? `${formatBytes(memoryUsed)} / ${formatBytes(memoryTotal)}`
+      : undefined
+  const loadAverage = liveHost?.loadAverage ?? metrics?.load_average
+  const uptime = liveHost?.uptime ?? metrics?.uptime
+  const snapshotTimestamp = liveHost?.timestamp ?? metrics?.timestamp
 
-  const chartData =
-    bwChart?.labels?.map((label, i) => ({
-      label: bwChart.timestamps?.[i]
-        ? range === '1d'
-          ? formatTime(bwChart.timestamps[i], { hour: '2-digit', minute: '2-digit' })
-          : formatDate(bwChart.timestamps[i], { day: '2-digit', month: '2-digit' })
-        : label,
-      rx: bwChart.rx_mbps[i] ?? 0,
-      tx: bwChart.tx_mbps[i] ?? 0,
-    })) ?? []
   const bandwidthAxisCaption =
-    bwChart?.timestamps?.length && bwChart.time_base === 'node_local'
-      ? `Ось: пояс профиля · данные vnStat собраны в TZ узла (${bwChart.node_timezone ?? 'UTC'})`
-      : bwChart
+    activeBwChart?.timestamps?.length && activeBwChart.time_base === 'node_local'
+      ? range === '1d'
+        ? `Ось: пояс профиля · данные vnStat собраны в TZ узла (${activeBwChart.node_timezone ?? 'UTC'})`
+        : `Ось: календарные дни в TZ узла (${activeBwChart.node_timezone ?? 'UTC'})`
+      : activeBwChart
         ? 'Ось: локальное время узла (TZ неизвестен)'
         : null
 
+  const resourceKey = `${activeNodeId}|${resourcePeriod}`
+  const activeResourceHistory = resourceHistoryKey === resourceKey ? resourceHistory : null
+  const activeResourceError = resourceError?.key === resourceKey ? resourceError.message : null
+
   const interfaceList = ifaces.length ? ifaces : iface ? [iface] : []
   const selectedGroups = getInterfaceGroups(iface, interfaceGroups)
+  const wsBadge = wsConnected ? (
+    <Badge variant="success" className="gap-1 text-[10px]">
+      <Wifi size={10} />
+      Live
+    </Badge>
+  ) : (
+    <Badge variant="secondary" className="gap-1 text-[10px]">
+      <WifiOff size={10} />
+      WS
+    </Badge>
+  )
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-        <div className="flex items-start gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-primary/10 text-primary">
-            <Cpu size={22} />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-2xl font-bold tracking-tight">Сервер</h2>
-              <NodeBadge name={activeNode?.name ?? metrics?.node_name} status={activeNode?.status} />
-              {wsConnected ? (
-                <Badge variant="success" className="gap-1 text-[10px]">
-                  <Wifi size={10} />
-                  Live
-                </Badge>
-              ) : (
-                <Badge variant="secondary" className="gap-1 text-[10px]">
-                  <WifiOff size={10} />
-                  WS
-                </Badge>
-              )}
-            </div>
-            <p className="text-sm text-muted-foreground">
-              CPU, RAM, диск и трафик vnStat · Live RX/TX через WebSocket
-              {metrics?.hostname ? ` · ${metrics.hostname}` : ''}
-            </p>
-          </div>
-        </div>
-        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
-          <DocsLink href={DOCS.serverMonitor} variant="button" />
-          <Button variant="outline" className="w-full sm:w-auto" onClick={handleRefresh} disabled={refreshing}>
-            <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
-            Обновить
-          </Button>
-        </div>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {wsBadge}
+        <Button variant="outline" size="sm" onClick={handleRefresh} disabled={refreshing}>
+          <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
+          Обновить
+        </Button>
       </div>
 
       <SettingsAlert variant="info" title="Данные активного узла">
@@ -506,6 +743,25 @@ export default function ServerMonitorPage() {
       {nodeUnknown && !nodeOffline && (
         <SettingsAlert variant="warning" title="Статус узла неизвестен">
           Связь с узлом не подтверждена. Запустите проверку здоровья на странице «Узлы».
+        </SettingsAlert>
+      )}
+
+      {loadError && !metricsUnavailable && (
+        <SettingsAlert variant="warning" title="Не удалось обновить метрики">
+          {loadError}
+        </SettingsAlert>
+      )}
+
+      {wsError && (
+        <SettingsAlert variant="warning" title="Поток метрик недоступен">
+          {wsError}
+        </SettingsAlert>
+      )}
+
+      {!resourceCollectionEnabled && (
+        <SettingsAlert variant="info" title="Сбор метрик ресурсов отключён">
+          История CPU/RAM/диска не пополняется: в настройках разделов выключен «Мониторинг нагрузки CPU/RAM» или
+          «Метрики ресурсов VPN-узлов».
         </SettingsAlert>
       )}
 
@@ -551,15 +807,16 @@ export default function ServerMonitorPage() {
           </div>
 
           <ResourceHistoryCharts
-            data={resourceHistory}
+            data={activeResourceHistory}
+            error={activeResourceError}
             loading={resourceLoading}
             period={resourcePeriod}
             onPeriodChange={setResourcePeriod}
             showLatestSummary={false}
             title="История CPU / RAM / Диск"
             description={`Снимки каждые ~60 с · ${RANGE_LABELS[resourcePeriod]}${
-              resourceHistory && resourceHistory.sample_count > 0
-                ? ` · ${resourceHistory.sample_count} точек`
+              activeResourceHistory && activeResourceHistory.sample_count > 0
+                ? ` · ${activeResourceHistory.sample_count} точек`
                 : ''
             }`}
           />
@@ -585,10 +842,10 @@ export default function ServerMonitorPage() {
                     <Clock size={16} />
                   </div>
                 </div>
-                <div className="mono mt-2 text-2xl font-bold tracking-tight">{metrics?.uptime || '—'}</div>
-                {metrics?.timestamp && (
+                <div className="mono mt-2 text-2xl font-bold tracking-tight">{uptime || '—'}</div>
+                {snapshotTimestamp && (
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Снимок: {formatDateTime(metrics.timestamp)}
+                    Снимок: {formatDateTime(snapshotTimestamp)}
                   </p>
                 )}
               </CardContent>
@@ -632,77 +889,27 @@ export default function ServerMonitorPage() {
             <CardContent>
               {bwLoading ? (
                 <Spinner label="Загрузка графика..." className="py-12" />
-              ) : bwChart?.error ? (
+              ) : activeBwError ? (
+                <EmptyState
+                  icon={Network}
+                  title="Не удалось загрузить трафик"
+                  description={activeBwError}
+                  className="py-8"
+                />
+              ) : activeBwChart?.error ? (
                 <EmptyState
                   icon={Network}
                   title="vnStat недоступен"
                   description={
-                    bwChart.error.includes('vnstat не установлен')
+                    activeBwChart.error.includes('vnstat не установлен')
                       ? `${activeNode?.is_local ? 'На этом сервере' : `На узле «${activeNode?.name ?? metrics?.node_name ?? 'удалённый'}»`} не установлен vnStat. Подключитесь по SSH к VPN-узлу и выполните: apt install -y vnstat && sudo ./scripts/setup-vnstat.sh`
-                      : bwChart.error
+                      : activeBwChart.error
                   }
                   className="py-8"
                 />
               ) : chartData.length > 0 ? (
                 <>
-                  <ChartResponsive height={300}>
-                    {({ width, height }) => (
-                  <AreaChart width={width} height={height} data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                    <defs>
-                      <linearGradient id="bwRx" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={CHART_RX} stopOpacity={0.35} />
-                        <stop offset="95%" stopColor={CHART_RX} stopOpacity={0.02} />
-                      </linearGradient>
-                      <linearGradient id="bwTx" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={CHART_TX} stopOpacity={0.35} />
-                        <stop offset="95%" stopColor={CHART_TX} stopOpacity={0.02} />
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" opacity={0.15} vertical={false} />
-                    <XAxis
-                      dataKey="label"
-                      tick={{ fontSize: 11 }}
-                      tickLine={false}
-                      axisLine={false}
-                      interval="preserveStartEnd"
-                    />
-                    <YAxis
-                      tick={{ fontSize: 11 }}
-                      tickLine={false}
-                      axisLine={false}
-                      unit=" Mbps"
-                      width={56}
-                    />
-                    <Tooltip
-                      cursor={{ stroke: 'hsl(var(--muted-foreground))', strokeWidth: 1, strokeDasharray: '4 4' }}
-                      formatter={(value, name) => [
-                        `${Number(value ?? 0).toFixed(2)} Mbps`,
-                        name === 'rx' ? 'Приём (RX)' : 'Передача (TX)',
-                      ]}
-                      labelFormatter={(label) => `Период: ${label}`}
-                    />
-                    <Legend formatter={(value) => (value === 'rx' ? 'Приём (RX)' : 'Передача (TX)')} />
-                    <Area
-                      type="monotone"
-                      dataKey="rx"
-                      name="rx"
-                      stroke={CHART_RX}
-                      fill="url(#bwRx)"
-                      strokeWidth={2}
-                      activeDot={{ r: 5, strokeWidth: 2, stroke: 'hsl(var(--background))' }}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="tx"
-                      name="tx"
-                      stroke={CHART_TX}
-                      fill="url(#bwTx)"
-                      strokeWidth={2}
-                      activeDot={{ r: 5, strokeWidth: 2, stroke: 'hsl(var(--background))' }}
-                    />
-                  </AreaChart>
-                    )}
-                  </ChartResponsive>
+                  <BandwidthAreaChart data={chartData} />
                   {bandwidthAxisCaption && <p className="mt-2 text-xs text-muted-foreground">{bandwidthAxisCaption}</p>}
                 </>
               ) : (
@@ -720,7 +927,7 @@ export default function ServerMonitorPage() {
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
                 <Gauge size={18} />
-                Load average
+                Средняя загрузка
               </CardTitle>
               <CardDescription>Средняя загрузка системы за 1, 5 и 15 минут</CardDescription>
             </CardHeader>
@@ -731,7 +938,7 @@ export default function ServerMonitorPage() {
                   { key: 'load_5m', label: '5 мин' },
                   { key: 'load_15m', label: '15 мин' },
                 ].map(({ key, label }) => {
-                  const value = metrics?.load_average?.[key]
+                  const value = loadAverage?.[key]
                   return (
                     <div key={key} className="rounded-lg border bg-muted/30 px-4 py-3 text-center">
                       <p className="text-xs text-muted-foreground">{label}</p>

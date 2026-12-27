@@ -36,7 +36,7 @@ const COLUMNS: { key: UsersSortKey | null; label: string; className?: string }[]
   { key: null, label: 'Действия', className: 'text-right' },
 ]
 
-export interface UsersTableProps {
+interface UsersTableProps {
   users: User[]
   selectedIds: number[]
   onSelectChange: (id: number, checked: boolean) => void
@@ -202,7 +202,7 @@ export default function UsersTable({
                           <DropdownMenuItem onClick={() => onResume(user)}>
                             <Play size={14} /> Возобновить
                           </DropdownMenuItem>
-                        ) : (
+                        ) : user.role === 'admin' ? null : (
                           <DropdownMenuItem onClick={() => onSuspend(user)}>
                             <PauseCircle size={14} /> Приостановить
                           </DropdownMenuItem>

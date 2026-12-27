@@ -6,6 +6,7 @@ import ProxyLinkBadge from '@/components/proxy/ProxyLinkBadge'
 import { NodeStatusBadge } from '@/components/NodeSelector'
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
+import { isNodeHaReplica } from '@/lib/nodeHa'
 import { cn } from '@/lib/utils'
 import type { Node, NodeSyncGroup, NodeTransportId } from '@/types'
 import NodeActions from './NodeActions'
@@ -27,6 +28,7 @@ export type NodeActionHandlers = {
   onRestart: () => void
   onRotateKey: () => void
   onTransportChange: (transport: NodeTransportId) => void
+  onConfigureSsh?: () => void
   onEdit: () => void
   onDelete: () => void
   onAssignToUsers?: () => void
@@ -156,6 +158,7 @@ function NodeCardBody({
       <NodeActions
         node={node}
         isActive={actions.isActive}
+        isReplica={isNodeHaReplica(node.id, syncGroups)}
         isProxy={usesProxyAgent(node)}
         healthLoading={actions.healthLoading}
         activateLoading={actions.activateLoading}
@@ -166,6 +169,7 @@ function NodeCardBody({
         onRestart={actions.onRestart}
         onRotateKey={actions.onRotateKey}
         onTransportChange={actions.onTransportChange}
+        onConfigureSsh={actions.onConfigureSsh}
         onEdit={actions.onEdit}
         onDelete={actions.onDelete}
       />

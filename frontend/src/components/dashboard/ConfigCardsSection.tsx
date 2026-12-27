@@ -1,7 +1,4 @@
 import {
-  awg2PermanentBlock,
-  awg2TempBlock,
-  awg2Unblock,
   ApiError,
   bulkConfigOp,
   createConfigTag,
@@ -9,15 +6,8 @@ import {
   deleteConfigTag,
   getConfigTags,
   getOpenVpnGroup,
-  openvpnPermanentBlock,
-  openvpnTempBlock,
-  openvpnUnblock,
   setOpenVpnGroup,
-  wgPermanentBlock,
-  wgTempBlock,
-  wgUnblock,
 } from '@/api/client'
-import { createPortalLink } from '@/api/portal'
 import ClientActionsDialog from '@/components/dashboard/ClientActionsDialog'
 import ConfigCard from '@/components/dashboard/ConfigCard'
 import ConfigCardViewSettings from '@/components/dashboard/ConfigCardViewSettings'
@@ -29,10 +19,21 @@ import { Button } from '@/components/ui/button'
 import { CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useFeatureModules } from '@/context/FeatureModulesContext'
 import { useProgress } from '@/context/ProgressContext'
 import { useHaReplicaReadonly } from '@/hooks/useHaReplicaReadonly'
+import {
+  CLIENTS_TRAFFIC_PERIOD_OPTIONS,
+  type ClientsTrafficPeriod,
+} from '@/lib/clientsTrafficPeriod'
 import {
   configMatchesTab,
   getConfigLocalIp,
@@ -40,13 +41,22 @@ import {
   isConfigConnected,
   matchesFilter,
   matchesPresenceFilter,
-  protocolLabel,
   type ClientConnectionMap,
   type ClientFilter,
   type ClientPresenceFilter,
   type ProtocolTab,
 } from '@/lib/configCardUtils'
+import { protocolModuleLabel } from '@/lib/vpnTypes'
+import { pluralRu } from '@/lib/plural'
 import { configOwnerCandidates } from '@/lib/configOwners'
+import { parseBulkActionDays, resolveBulkTargets } from '@/lib/bulkConfigOps'
+import { describeBulkConfigOpTask } from '@/lib/bulkConfigOpTask'
+import {
+  copyConfigPortalLink,
+  permanentBlockConfig,
+  tempBlockConfig,
+  unblockConfig,
+} from '@/lib/configAccessOps'
 import {
   DEFAULT_CONFIG_CARD_VIEW_PREFS,
   gridColsClass,
@@ -69,7 +79,9 @@ import { useEffect, useMemo, useState } from 'react'
 
 interface ConfigCardsSectionProps {
   configs: VpnConfig[]
+  activeNodeId?: number | null
   policies: Record<string, ClientPoliciesResponseEntry>
+  policiesError?: string | null
   visibilityPolicy: VisibleVpnProfilesPolicy | null
   userRole: UserRole
   currentUserId?: number
@@ -77,23 +89,31 @@ interface ConfigCardsSectionProps {
   ownerCandidates?: User[]
   connectionMap?: ClientConnectionMap | null
   filesLoading?: boolean
+  trafficPeriod: ClientsTrafficPeriod
+  onTrafficPeriodChange: (period: ClientsTrafficPeriod) => void
   onRefresh: () => Promise<void>
-  onQr: (config: VpnConfig, path: string, filename: string) => Promise<void>
   onDownload: (config: VpnConfig, path: string, filename: string) => Promise<void>
   onNotifySuccess: (msg: string) => void
+  onNotifyWarning: (msg: string) => void
   onNotifyError: (msg: string) => void
 }
 
+/** Вкладки идут отдельно по модулям: WG и AWG 1.5 управляются раздельно. */
 const TAB_ORDER: ProtocolTab[] = ['openvpn', 'amneziawg2', 'amneziawg3', 'amneziawg', 'wireguard']
 
+function tabLabel(tab: ProtocolTab): string {
+  return protocolModuleLabel(tab)
+}
+
 type ConfirmAction = 'delete' | 'block' | 'unblock' | null
-type BulkAction = 'block_temp' | 'block_perm' | 'unblock' | 'delete' | 'renew_cert' | 'change_owner' | null
-type LoadingKey = `${number}-${'download' | 'qr' | 'block' | 'unblock' | 'delete' | 'portal-copy'}` | null
+type BulkAction = 'block_temp' | 'unblock' | 'delete' | 'renew_cert' | 'change_owner' | null
+type LoadingKey = `${number}-${'download' | 'block' | 'unblock' | 'delete' | 'portal-copy'}` | null
 
 function useVisibleTabs(visibilityPolicy: VisibleVpnProfilesPolicy | null, userRole: UserRole): ProtocolTab[] {
   const { isEnabled } = useFeatureModules()
   return TAB_ORDER.filter((tab) => {
-    if (userRole !== 'admin' && visibilityPolicy) {
+    if (userRole !== 'admin') {
+      if (!visibilityPolicy) return false
       if (!visibilityPolicy.protocols.includes(tab)) return false
       if (tab === 'openvpn' && visibilityPolicy.openvpn_groups.length === 0) return false
     }
@@ -107,7 +127,9 @@ function useVisibleTabs(visibilityPolicy: VisibleVpnProfilesPolicy | null, userR
 
 export default function ConfigCardsSection({
   configs,
+  activeNodeId = null,
   policies,
+  policiesError = null,
   visibilityPolicy,
   userRole,
   currentUserId,
@@ -115,16 +137,17 @@ export default function ConfigCardsSection({
   ownerCandidates = [],
   connectionMap = null,
   filesLoading = false,
+  trafficPeriod,
+  onTrafficPeriodChange,
   onRefresh,
-  onQr,
   onDownload,
   onNotifySuccess,
+  onNotifyWarning,
   onNotifyError,
 }: ConfigCardsSectionProps) {
   const { isEnabled } = useFeatureModules()
   const haReplicaReadonly = useHaReplicaReadonly()
   const { trackBackgroundTask } = useProgress()
-  const qrDownloadsEnabled = isEnabled('qr_downloads')
   const trafficLinkEnabled = isEnabled('traffic_sync')
   const clientPortalEnabled = isEnabled('client_portal')
   const visibleTabs = useVisibleTabs(visibilityPolicy, userRole)
@@ -137,7 +160,7 @@ export default function ConfigCardsSection({
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<ClientFilter>('all')
   const [presenceFilter, setPresenceFilter] = useState<ClientPresenceFilter>('all')
-  const [selectedConfig, setSelectedConfig] = useState<VpnConfig | null>(null)
+  const [selectedConfigId, setSelectedConfigId] = useState<number | null>(null)
   const [selectedTab, setSelectedTab] = useState<ProtocolTab>('openvpn')
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null)
   const [confirmTarget, setConfirmTarget] = useState<VpnConfig | null>(null)
@@ -170,6 +193,11 @@ export default function ConfigCardsSection({
 
   const isAdmin = userRole === 'admin'
   const openvpnTabEnabled = visibleTabs.includes('openvpn')
+  // The dialog follows the refreshed list instead of a snapshot taken at click time.
+  const selectedConfig = useMemo(
+    () => (selectedConfigId == null ? null : configs.find((c) => c.id === selectedConfigId) ?? null),
+    [configs, selectedConfigId],
+  )
 
   useEffect(() => {
     if (!openvpnTabEnabled) return
@@ -184,11 +212,28 @@ export default function ConfigCardsSection({
   }, [openvpnTabEnabled])
 
   useEffect(() => {
+    setTagFilterIds([])
+    setSelectedIds(new Set())
+    setAllTags([])
+  }, [activeNodeId])
+
+  useEffect(() => {
     if (!isAdmin) return
+    let cancelled = false
     void getConfigTags()
-      .then(setAllTags)
-      .catch(() => setAllTags([]))
-  }, [isAdmin, configs.length])
+      .then((tags) => {
+        if (!cancelled) setAllTags(tags)
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setAllTags([])
+          onNotifyError(err instanceof ApiError ? err.message : 'Ошибка загрузки тегов')
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeNodeId, configs, isAdmin, onNotifyError])
 
   const matchesTagFilter = (config: VpnConfig) => {
     if (!tagFilterIds.length) return true
@@ -204,7 +249,7 @@ export default function ConfigCardsSection({
           .filter((c) => configMatchesTab(c, tab))
           .filter((c) => matchesTagFilter(c))
           .filter((c) => !q || c.client_name.toLowerCase().includes(q))
-          .filter((c) => matchesFilter(c, tab, filter, getPolicyForConfig(c, policies)))
+          .filter((c) => matchesFilter(c, filter, getPolicyForConfig(c, policies)))
           .filter((c) =>
             matchesPresenceFilter(
               c,
@@ -247,7 +292,7 @@ export default function ConfigCardsSection({
 
   const setCardLoading = (
     configId: number,
-    action: 'download' | 'qr' | 'block' | 'unblock' | 'delete' | 'portal-copy' | null,
+    action: 'download' | 'block' | 'unblock' | 'delete' | 'portal-copy' | null,
   ) => {
     setLoadingAction(action ? `${configId}-${action}` : null)
   }
@@ -255,9 +300,12 @@ export default function ConfigCardsSection({
   const copyPortalLink = async (config: VpnConfig) => {
     setCardLoading(config.id, 'portal-copy')
     try {
-      const link = await createPortalLink(config.client_name)
-      await navigator.clipboard.writeText(link.url)
-      onNotifySuccess('Ссылка портала скопирована')
+      const result = await copyConfigPortalLink(config.client_name)
+      onNotifySuccess(
+        result.copied
+          ? 'Ссылка портала скопирована'
+          : 'Ссылка портала создана — скопируйте её вручную',
+      )
     } catch (err) {
       onNotifyError(err instanceof ApiError ? err.message : 'Ошибка ссылки портала')
     } finally {
@@ -271,17 +319,6 @@ export default function ConfigCardsSection({
       await onDownload(config, path, filename)
     } catch (err) {
       onNotifyError(err instanceof ApiError ? err.message : 'Ошибка скачивания')
-    } finally {
-      setCardLoading(config.id, null)
-    }
-  }
-
-  const handleCardQr = async (config: VpnConfig, path: string, filename: string) => {
-    setCardLoading(config.id, 'qr')
-    try {
-      await onQr(config, path, filename)
-    } catch (err) {
-      onNotifyError(err instanceof ApiError ? err.message : 'Ошибка генерации QR')
     } finally {
       setCardLoading(config.id, null)
     }
@@ -304,26 +341,18 @@ export default function ConfigCardsSection({
     setCardLoading(confirmTarget.id, confirmAction)
     try {
       const name = confirmTarget.client_name
-      const isOvpn = confirmTarget.vpn_type === 'openvpn'
-      const isAwg2 = confirmTarget.vpn_type === 'amneziawg2'
 
       if (confirmAction === 'delete') {
         await deleteConfig(confirmTarget.id)
         onNotifySuccess(`Клиент «${name}» удалён`)
-        if (selectedConfig?.id === confirmTarget.id) setSelectedConfig(null)
+        if (selectedConfigId === confirmTarget.id) setSelectedConfigId(null)
         closeConfirm()
         await onRefresh()
         return
       }
 
       if (confirmAction === 'unblock') {
-        if (isOvpn) {
-          await openvpnUnblock(name)
-        } else if (isAwg2) {
-          await awg2Unblock(name)
-        } else {
-          await wgUnblock(name)
-        }
+        await unblockConfig(confirmTarget)
         onNotifySuccess('Блокировка снята')
         closeConfirm()
         await onRefresh()
@@ -337,14 +366,10 @@ export default function ConfigCardsSection({
           return
         }
         if (days >= 3650) {
-          if (isOvpn) await openvpnPermanentBlock(name)
-          else if (isAwg2) await awg2PermanentBlock(name)
-          else await wgPermanentBlock(name)
+          await permanentBlockConfig(confirmTarget)
           onNotifySuccess('Клиент заблокирован до ручной разблокировки')
         } else {
-          if (isOvpn) await openvpnTempBlock(name, days)
-          else if (isAwg2) await awg2TempBlock(name, days)
-          else await wgTempBlock(name, days)
+          await tempBlockConfig(confirmTarget, days)
           onNotifySuccess(`Клиент заблокирован на ${days} дн.`)
         }
         closeConfirm()
@@ -360,11 +385,10 @@ export default function ConfigCardsSection({
 
   const getCardLoading = (
     configId: number,
-  ): 'download' | 'qr' | 'block' | 'unblock' | 'delete' | 'portal-copy' | null => {
+  ): 'download' | 'block' | 'unblock' | 'delete' | 'portal-copy' | null => {
     if (!loadingAction?.startsWith(`${configId}-`)) return null
     return loadingAction.split('-').slice(1).join('-') as
       | 'download'
-      | 'qr'
       | 'block'
       | 'unblock'
       | 'delete'
@@ -440,6 +464,11 @@ export default function ConfigCardsSection({
 
   const clearSelection = () => setSelectedIds(new Set())
 
+  const clearFilters = () => {
+    setSelectedIds(new Set())
+    setTagFilterIds([])
+  }
+
   const openBulkAction = (action: Exclude<BulkAction, null>) => {
     setBulkAction(action)
     if (action === 'change_owner' && bulkOwnerId == null) {
@@ -448,10 +477,14 @@ export default function ConfigCardsSection({
     }
   }
 
+  const bulkTargets = useMemo(
+    () => resolveBulkTargets(configs, selectedIds, tagFilterIds),
+    [configs, selectedIds, tagFilterIds],
+  )
+
   const runBulkAction = async () => {
     if (!bulkAction) return
-    const configIds = [...selectedIds]
-    const tagIds = tagFilterIds
+    const { configIds, tagIds } = resolveBulkTargets(configs, selectedIds, tagFilterIds)
     if (!configIds.length && !tagIds.length) {
       onNotifyError('Выберите клиентов или фильтр по тегу')
       return
@@ -460,22 +493,39 @@ export default function ConfigCardsSection({
       onNotifyError('Выберите нового владельца')
       return
     }
+    const days = parseBulkActionDays(bulkDays)
+    if ((bulkAction === 'block_temp' || bulkAction === 'renew_cert') && days == null) {
+      onNotifyError(
+        bulkAction === 'renew_cert'
+          ? 'Срок сертификата: от 1 до 3650 дней'
+          : 'Срок блокировки: от 1 до 3650 дней',
+      )
+      return
+    }
     setBulkBusy(true)
     try {
-      const days = Number.parseInt(bulkDays, 10)
       const resp = await bulkConfigOp({
         operation: bulkAction,
         config_ids: configIds,
         tag_ids: tagIds,
-        block_days: bulkAction === 'block_temp' ? days : undefined,
-        renew_cert_days: bulkAction === 'renew_cert' ? days : undefined,
+        block_days: bulkAction === 'block_temp' ? days ?? undefined : undefined,
+        renew_cert_days: bulkAction === 'renew_cert' ? days ?? undefined : undefined,
         owner_id: bulkAction === 'change_owner' ? bulkOwnerId ?? undefined : undefined,
       })
       setBulkAction(null)
       clearSelection()
       trackBackgroundTask(resp.task_id, {
-        okMessage: 'Массовая операция завершена',
-        onComplete: () => void onRefresh(),
+        onComplete: (task) => {
+          const notice = describeBulkConfigOpTask(task)
+          if (notice.type === 'success') onNotifySuccess(notice.message)
+          else if (notice.type === 'warning') onNotifyWarning(notice.message)
+          else onNotifyError(notice.message)
+          void onRefresh()
+        },
+        onError: (task, message) => {
+          onNotifyError(task?.error || task?.message || message)
+          void onRefresh()
+        },
       })
       onNotifySuccess('Массовая операция запущена')
     } catch (err) {
@@ -500,23 +550,47 @@ export default function ConfigCardsSection({
               </CardTitle>
               <CardDescription className="mt-1">
                 {activeCount > 0
-                  ? `${configs.length} конфигураци${configs.length === 1 ? 'я' : configs.length < 5 ? 'и' : 'й'} · ${activeCount} в текущей вкладке`
+                  ? `${configs.length} ${pluralRu(configs.length, ['конфигурация', 'конфигурации', 'конфигураций'])} · ${activeCount} в текущей вкладке`
                   : 'Клиенты не найдены'}
               </CardDescription>
             </div>
-            <div className="flex w-full items-center gap-2 lg:max-w-md">
+            <div className="flex w-full flex-wrap items-center gap-2 lg:max-w-2xl lg:flex-nowrap">
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="hidden text-xs text-muted-foreground sm:inline">Трафик за</span>
+                <Select
+                  value={trafficPeriod}
+                  onValueChange={(value) => onTrafficPeriodChange(value as ClientsTrafficPeriod)}
+                >
+                  <SelectTrigger
+                    className="h-10 w-[7.75rem] text-xs"
+                    aria-label="Период отображения трафика"
+                    title="Период отображения трафика на карточках"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CLIENTS_TRAFFIC_PERIOD_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
               <div className="relative min-w-0 flex-1">
                 <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Поиск по имени..."
+                  aria-label="Поиск по имени клиента"
                   className="h-10 bg-background pl-9 pr-9"
                 />
                 {search && (
                   <button
                     type="button"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    aria-label="Очистить поиск"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground max-md:before:absolute max-md:before:-inset-3"
                     onClick={() => setSearch('')}
                     title="Очистить поиск"
                   >
@@ -531,47 +605,19 @@ export default function ConfigCardsSection({
         <CardContent className="space-y-4 p-4 sm:p-5">
           <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as ProtocolTab)}>
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-              <TabsList className="h-auto w-full min-w-0 flex-wrap justify-start gap-1 bg-muted/40 p-1 sm:w-auto">
-                {visibleTabs.includes('openvpn') && (
-                  <TabsTrigger value="openvpn" className="gap-1.5 data-[state=active]:shadow-sm">
-                    OpenVPN
+              <TabsList className="h-auto w-full min-w-0 flex-wrap justify-start gap-1 bg-muted/50 p-1 sm:w-auto">
+                {visibleTabs.map((tab) => (
+                  <TabsTrigger
+                    key={tab}
+                    value={tab}
+                    className="gap-1.5 data-[state=active]:shadow-sm"
+                  >
+                    {tabLabel(tab)}
                     <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                      {tabCounts.openvpn}
+                      {tabCounts[tab]}
                     </Badge>
                   </TabsTrigger>
-                )}
-                {visibleTabs.includes('amneziawg2') && (
-                  <TabsTrigger value="amneziawg2" className="gap-1.5 data-[state=active]:shadow-sm">
-                    AmneziaWG 2
-                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                      {tabCounts.amneziawg2}
-                    </Badge>
-                  </TabsTrigger>
-                )}
-                {visibleTabs.includes('amneziawg3') && (
-                  <TabsTrigger value="amneziawg3" className="gap-1.5 data-[state=active]:shadow-sm">
-                    AmneziaWG 3
-                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                      {tabCounts.amneziawg3}
-                    </Badge>
-                  </TabsTrigger>
-                )}
-                {visibleTabs.includes('amneziawg') && (
-                  <TabsTrigger value="amneziawg" className="gap-1.5 data-[state=active]:shadow-sm">
-                    AmneziaWG
-                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                      {tabCounts.amneziawg}
-                    </Badge>
-                  </TabsTrigger>
-                )}
-                {visibleTabs.includes('wireguard') && (
-                  <TabsTrigger value="wireguard" className="gap-1.5 data-[state=active]:shadow-sm">
-                    WireGuard
-                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                      {tabCounts.wireguard}
-                    </Badge>
-                  </TabsTrigger>
-                )}
+                ))}
               </TabsList>
 
               {activeTab === 'openvpn' && openvpnTabEnabled && openvpnGroupOptions.length > 0 && (
@@ -656,7 +702,7 @@ export default function ConfigCardsSection({
                       <span
                         key={tag.id}
                         className={cn(
-                          'inline-flex h-7 items-stretch overflow-hidden rounded-md border text-xs',
+                          'inline-flex h-7 items-stretch overflow-hidden rounded-md border text-xs max-md:h-11',
                           active
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-input bg-background',
@@ -664,7 +710,7 @@ export default function ConfigCardsSection({
                       >
                         <button
                           type="button"
-                          className={cn('px-2 transition-colors', !active && 'hover:bg-muted')}
+                          className={cn('px-2 transition-colors max-md:min-w-[44px]', !active && 'hover:bg-muted')}
                           onClick={() => toggleTagFilter(tag.id)}
                         >
                           {tag.name}
@@ -679,7 +725,7 @@ export default function ConfigCardsSection({
                           title={`Удалить тег «${tag.name}»`}
                           disabled={haReplicaReadonly || tagDeleteBusy}
                           className={cn(
-                            'border-l px-1.5 transition-colors disabled:opacity-50',
+                            'border-l px-1.5 transition-colors disabled:opacity-50 max-md:min-w-[44px]',
                             active
                               ? 'border-primary-foreground/25 hover:bg-primary-foreground/10'
                               : 'border-input hover:bg-destructive/10 hover:text-destructive',
@@ -696,7 +742,7 @@ export default function ConfigCardsSection({
                       value={newTagName}
                       onChange={(e) => setNewTagName(e.target.value)}
                       placeholder="Новый тег"
-                      className="h-7 w-28 text-xs"
+                      className="h-7 w-28 text-xs max-md:min-h-[44px]"
                     />
                     <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => void handleCreateTag()}>
                       +
@@ -712,7 +758,7 @@ export default function ConfigCardsSection({
                     <Button type="button" size="sm" variant="outline" className="h-7 w-full text-xs md:w-auto" onClick={selectAllVisible}>
                       Все на вкладке
                     </Button>
-                    <Button type="button" size="sm" variant="outline" className="h-7 w-full text-xs md:w-auto" onClick={clearSelection}>
+                    <Button type="button" size="sm" variant="outline" className="h-7 w-full text-xs md:w-auto" onClick={clearFilters}>
                       Сброс
                     </Button>
                     <Button type="button" size="sm" variant="outline" className="h-7 w-full text-xs md:w-auto" disabled={haReplicaReadonly} onClick={() => openBulkAction('block_temp')}>
@@ -752,8 +798,8 @@ export default function ConfigCardsSection({
                     title="Нет клиентов"
                     description={
                       search || filter !== 'all' || presenceFilter !== 'all' || tagFilterIds.length > 0
-                        ? `Нет результатов для «${protocolLabel(tab)}» с текущими фильтрами`
-                        : `В категории ${protocolLabel(tab)} пока нет конфигураций`
+                        ? `Нет результатов для «${tabLabel(tab)}» с текущими фильтрами`
+                        : `В категории ${tabLabel(tab)} пока нет конфигураций`
                     }
                     className="py-10"
                   />
@@ -765,6 +811,7 @@ export default function ConfigCardsSection({
                         config={config}
                         tab={tab}
                         policy={getPolicyForConfig(config, policies)}
+                        policyUnavailable={Boolean(policiesError)}
                         openvpnGroup={tab === 'openvpn' ? openvpnGroup : null}
                         userRole={userRole}
                         filesLoading={filesLoading}
@@ -774,7 +821,7 @@ export default function ConfigCardsSection({
                         onSelectChange={(checked) => toggleSelected(config.id, checked)}
                         onOpenDetails={() => {
                           setSelectedTab(tab)
-                          setSelectedConfig(config)
+                          setSelectedConfigId(config.id)
                         }}
                         onCopyName={() => void copyName(config.client_name)}
                         onCopyPortalLink={
@@ -784,7 +831,6 @@ export default function ConfigCardsSection({
                             : undefined
                         }
                         onDownload={(path, filename) => void handleCardDownload(config, path, filename)}
-                        onQr={(path, filename) => void handleCardQr(config, path, filename)}
                         onBlock={isAdmin && !haReplicaReadonly ? () => openConfirm('block', config) : undefined}
                         onUnblock={isAdmin && !haReplicaReadonly ? () => openConfirm('unblock', config) : undefined}
                         onDelete={
@@ -797,7 +843,6 @@ export default function ConfigCardsSection({
                             ? () => openConfirm('delete', config)
                             : undefined
                         }
-                        showQrDownloads={qrDownloadsEnabled}
                         showTrafficLink={trafficLinkEnabled}
                         isOnline={isConfigConnected(
                           config.client_name,
@@ -828,13 +873,11 @@ export default function ConfigCardsSection({
         ownerCandidates={ownerCandidates}
         allTags={allTags}
         open={!!selectedConfig}
-        onOpenChange={(open) => !open && setSelectedConfig(null)}
+        onOpenChange={(open) => !open && setSelectedConfigId(null)}
         onRefresh={onRefresh}
-        onQr={onQr}
         onDownload={onDownload}
         onNotifySuccess={onNotifySuccess}
         onNotifyError={onNotifyError}
-        showQrDownloads={qrDownloadsEnabled}
       />
 
       <ConfirmDialog
@@ -940,8 +983,15 @@ export default function ConfigCardsSection({
         }
         description={
           <>
-            Будет обработано выбранных: {selectedCount}
-            {tagFilterIds.length > 0 ? ` + клиенты с выбранными тегами` : ''}. Операция выполняется в фоне.
+            {bulkTargets.bySelection ? (
+              <>
+                Будет обработано выбранных: {bulkTargets.configIds.length}.
+                {tagFilterIds.length > 0 ? ' Активный фильтр тегов не расширяет выбор.' : ''}
+              </>
+            ) : (
+              <>Будет обработано клиентов с выбранными тегами: {bulkTargets.tagTargetCount}.</>
+            )}{' '}
+            Операция выполняется в фоне.
             {bulkAction === 'change_owner' && bulkOwnerId
               ? ` Новый владелец: ${ownerCandidates.find((user) => user.id === bulkOwnerId)?.username ?? '—'}.`
               : ''}
@@ -974,7 +1024,7 @@ export default function ConfigCardsSection({
             value={bulkOwnerId}
             onChange={setBulkOwnerId}
             label="Новый владелец"
-            description="Будет назначен всем выбранным клиентам и клиентам с выбранными тегами."
+            description="Будет назначен клиентам из списка обработки."
           />
         )}
       </ConfirmDialog>

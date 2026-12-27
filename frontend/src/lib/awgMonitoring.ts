@@ -1,8 +1,9 @@
 import type { WireGuardPeer } from '@/types'
+import { protocolLabel } from '@/lib/vpnTypes'
 
 /** Подписи протоколов AmneziaWG в мониторинге: одна точка правды для таблиц, карточек и графиков. */
-export const AWG2_LABEL = 'AWG 2'
-export const AWG3_LABEL = 'AWG 3'
+export const AWG2_LABEL = protocolLabel('amneziawg2')
+export const AWG3_LABEL = protocolLabel('amneziawg3')
 
 type PeerLists = {
   amneziawg2?: WireGuardPeer[]
@@ -15,7 +16,7 @@ export function countOnline(peers: readonly WireGuardPeer[], isOnline: (peer: Wi
 
 /** Подпись «Online OVPN / WG / AWG 2 / AWG 3» по включённым протоколам. */
 export function onlineMetricLabel(awg2Enabled: boolean, awg3Enabled: boolean): string {
-  const parts = ['OVPN', 'WG']
+  const parts = [protocolLabel('openvpn'), protocolLabel('wireguard')]
   if (awg2Enabled) parts.push(AWG2_LABEL)
   if (awg3Enabled) parts.push(AWG3_LABEL)
   return `Online ${parts.join(' / ')}`
@@ -23,7 +24,7 @@ export function onlineMetricLabel(awg2Enabled: boolean, awg3Enabled: boolean): s
 
 /** Описание страницы: перечисляет только включённые протоколы. */
 export function liveConnectionsDescription(awg2Enabled: boolean, awg3Enabled: boolean): string {
-  const names = ['OpenVPN', 'WireGuard']
+  const names = [protocolLabel('openvpn'), protocolLabel('wireguard')]
   if (awg2Enabled) names.push(AWG2_LABEL)
   if (awg3Enabled) names.push(AWG3_LABEL)
   const head = names.slice(0, -1).join(', ')

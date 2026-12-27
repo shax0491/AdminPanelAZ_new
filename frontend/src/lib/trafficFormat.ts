@@ -1,13 +1,20 @@
 import type { MonitoringOverview } from '@/types'
 
-export function formatBytes(n: number) {
+export { protocolLabel } from '@/lib/vpnTypes'
+
+function ruDecimal(value: number, digits: number): string {
+  return value.toFixed(digits).replace('.', ',')
+}
+
+/** Байты в русских единицах: 512 Б / 1,5 КБ / 798,48 ГБ. */
+export function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '—'
   const unit = '\u00A0'
-  if (n < 1024) return `${n}${unit}B`
-  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)}${unit}KB`
-  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)}${unit}MB`
-  if (n < 1024 ** 4) return `${(n / 1024 ** 3).toFixed(2)}${unit}GB`
-  return `${(n / 1024 ** 4).toFixed(2)}${unit}TB`
+  if (n < 1024) return `${String(n).replace('.', ',')}${unit}Б`
+  if (n < 1024 ** 2) return `${ruDecimal(n / 1024, 1)}${unit}КБ`
+  if (n < 1024 ** 3) return `${ruDecimal(n / 1024 ** 2, 1)}${unit}МБ`
+  if (n < 1024 ** 4) return `${ruDecimal(n / 1024 ** 3, 2)}${unit}ГБ`
+  return `${ruDecimal(n / 1024 ** 4, 2)}${unit}ТБ`
 }
 
 export function totalTraffic(data: MonitoringOverview) {
@@ -16,19 +23,4 @@ export function totalTraffic(data: MonitoringOverview) {
   const awg2 = (data.amneziawg2_peers ?? []).reduce((s, p) => s + p.transfer_rx + p.transfer_tx, 0)
   const awg3 = (data.amneziawg3_peers ?? []).reduce((s, p) => s + p.transfer_rx + p.transfer_tx, 0)
   return ovpn + wg + awg2 + awg3
-}
-
-export function protocolLabel(protocol: string) {
-  const value = (protocol || '').toLowerCase()
-  if (value === 'wireguard') return 'WireGuard'
-  if (value === 'openvpn') return 'OpenVPN'
-  if (value === 'amneziawg2') return 'AWG 2.0'
-  return protocol
-}
-
-export function protocolBadgeVariant(protocol: string): 'default' | 'secondary' | 'outline' {
-  const value = (protocol || '').toLowerCase()
-  if (value === 'openvpn') return 'default'
-  if (value === 'wireguard') return 'secondary'
-  return 'outline'
 }
