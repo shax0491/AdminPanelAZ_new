@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # AdminPanelAZ — установщик веб-панели управления AntiZapret VPN
-# Поддерживаемые ОС: Ubuntu 24.04+ / Debian 13+
+# Поддерживаемые ОС: Ubuntu 24.04–26.04 / Debian 13 (как у AntiZapret-VPN)
 #
 # Быстрый старт:
 #   sudo ./install.sh           # интерактивное меню с подсказками
@@ -33,6 +33,13 @@ else
   _script_dir=""
 fi
 
+# Имена переменных установщика для sudo: -E в sudo-rs (Ubuntu 25.10+) может не действовать, а значения
+# в аргументах (sudo env ИМЯ=…) попали бы в журнал вместе с паролями.
+sudo_env_names() {
+  compgen -e | grep -E '^(WIZ_|INSTALL_|ADMINPANELAZ_|PANEL_FRONTEND_|NODE_AGENT_|PROXY_AGENT_|https?_proxy$|HTTPS?_PROXY$|no_proxy$|NO_PROXY$|NO_COLOR$|LANG$|LC_ALL$|TERM$)' \
+    | paste -sd, -
+}
+
 bootstrap_remote_install() {
   if [[ -n "$_script_dir" && -f "$_script_dir/scripts/install-ui.sh" && -f "$_script_dir/scripts/install-wizard.sh" && -f "$_script_dir/scripts/uninstall.sh" && -f "$_script_dir/backend/requirements.txt" && -f "$_script_dir/systemd/adminpanelaz.service" && -f "$_script_dir/backend/.env.example" ]]; then
     return 0
@@ -47,8 +54,12 @@ bootstrap_remote_install() {
     if [[ "$(id -u)" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
       echo "[install] git не найден — установка через apt..."
       export DEBIAN_FRONTEND=noninteractive
-      apt-get update -qq
-      apt-get install -y git
+      # Репозитория ещё нет, общей ap_apt_get тоже: занятый списками пакетов apt ждём до минуты.
+      for _ in {1..12}; do
+        apt-get update -qq && break
+        sleep 5
+      done
+      apt-get install -y git -o DPkg::Lock::Timeout=300
     fi
   fi
   if ! command -v git >/dev/null 2>&1; then
@@ -60,13 +71,13 @@ bootstrap_remote_install() {
     if command -v sudo >/dev/null 2>&1; then
       echo "[install] Перезапуск с sudo для клонирования в $target ..."
       # $0 ненадёжен при curl|bash / bash -s — клонируем через sudo и запускаем install.sh из каталога
-      exec sudo -E env INSTALL_FROM_GIT="$git_url" INSTALL_TARGET="$target" bash -s "$@" <<'BOOTSTRAP'
+      exec sudo "--preserve-env=$(sudo_env_names)" env INSTALL_FROM_GIT="$git_url" INSTALL_TARGET="$target" bash -s "$@" <<'BOOTSTRAP'
 set -euo pipefail
 git_url="${INSTALL_FROM_GIT}"
 target="${INSTALL_TARGET}"
 mkdir -p "$(dirname "$target")"
 if [[ -d "$target/.git" ]]; then
-  git -C "$target" pull --ff-only || true
+  git -C "$target" -c core.fileMode=false pull --ff-only || true
 elif [[ -d "$target" ]]; then
   echo "[install] ОШИБКА: $target существует, но это не git-репозиторий AdminPanelAZ" >&2
   exit 1
@@ -83,7 +94,7 @@ BOOTSTRAP
   mkdir -p "$(dirname "$target")"
   if [[ -d "$target/.git" ]]; then
     echo "[install] Репозиторий уже существует, обновление (git pull)..."
-    git -C "$target" pull --ff-only || echo "[install] ВНИМАНИЕ: git pull не удался, используем существующую копию" >&2
+    git -C "$target" -c core.fileMode=false pull --ff-only || echo "[install] ВНИМАНИЕ: git pull не удался, используем существующую копию" >&2
   elif [[ -d "$target" ]]; then
     echo "[install] ОШИБКА: $target существует, но это не git-репозиторий AdminPanelAZ" >&2
     exit 1
@@ -104,6 +115,8 @@ source "$ROOT_DIR/scripts/python-runtime.sh"
 # shellcheck source=scripts/system-packages.sh
 source "$ROOT_DIR/scripts/system-packages.sh"
 ui_init
+# shellcheck source=scripts/node-runtime.sh
+source "$ROOT_DIR/scripts/node-runtime.sh"
 # shellcheck source=scripts/install-port-check.sh
 source "$ROOT_DIR/scripts/install-port-check.sh"
 # shellcheck source=scripts/install-reboot-check.sh
@@ -120,9 +133,14 @@ ENV_EXAMPLE="$BACKEND_DIR/.env.example"
 NODE_ENV_FILE="$BACKEND_DIR/node_agent.env"
 NODE_ENV_EXAMPLE="$BACKEND_DIR/node_agent.env.example"
 PROXY_ENV_FILE="$BACKEND_DIR/proxy_agent.env"
-PROXY_ENV_EXAMPLE="$BACKEND_DIR/proxy_agent.env.example"
 
-WITH_DAEMON=false
+# shellcheck source=scripts/env-file.sh
+source "$ROOT_DIR/scripts/env-file.sh"
+PROXY_ENV_EXAMPLE="$BACKEND_DIR/proxy_agent.env.example"
+# Сборка интерфейса — одна реализация для установщика и консольного меню (panel_build_frontend).
+# shellcheck source=scripts/adminpanel-menu.sh
+source "$ROOT_DIR/scripts/adminpanel-menu.sh"
+
 WITH_SYSTEMD=false
 WITH_NODE_AGENT=false
 NODE_ONLY=false
@@ -135,7 +153,6 @@ ACCEPT_DEFAULTS=false
 UPDATE_REQUESTED=false
 # Внутренний флаг: этап 2 полного обновления в уже обновлённом install.sh (файл итога этапа 1).
 UPDATE_RESUME_STATE=""
-INSTALL_FROM_GIT="${INSTALL_FROM_GIT:-}"
 # Стандартный каталог — /opt/AdminPanelAZ; при запуске из клона resolve_project_dir подставит ROOT_DIR
 INSTALL_TARGET="${INSTALL_TARGET:-$DEFAULT_INSTALL_TARGET}"
 GENERATED_NODE_KEY=""
@@ -144,7 +161,11 @@ WIZARD_RAN=false
 ACTION="install"
 PURGE_REPO=false
 ENV_BACKUP_DIR=""
-RESTORE_ENV_AFTER_INSTALL=false
+# Панель уже стояла до запуска (backend/.env и база); заполняет detect_installed_panel.
+PANEL_WAS_INSTALLED=false
+# Панель переустанавливается с прежним backend/.env, без мастера.
+KEEP_PANEL_SETTINGS=false
+EXISTING_PANEL_HANDLED=false
 INSTALL_CURRENT_STEP="инициализация"
 INSTALL_FATAL_HANDLED=false
 
@@ -193,6 +214,10 @@ install_on_err() {
   fi
   if [[ ${#log_hints[@]} -eq 0 ]]; then
     log_hints+=("  journalctl -u adminpanelaz -n 50")
+  fi
+  if [[ "$step" == *frontend* ]]; then
+    log_hints+=("  frontend: не хватает RAM (heap out of memory) — swap 2 GB и NODE_OPTIONS=--max-old-space-size=1536," \
+      "    либо готовый dist из релиза: sudo ./scripts/panel-frontend-deploy.sh --tag vX.Y.Z")
   fi
 
   echo >&2
@@ -267,7 +292,6 @@ usage() {
 has_explicit_install_intent() {
   [[ "$NON_INTERACTIVE" == true ]] && return 0
   [[ "$WITH_SYSTEMD" == true ]] && return 0
-  [[ "$WITH_DAEMON" == true ]] && return 0
   [[ "$WITH_NODE_AGENT" == true ]] && return 0
   [[ "$NODE_ONLY" == true ]] && return 0
   [[ "$PROXY_ONLY" == true ]] && return 0
@@ -347,9 +371,6 @@ validate_install_flags() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --with-daemon)
-        WITH_DAEMON=true
-        ;;
       --with-systemd)
         WITH_SYSTEMD=true
         ;;
@@ -589,47 +610,14 @@ backup_env_for_reinstall() {
   fi
 }
 
-offer_restore_env_backup() {
-  if [[ -z "$ENV_BACKUP_DIR" || ! -d "$ENV_BACKUP_DIR" ]]; then
-    return 0
-  fi
-  if [[ "$RESTORE_ENV_AFTER_INSTALL" == true ]]; then
-    restore_env_backup
-    return 0
-  fi
-  if [[ "$NON_INTERACTIVE" == true ]]; then
-    return 0
-  fi
-  if ! prompt_yes_no "Восстановить backend/.env из резервной копии переустановки?" "n"; then
-    log "Конфигурация из мастера сохранена. Резервная копия: $ENV_BACKUP_DIR"
-    return 0
-  fi
-  restore_env_backup
-}
-
-restore_env_backup() {
-  if [[ -f "$ENV_BACKUP_DIR/.env" ]]; then
-    cp -a "$ENV_BACKUP_DIR/.env" "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
-    log "Восстановлен backend/.env из $ENV_BACKUP_DIR"
-  fi
-  if [[ -f "$ENV_BACKUP_DIR/node_agent.env" ]]; then
-    cp -a "$ENV_BACKUP_DIR/node_agent.env" "$NODE_ENV_FILE"
-    chmod 600 "$NODE_ENV_FILE"
-    log "Восстановлен backend/node_agent.env из $ENV_BACKUP_DIR"
-  fi
-  if [[ -f "$ENV_BACKUP_DIR/proxy_agent.env" ]]; then
-    cp -a "$ENV_BACKUP_DIR/proxy_agent.env" "$PROXY_ENV_FILE"
-    chmod 600 "$PROXY_ENV_FILE"
-    log "Восстановлен backend/proxy_agent.env из $ENV_BACKUP_DIR"
-  fi
-}
-
 run_reinstall_action() {
   resolve_project_dir
   ensure_executable_scripts
+  detect_installed_panel
 
+  local interactive=false
   if [[ "$NON_INTERACTIVE" != true && "$ACCEPT_DEFAULTS" != true && -t 0 ]]; then
+    interactive=true
     ui_show_banner
     ui_section "Переустановка AdminPanelAZ"
     ui_info_box "" \
@@ -641,9 +629,25 @@ run_reinstall_action() {
     fi
   fi
 
-  backup_env_for_reinstall
+  if [[ "$PANEL_WAS_INSTALLED" == true && "$FORCE" != true ]]; then
+    if [[ "$interactive" != true ]] \
+      || prompt_yes_no "Сохранить настройки панели (домен, HTTPS, порт, модули, пароль)?" "y"; then
+      keep_panel_settings
+    fi
+  fi
 
-  local -a uninstall_args=(--purge-state --remove-nginx --remove-firewall --remove-system-config --keep-agent-pki --skip-confirm)
+  backup_env_for_reinstall
+  EXISTING_PANEL_HANDLED=true
+
+  local -a uninstall_args=(--purge-state --keep-agent-pki --skip-confirm)
+  if [[ "$KEEP_PANEL_SETTINGS" == true ]]; then
+    # Удаление снимает и агента узла на этом же сервере — ставим его обратно.
+    [[ ! -f "${SYSTEMD_UNIT_DIR:-/etc/systemd/system}/adminpanelaz-node.service" ]] || WITH_NODE_AGENT=true
+  else
+    # Вопросы — до удаления: отказ в мастере оставляет работающую панель.
+    run_wizard_if_needed
+    uninstall_args+=(--remove-nginx --remove-firewall)
+  fi
   if [[ "$NON_INTERACTIVE" == true || "$ACCEPT_DEFAULTS" == true ]]; then
     uninstall_args+=(--yes)
   fi
@@ -653,7 +657,102 @@ run_reinstall_action() {
 
   ACTION="install"
   run_install_flow
-  offer_restore_env_backup
+  log "Прежние файлы настроек: $ENV_BACKUP_DIR"
+}
+
+installed_unit_env() {
+  local unit="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}/$1.service"
+  [[ -f "$unit" ]] || return 0
+  sed -n "s/^Environment=$2=//p" "$unit" | head -n 1
+}
+
+# Что уже стоит на сервере. Вызывать до удаления сервисов и до мастера: каталоги состояния записаны в unit'ах,
+# порт и доступ агентов — в их env-файлах; мастер предложит эти значения вместо стандартных.
+detect_installed_panel() {
+  local prefix unit_state var
+  if panel_is_installed; then
+    PANEL_WAS_INSTALLED=true
+  fi
+  unit_state="$(installed_unit_env adminpanelaz ADMINPANELAZ_STATE_DIR)"
+  WIZ_STATE_DIR="${WIZ_STATE_DIR:-${ADMINPANELAZ_STATE_DIR:-$unit_state}}"
+  for prefix in NODE PROXY; do
+    local file="$NODE_ENV_FILE" unit=adminpanelaz-node
+    if [[ "$prefix" == PROXY ]]; then
+      file="$PROXY_ENV_FILE" unit=adminpanelaz-proxy
+    fi
+    unit_state="$(installed_unit_env "$unit" "${prefix}_AGENT_STATE_DIR")"
+    var="WIZ_${prefix}_STATE_DIR"
+    [[ -n "${!var:-}" || -z "$unit_state" ]] || printf -v "$var" '%s' "$unit_state"
+    var="WIZ_${prefix}_AGENT_PORT"
+    [[ -n "${!var:-}" ]] || printf -v "$var" '%s' "$(agent_env_value "$file" "${prefix}_AGENT_PORT")"
+    var="WIZ_${prefix}_AGENT_ALLOWED_IPS"
+    [[ -n "${!var:-}" ]] || printf -v "$var" '%s' "$(agent_env_value "$file" "${prefix}_AGENT_ALLOWED_IPS")"
+  done
+}
+
+# Рабочая панель, а не остаток прерванной установки: настоящий SECRET_KEY и база.
+panel_is_installed() {
+  local db
+  [[ -f "$ENV_FILE" ]] || return 1
+  ! is_placeholder_secret "$(env_get SECRET_KEY)" || return 1
+  # Не SQLite: файла базы нет, судим по .env.
+  db="$(panel_db_file)" || return 0
+  [[ -f "$db" ]]
+}
+
+keep_panel_settings() {
+  KEEP_PANEL_SETTINGS=true
+  BACKEND_PORT="${BACKEND_PORT:-$(env_get BACKEND_PORT)}"
+  [[ "$NON_INTERACTIVE" == true ]] || WITH_SYSTEMD=true
+  log "Панель уже установлена: настройки backend/.env сохраняются"
+}
+
+# «Новая установка» поверх рабочей панели: раньше мастер молча сбрасывал домен, HTTPS, портал и пароль.
+handle_existing_panel() {
+  local choice=""
+  if [[ "$EXISTING_PANEL_HANDLED" == true ]]; then
+    return 0
+  fi
+  EXISTING_PANEL_HANDLED=true
+  detect_installed_panel
+  if [[ "$PANEL_WAS_INSTALLED" != true || "$NODE_ONLY" == true || "$PROXY_ONLY" == true \
+    || "${WIZ_INSTALL_TYPE:-}" == node || "${WIZ_INSTALL_TYPE:-}" == proxy ]]; then
+    return 0
+  fi
+  if [[ "$FORCE" == true ]]; then
+    backup_env_for_reinstall
+    return 0
+  fi
+  if [[ "$NON_INTERACTIVE" == true || "$ACCEPT_DEFAULTS" == true || ! -t 0 ]]; then
+    keep_panel_settings
+    return 0
+  fi
+  while true; do
+    ui_info_box "На этом сервере уже есть панель" \
+      "1) Обновить панель (рекомендуется) — настройки и данные не меняются" \
+      "2) Установить поверх с прежними настройками — если панель повреждена" \
+      "3) Настроить с нуля — сбросить домен, HTTPS, порт, модули и пароль администратора" \
+      "0) Отмена"
+    read -r -p "Выберите пункт [1]: " choice
+    case "${choice:-1}" in
+      1) run_update_action ;;
+      2)
+        keep_panel_settings
+        return 0
+        ;;
+      3)
+        if ui_confirm "Сбросить настройки панели? База, клиенты и узлы останутся, копия .env сохранится." "n"; then
+          backup_env_for_reinstall
+          return 0
+        fi
+        ;;
+      0)
+        print_info "Ничего не изменено."
+        exit 0
+        ;;
+      *) print_warn "Неизвестный пункт: $choice" ;;
+    esac
+  done
 }
 
 # Полное обновление (--update): код и конфигурация сервера по текущим настройкам, без мастера.
@@ -683,7 +782,8 @@ should_run_wizard() {
 }
 
 run_wizard_if_needed() {
-  if ! should_run_wizard; then
+  handle_existing_panel
+  if [[ "$WIZARD_RAN" == true || "$KEEP_PANEL_SETTINGS" == true ]] || ! should_run_wizard; then
     return 0
   fi
 
@@ -714,7 +814,7 @@ require_root() {
   if [[ "$(id -u)" -ne 0 ]]; then
     if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
       log "Перезапуск с sudo..."
-      exec sudo -E "$0" "$@"
+      exec sudo "--preserve-env=$(sudo_env_names)" "$0" "$@"
     fi
     die "Запустите от root: sudo $0"
   fi
@@ -746,7 +846,7 @@ check_os() {
   if [[ "$supported" == true ]]; then
     log "ОС: ${PRETTY_NAME:-unknown} — поддерживается"
   else
-    warn "ОС ${PRETTY_NAME:-unknown} не в списке протестированных (Ubuntu 24.04 / Debian 13+). Продолжаем на свой риск."
+    warn "ОС ${PRETTY_NAME:-unknown} не в списке протестированных (Ubuntu 24.04–26.04 / Debian 13). Продолжаем на свой риск."
   fi
 }
 
@@ -790,11 +890,7 @@ disable_openvpn_backup_tcp_if_port_conflict() {
   current="$(printf '%s' "$current" | tr '[:upper:]' '[:lower:]')"
   [[ "$current" == "y" ]] || return 0
 
-  if grep -qE '^[[:space:]]*OPENVPN_BACKUP_TCP=' "$setup_file"; then
-    sed -i -E 's/^[[:space:]]*OPENVPN_BACKUP_TCP=.*/OPENVPN_BACKUP_TCP=n/' "$setup_file"
-  else
-    printf '\nOPENVPN_BACKUP_TCP=n\n' >>"$setup_file"
-  fi
+  sed -i -E 's/^[[:space:]]*OPENVPN_BACKUP_TCP=.*/OPENVPN_BACKUP_TCP=n/' "$setup_file"
 
   warn "OPENVPN_BACKUP_TCP отключён: порт 443 нужен панели/nginx."
   warn "Чтобы включить резервные TCP-порты — смените HTTPS_PUBLIC_PORT и верните флаг в UI."
@@ -812,103 +908,6 @@ random_hex() {
   fi
 }
 
-# Node 20 больше не поддерживается; ставим актуальную LTS.
-NODE_MIN_MAJOR=22
-NODE_INSTALL_MAJOR=24
-NODESOURCE_KEY_URL="https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"
-NODESOURCE_KEY_FINGERPRINT="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
-NODESOURCE_KEYRING="${NODESOURCE_KEYRING:-/usr/share/keyrings/nodesource.gpg}"
-NODESOURCE_APT_SOURCES="${NODESOURCE_APT_SOURCES:-/etc/apt/sources.list.d/nodesource.sources}"
-NODESOURCE_APT_PIN="${NODESOURCE_APT_PIN:-/etc/apt/preferences.d/nodejs}"
-
-node_major_version() {
-  if ! command -v node >/dev/null 2>&1; then
-    echo 0
-    return
-  fi
-  node -v | sed 's/^v//' | cut -d. -f1
-}
-
-# Мажорная версия nodejs, которую предлагает apt (0 — нет кандидата).
-node_apt_candidate_major() {
-  local candidate
-  candidate="$(apt-cache policy nodejs 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
-  candidate="${candidate#*:}"
-  if [[ "$candidate" =~ ^([0-9]+)\. ]]; then
-    echo "${BASH_REMATCH[1]}"
-  else
-    echo 0
-  fi
-}
-
-# Репозиторий NodeSource для apt вместо их setup-скрипта через curl | bash: скачанный ключ принимается
-# только с известным отпечатком, apt проверяет им пакеты (Signed-By).
-nodesource_add_repo() {
-  local tmp fingerprint
-  command -v gpg >/dev/null 2>&1 || apt-get install -y gnupg
-  tmp="$(mktemp -d)"
-  if ! curl -fsSL "$NODESOURCE_KEY_URL" >"$tmp/key.asc"; then
-    rm -rf "$tmp"
-    die "Не удалось скачать ключ NodeSource: $NODESOURCE_KEY_URL"
-  fi
-  mkdir -m 700 "$tmp/gnupg"
-  fingerprint="$(GNUPGHOME="$tmp/gnupg" gpg --batch --with-colons --show-keys "$tmp/key.asc" 2>/dev/null \
-    | awk -F: '$1 == "fpr" {print $10; exit}')"
-  if [[ "$fingerprint" != "$NODESOURCE_KEY_FINGERPRINT" ]]; then
-    rm -rf "$tmp"
-    die "Ключ NodeSource не совпал с ожидаемым (${NODESOURCE_KEY_FINGERPRINT}, получен: ${fingerprint:-нет}) — репозиторий не подключён"
-  fi
-  mkdir -p "$(dirname "$NODESOURCE_KEYRING")"
-  GNUPGHOME="$tmp/gnupg" gpg --batch --yes --dearmor -o "$NODESOURCE_KEYRING" "$tmp/key.asc"
-  chmod 644 "$NODESOURCE_KEYRING"
-  rm -rf "$tmp"
-  rm -f "$(dirname "$NODESOURCE_APT_SOURCES")/nodesource.list"
-  cat >"$NODESOURCE_APT_SOURCES" <<EOF
-Types: deb
-URIs: https://deb.nodesource.com/node_${NODE_INSTALL_MAJOR}.x
-Suites: nodistro
-Components: main
-Signed-By: ${NODESOURCE_KEYRING}
-EOF
-  printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' >"$NODESOURCE_APT_PIN"
-  apt-get update -qq
-}
-
-install_nodejs() {
-  local major
-  major="$(node_major_version)"
-  if [[ "$major" -ge "$NODE_MIN_MAJOR" ]]; then
-    log "Node.js $(node -v) — OK"
-    return
-  fi
-
-  if [[ "$major" -gt 0 ]]; then
-    warn "Node.js $(node -v) больше не поддерживается (нужен ${NODE_MIN_MAJOR}+), обновление..."
-  else
-    log "Установка Node.js ${NODE_INSTALL_MAJOR}..."
-  fi
-
-  if [[ "$(node_apt_candidate_major)" -ge "$NODE_MIN_MAJOR" ]]; then
-    # nodejs из NodeSource уже содержит npm, и пакет npm Debian с ним конфликтует.
-    apt-get install -y nodejs
-    command -v npm >/dev/null 2>&1 || apt-get install -y npm
-    major="$(node_major_version)"
-    if [[ "$major" -ge "$NODE_MIN_MAJOR" ]]; then
-      log "Node.js $(node -v) установлен из apt"
-      return
-    fi
-  fi
-
-  log "Подключение репозитория NodeSource (Node.js ${NODE_INSTALL_MAJOR}.x)..."
-  nodesource_add_repo
-  apt-get install -y nodejs
-  major="$(node_major_version)"
-  if [[ "$major" -lt "$NODE_MIN_MAJOR" ]]; then
-    die "Не удалось установить Node.js ${NODE_MIN_MAJOR}+ (текущая версия: $(node -v 2>/dev/null || echo 'нет'))"
-  fi
-  log "Node.js $(node -v) установлен"
-}
-
 ensure_backend_data_dirs() {
   mkdir -p \
     "$BACKEND_DIR/data" \
@@ -918,17 +917,17 @@ ensure_backend_data_dirs() {
     "${WIZ_BACKUP_ROOT:-/var/backups/adminpanelaz}"
 }
 
-
 init_backend_health_check() {
   BHC_ENV_FILE="$ENV_FILE"
   BHC_WIZ_NGINX_MODE="${WIZ_NGINX_MODE:-}"
   BHC_BACKEND_PORT="${BACKEND_PORT:-}"
   BHC_WIZ_BACKEND_PORT="${WIZ_BACKEND_PORT:-}"
   BHC_BACKEND_LOG="${ADMINPANELAZ_STATE_DIR:-${WIZ_STATE_DIR:-/var/lib/adminpanelaz}}/logs/backend.log"
+  # Подпуть API: .env с ACCESS_PATH пишется на шаге nginx, до этого берём WIZ_ACCESS_PATH.
+  BHC_ACCESS_PATH="${WIZ_ACCESS_PATH:-}"
   # shellcheck source=scripts/backend-health-check.sh
   source "$ROOT_DIR/scripts/backend-health-check.sh"
 }
-
 
 verify_controller_running() {
   if ! install_controller_selected; then
@@ -976,17 +975,20 @@ install_system_deps() {
   local py_bin py_mm
   ui_progress_start "Установка системных зависимостей"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
-  # Backend: Ubuntu 24.04 → python3.12; Debian 13 → python3.13 (см. scripts/python-runtime.sh)
-  apt-get install -y "${ADMINPANELAZ_APT_PACKAGES[@]}"
+  ap_apt_get update -qq
+  # Backend: Ubuntu 24.04 → python3.12; Ubuntu 26.04 → python3.14; Debian 13 → python3.13 (см. scripts/python-runtime.sh)
+  ap_apt_get install -y "${ADMINPANELAZ_APT_PACKAGES[@]}"
+  if install_proxy_selected; then
+    ap_apt_get install -y "${ADMINPANELAZ_PROXY_APT_PACKAGES[@]}"
+  fi
 
   if ! py_mm="$(ap_apt_install_python)"; then
-    die "Не удалось установить Python из apt (нужен 3.12 на Ubuntu 24.04 или 3.13 на Debian 13: python3.XX{,-venv,-dev}). Либо задайте ADMINPANELAZ_PYTHON_BIN"
+    die "Не удалось установить Python из apt (нужен 3.12 на Ubuntu 24.04, 3.14 на Ubuntu 26.04 или 3.13 на Debian 13: python3.XX{,-venv,-dev}). Либо задайте ADMINPANELAZ_PYTHON_BIN"
   fi
   log "Установлен Python ${py_mm} (пакеты apt)"
 
   if ! py_bin="$(ap_resolve_python)"; then
-    die "После apt не найден подходящий Python (3.12/3.13). Ubuntu 24.04: python3.12{,-venv,-dev}; Debian 13: python3.13{,-venv,-dev}"
+    die "После apt не найден подходящий Python (3.12/3.13/3.14). Ubuntu 24.04: python3.12{,-venv,-dev}; Ubuntu 26.04: python3.14{,-venv,-dev}; Debian 13: python3.13{,-venv,-dev}"
   fi
   log "Python для backend: ${py_bin} ($(ap_python_report_version "$py_bin"))"
 
@@ -995,34 +997,14 @@ install_system_deps() {
     "$ROOT_DIR/scripts/setup-vnstat.sh" || warn "setup-vnstat.sh завершился с ошибкой (можно повторить вручную)"
   fi
 
-  install_nodejs
+  # Node.js не ставим заранее: интерфейс обычно приходит готовой сборкой из GitHub, а Node
+  # устанавливается по требованию, если придётся собирать на сервере (panel_build_frontend).
   ui_progress_done "Системные зависимости"
 }
 
 resolve_project_dir() {
   if [[ -f "$ROOT_DIR/backend/requirements.txt" && -f "$ROOT_DIR/systemd/adminpanelaz.service" ]]; then
     INSTALL_TARGET="$ROOT_DIR"
-    return
-  fi
-
-  if [[ -n "$INSTALL_FROM_GIT" ]]; then
-    log "Клонирование из $INSTALL_FROM_GIT в $INSTALL_TARGET..."
-    mkdir -p "$(dirname "$INSTALL_TARGET")"
-    if [[ -d "$INSTALL_TARGET/.git" ]]; then
-      log "Репозиторий уже существует, обновление (git pull)..."
-      git -C "$INSTALL_TARGET" pull --ff-only || warn "git pull не удался, используем существующую копию"
-    elif [[ -d "$INSTALL_TARGET" ]]; then
-      die "Каталог $INSTALL_TARGET существует, но это не git-репозиторий AdminPanelAZ"
-    else
-      git clone "$INSTALL_FROM_GIT" "$INSTALL_TARGET"
-    fi
-    ROOT_DIR="$INSTALL_TARGET"
-    BACKEND_DIR="$ROOT_DIR/backend"
-    FRONTEND_DIR="$ROOT_DIR/frontend"
-    VENV_DIR="$BACKEND_DIR/.venv"
-    ENV_FILE="$BACKEND_DIR/.env"
-    ENV_EXAMPLE="$BACKEND_DIR/.env.example"
-    NODE_ENV_FILE="$BACKEND_DIR/node_agent.env"
     return
   fi
 
@@ -1040,28 +1022,8 @@ ensure_executable_scripts() {
 }
 
 env_get() {
-  local key="$1"
-  if [[ ! -f "$ENV_FILE" ]]; then
-    return 1
-  fi
-  grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- || true
-}
-
-env_escape_for_sed() {
-  printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
-}
-
-env_file_set() {
-  local file="$1"
-  local key="$2"
-  local value="$3"
-  local escaped
-  escaped="$(env_escape_for_sed "$value")"
-  if grep -qE "^${key}=" "$file" 2>/dev/null; then
-    sed -i "s|^${key}=.*|${key}=${escaped}|" "$file"
-  else
-    printf '%s=%s\n' "$key" "$value" >>"$file"
-  fi
+  [[ -f "$ENV_FILE" ]] || return 1
+  env_file_get "$ENV_FILE" "$1"
 }
 
 env_set() {
@@ -1077,9 +1039,7 @@ proxy_env_set() {
 }
 
 agent_env_value() {
-  local file="$1" key="$2"
-  [[ -f "$file" ]] || return 0
-  sed -n "s/^${key}=//p" "$file" | tail -1
+  env_file_get "$1" "$2"
 }
 
 # Сертификат агента не истёк, подписан этим CA и соответствует ключу.
@@ -1090,12 +1050,15 @@ agent_mtls_bundle_valid() {
 }
 
 # agent_env_preserve <env-файл> <NODE|PROXY>
-# Ключ и mTLS, которые уже знает панель, переживают пересоздание env-файла из примера:
+# Ключ, mTLS, порт, каталог состояния и список IP панели переживают пересоздание env-файла из примера:
 # иначе панель теряет связь с агентом до ручной перепривязки.
 agent_env_preserve() {
   local file="$1" prefix="$2" key ca cert pkey
   AGENT_PRESERVED_KEY=""
   AGENT_PRESERVED_MTLS=()
+  AGENT_PRESERVED_PORT="$(agent_env_value "$file" "${prefix}_AGENT_PORT")"
+  AGENT_PRESERVED_STATE_DIR="$(agent_env_value "$file" "${prefix}_AGENT_STATE_DIR")"
+  AGENT_PRESERVED_ALLOWED_IPS="$(agent_env_value "$file" "${prefix}_AGENT_ALLOWED_IPS")"
   [[ -f "$file" ]] || return 0
   key="$(agent_env_value "$file" "${prefix}_AGENT_API_KEY")"
   if ! is_placeholder_secret "$key"; then
@@ -1289,7 +1252,8 @@ apply_wiz_env_settings() {
     if [[ -n "$WIZ_ADMIN_PASSWORD" ]]; then
       env_set DEFAULT_ADMIN_PASSWORD "$WIZ_ADMIN_PASSWORD"
     fi
-    env_set DEFAULT_ADMIN_MUST_CHANGE_PASSWORD "$WIZ_ADMIN_MUST_CHANGE_PASSWORD"
+    # Мастер не подключён при --non-interactive: дефолт тот же, что WIZ_ADMIN_MUST_CHANGE_PASSWORD в install-wizard.sh.
+    env_set DEFAULT_ADMIN_MUST_CHANGE_PASSWORD "${WIZ_ADMIN_MUST_CHANGE_PASSWORD:-true}"
   fi
   if _wiz_should_apply WIZ_BACKEND_HOST; then
     env_set BACKEND_HOST "$WIZ_BACKEND_HOST"
@@ -1336,7 +1300,9 @@ apply_wiz_env_settings() {
     # Secure refresh cookie only when the browser will see HTTPS. http_direct is plain HTTP —
     # Secure=true makes the browser drop the cookie and kicks users out on tab focus / refresh.
     local publish_mode="${WIZ_NGINX_MODE:-http_direct}"
-    if [[ "$publish_mode" == "http_direct" || "$publish_mode" == "none" || -z "$publish_mode" ]]; then
+    if [[ "${KEEP_PANEL_SETTINGS:-false}" == true && -z "${WIZ_NGINX_MODE:-}" ]]; then
+      : # публикация работающей панели не меняется — и cookie тоже
+    elif [[ "$publish_mode" == "http_direct" || "$publish_mode" == "none" || -z "$publish_mode" ]]; then
       env_set REFRESH_TOKEN_COOKIE_SECURE "false"
     else
       env_set REFRESH_TOKEN_COOKIE_SECURE "true"
@@ -1402,9 +1368,21 @@ apply_wiz_env_settings() {
 
 reset_env_from_example() {
   # SECRET_KEY is the Fernet root for node API keys, SSH keys and TOTP secrets stored in the DB.
-  local preserved_secret_key
+  # DATABASE_URL и PORTAL_DOMAIN описывают данные, которые сброс настроек не удаляет: базу и сайт портала.
+  local preserved_secret_key key value
+  local -a kept=()
   preserved_secret_key="$(env_get SECRET_KEY)"
+  for key in DATABASE_URL PORTAL_DOMAIN; do
+    value="$(env_get "$key")"
+    [[ -z "$value" ]] || kept+=("$key=$value")
+  done
+  # Публикация снимет прежний сайт: из нового .env его домен уже не узнать.
+  NGINX_PREVIOUS_DOMAIN="$(env_get DOMAIN)"
+  export NGINX_PREVIOUS_DOMAIN
   cp "$ENV_EXAMPLE" "$ENV_FILE"
+  for value in "${kept[@]}"; do
+    env_set "${value%%=*}" "${value#*=}"
+  done
   if ! is_placeholder_secret "$preserved_secret_key"; then
     env_set SECRET_KEY "$preserved_secret_key"
     log "SECRET_KEY сохранён из прежнего backend/.env"
@@ -1422,7 +1400,13 @@ setup_env() {
     die "Не найден $ENV_EXAMPLE"
   fi
 
+  local keep_existing=false env_existed=false
   if [[ -f "$ENV_FILE" && "$FORCE" != true ]]; then
+    env_existed=true
+    # Без базы это остаток прерванной установки: значения ещё надо заполнить.
+    if panel_is_installed; then
+      keep_existing=true
+    fi
     log "backend/.env уже существует — не перезаписываем (флаг --force для перезаписи)"
   elif [[ -f "$ENV_FILE" && "$FORCE" == true ]]; then
     log "Перезапись backend/.env из .env.example (--force)"
@@ -1443,6 +1427,8 @@ setup_env() {
 
   if wiz_config_active; then
     apply_wiz_env_settings
+  elif [[ "$keep_existing" == true ]]; then
+    [[ -z "${ANTIZAPRET_PATH:-}" ]] || env_set ANTIZAPRET_PATH "$ANTIZAPRET_PATH"
   else
     local az_path="${ANTIZAPRET_PATH:-/root/antizapret}"
     env_set ANTIZAPRET_PATH "$az_path"
@@ -1453,7 +1439,12 @@ setup_env() {
 
     if [[ "$NON_INTERACTIVE" == true ]]; then
       env_set LOCAL_ANTIZAPRET_ENABLED "false"
-      env_set APP_ENV "development"
+      local app_env="${WIZ_APP_ENV:-}"
+      if [[ -z "$app_env" && "$env_existed" == true ]]; then
+        app_env="$(env_get APP_ENV || true)"
+      fi
+      [[ -n "$app_env" ]] || app_env="production"
+      env_set APP_ENV "$app_env"
       local admin_user admin_pw
       admin_user="$(env_get DEFAULT_ADMIN_USERNAME)"
       admin_pw="$(env_get DEFAULT_ADMIN_PASSWORD)"
@@ -1477,7 +1468,7 @@ setup_env() {
     log "Добавлены значения по умолчанию из scripts/env_defaults.sh (AdminAntizapret 1.9.0)"
   fi
 
-  if [[ "$NON_INTERACTIVE" == true ]] && ! wiz_config_active; then
+  if [[ "$NON_INTERACTIVE" == true && "$keep_existing" != true ]] && ! wiz_config_active; then
     if [[ -f "$ROOT_DIR/scripts/apply-scenario-preset.py" ]]; then
       apply_wiz_scenario_preset "panel_only"
     fi
@@ -1512,8 +1503,8 @@ setup_node_env() {
   fi
 
   local az_path="${WIZ_ANTIZAPRET_PATH:-${ANTIZAPRET_PATH:-/root/antizapret}}"
-  local node_port="${WIZ_NODE_AGENT_PORT:-${NODE_AGENT_PORT:-9100}}"
-  local node_state="${WIZ_NODE_STATE_DIR:-${NODE_AGENT_STATE_DIR:-$ROOT_DIR/.runtime/node}}"
+  local node_port="${WIZ_NODE_AGENT_PORT:-${NODE_AGENT_PORT:-${AGENT_PRESERVED_PORT:-9100}}}"
+  local node_state="${WIZ_NODE_STATE_DIR:-${NODE_AGENT_STATE_DIR:-${AGENT_PRESERVED_STATE_DIR:-$ROOT_DIR/.runtime/node}}}"
 
   node_env_set NODE_AGENT_API_KEY "$api_key"
   node_env_set ANTIZAPRET_PATH "$az_path"
@@ -1522,8 +1513,9 @@ setup_node_env() {
   node_env_set NODE_AGENT_HOST "0.0.0.0"
   node_env_set NODE_AGENT_MODE "prod"
 
-  local allowed_ips="${WIZ_NODE_AGENT_ALLOWED_IPS:-}"
-  if [[ -n "$allowed_ips" ]]; then
+  # «-» в мастере снимает ограничение, пустое значение оставляет прежнее.
+  local allowed_ips="${WIZ_NODE_AGENT_ALLOWED_IPS:-$AGENT_PRESERVED_ALLOWED_IPS}"
+  if [[ -n "$allowed_ips" && "$allowed_ips" != "-" ]]; then
     node_env_set NODE_AGENT_ALLOWED_IPS "$allowed_ips"
   fi
   if [[ "${WIZ_NODE_AGENT_MTLS_ENABLED:-false}" == "true" ]]; then
@@ -1541,6 +1533,8 @@ setup_node_env() {
 
   GENERATED_NODE_KEY="$api_key"
   export NODE_AGENT_API_KEY="$api_key"
+  # Unit и сводка установки берут порт отсюда.
+  export NODE_AGENT_PORT="$node_port"
 }
 
 setup_proxy_env() {
@@ -1569,8 +1563,8 @@ setup_proxy_env() {
     log "Сгенерирован PROXY_AGENT_API_KEY"
   fi
 
-  local proxy_port="${WIZ_PROXY_AGENT_PORT:-${PROXY_AGENT_PORT:-9101}}"
-  local proxy_state="${WIZ_PROXY_STATE_DIR:-${PROXY_AGENT_STATE_DIR:-$ROOT_DIR/.runtime/proxy}}"
+  local proxy_port="${WIZ_PROXY_AGENT_PORT:-${PROXY_AGENT_PORT:-${AGENT_PRESERVED_PORT:-9101}}}"
+  local proxy_state="${WIZ_PROXY_STATE_DIR:-${PROXY_AGENT_STATE_DIR:-${AGENT_PRESERVED_STATE_DIR:-$ROOT_DIR/.runtime/proxy}}}"
 
   proxy_env_set PROXY_AGENT_API_KEY "$api_key"
   proxy_env_set PROXY_AGENT_PORT "$proxy_port"
@@ -1582,8 +1576,9 @@ setup_proxy_env() {
     proxy_env_set PROXY_AGENT_RELAY_PORT_BASE "$relay_base"
   fi
 
-  local allowed_ips="${WIZ_PROXY_AGENT_ALLOWED_IPS:-}"
-  if [[ -n "$allowed_ips" ]]; then
+  # «-» в мастере снимает ограничение, пустое значение оставляет прежнее.
+  local allowed_ips="${WIZ_PROXY_AGENT_ALLOWED_IPS:-$AGENT_PRESERVED_ALLOWED_IPS}"
+  if [[ -n "$allowed_ips" && "$allowed_ips" != "-" ]]; then
     proxy_env_set PROXY_AGENT_ALLOWED_IPS "$allowed_ips"
   fi
   if [[ "${WIZ_PROXY_AGENT_MTLS_ENABLED:-false}" == "true" ]]; then
@@ -1596,6 +1591,7 @@ setup_proxy_env() {
 
   GENERATED_PROXY_KEY="$api_key"
   export PROXY_AGENT_API_KEY="$api_key"
+  export PROXY_AGENT_PORT="$proxy_port"
 }
 
 setup_backend() {
@@ -1621,6 +1617,13 @@ seed_admin_user_from_env() {
     fi
   fi
 
+  # --bootstrap записал бы в базу пароль из .env поверх того, который администратор давно сменил.
+  if [[ "$PANEL_WAS_INSTALLED" == true && "$WIZARD_RAN" != true \
+    && -z "${WIZ_ADMIN_USERNAME:-}" && -z "${WIZ_ADMIN_PASSWORD:-}" ]]; then
+    log "Администратор панели не менялся"
+    return 0
+  fi
+
   log "Синхронизация учётной записи администратора (мастер → БД)..."
   ensure_backend_data_dirs
   (cd "$BACKEND_DIR" && "$VENV_DIR/bin/python" "$ROOT_DIR/scripts/seed-admin-user.py" --bootstrap) \
@@ -1643,6 +1646,20 @@ seed_wizard_db_settings() {
   ) || warn "Не удалось записать настройки в БД"
 }
 
+# scenario preset пишется только в .env; без AppSetting панель показывает «Кастомный», grace = 0.
+sync_scenario_db_settings() {
+  local script="$ROOT_DIR/scripts/sync-scenario-db.py"
+  if ! install_controller_selected || [[ ! -f "$script" ]]; then
+    return 0
+  fi
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    return 0
+  fi
+  log "Синхронизация сценария с БД (grace-период неактивных)..."
+  (cd "$BACKEND_DIR" && "$VENV_DIR/bin/python" "$script") \
+    || warn "Не удалось синхронизировать сценарий с БД — примените пресет из настроек"
+}
+
 setup_frontend() {
   if ! install_controller_selected; then
     log "Режим без панели (node/proxy agent): пропуск сборки frontend"
@@ -1650,17 +1667,16 @@ setup_frontend() {
   fi
 
   install_set_step "Настройка frontend (npm ci / build)"
-  ui_progress_start "Настройка frontend (npm ci)"
-  if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
-    (cd "$FRONTEND_DIR" && npm ci)
+  ui_progress_start "Сборка frontend (npm ci / npm run build:all)"
+  if panel_build_frontend reuse-deps; then
+    panel_update_mark_finished
+    ui_progress_done "Frontend собран: $FRONTEND_DIR/dist + tg_mini"
+  elif [[ -f "$FRONTEND_DIR/dist/index.html" ]]; then
+    warn "Frontend не пересобран, но $FRONTEND_DIR/dist/index.html есть — продолжаю установку (панель поднимется на готовом dist)"
+    ui_progress_done "Frontend: остаётся готовый dist"
   else
-    print_info "node_modules уже существует, npm ci пропущен (удалите node_modules для полной переустановки)"
+    die "Сборка frontend не удалась и готового $FRONTEND_DIR/dist/index.html нет — установка прервана"
   fi
-  ui_progress_done "Frontend (npm ci)"
-
-  ui_progress_start "Сборка frontend (npm run build:all)"
-  (cd "$FRONTEND_DIR" && npm run build:all)
-  ui_progress_done "Frontend собран: $FRONTEND_DIR/dist + tg_mini"
 }
 
 setup_runtime_dirs() {
@@ -1692,6 +1708,7 @@ setup_systemd() {
     BACKEND_PORT="${BACKEND_PORT:-${WIZ_BACKEND_PORT:-8000}}" \
     UVICORN_WORKERS="${UVICORN_WORKERS:-${WIZ_UVICORN_WORKERS:-1}}" \
     "$ROOT_DIR/scripts/install-systemd.sh"
+  bash "$ROOT_DIR/scripts/certbot-deploy-hook.sh" --install || warn "Hook certbot не установлен"
 }
 
 setup_node_agent_systemd() {
@@ -1744,16 +1761,6 @@ setup_proxy_agent_systemd() {
   GENERATED_PROXY_KEY="$api_key"
 }
 
-start_daemon() {
-  # --with-daemon → тот же путь, что --with-systemd
-  if ! install_controller_selected; then
-    return 0
-  fi
-  warn "--with-daemon устарел: используйте --with-systemd (systemctl start adminpanelaz)"
-  setup_systemd
-  systemctl restart adminpanelaz 2>/dev/null || warn "Не удалось запустить adminpanelaz"
-}
-
 ddns_config_quote() {
   local value="$1"
   value="${value//\'/\'\\\'\'}"
@@ -1801,7 +1808,20 @@ write_ddns_config() {
   log "DDNS конфигурация: $config_file ($domain)"
 }
 
+# Переустановка снимает таймер, а /etc/adminpanelaz/ddns.env оставляет: без таймера адрес перестал бы обновляться.
+restore_ddns_timer() {
+  [[ -f "${DDNS_CONFIG:-/etc/adminpanelaz/ddns.env}" ]] || return 0
+  if bash "$ROOT_DIR/scripts/ddns-update.sh" install-timer; then
+    log "DDNS: прежняя настройка сохранена, таймер включён"
+  else
+    warn "DDNS: таймер не включён — sudo ./scripts/ddns-update.sh install-timer"
+  fi
+}
+
 setup_ddns_if_selected() {
+  if install_controller_selected && [[ "${WIZ_DDNS_PROVIDER:-none}" == none ]]; then
+    restore_ddns_timer
+  fi
   if ! wiz_config_active || ! install_controller_selected; then
     return 0
   fi
@@ -1848,6 +1868,22 @@ setup_nginx_if_selected() {
     return 0
   fi
 
+  # Режим установщика → команда nginx-setup.sh: публикация настраивается одним скриптом.
+  local flag soft=false
+  case "$mode" in
+    http_direct) flag="--http" ;;
+    uvicorn_le) flag="--uvicorn-le" soft=true ;;
+    uvicorn_custom) flag="--uvicorn-custom" ;;
+    uvicorn_selfsigned) flag="--uvicorn-selfsigned" ;;
+    le) flag="--nginx-le" soft=true ;;
+    selfsigned) flag="--nginx-selfsigned" ;;
+    nginx_custom) flag="--nginx-custom" ;;
+    *)
+      warn "Неизвестный режим публикации: $mode — пропуск"
+      return 0
+      ;;
+  esac
+
   install_set_step "Настройка публикации HTTPS ($mode)"
   log "Настройка публикации (HTTPS): $mode"
 
@@ -1855,166 +1891,35 @@ setup_nginx_if_selected() {
   source "$ROOT_DIR/scripts/nginx-common.sh"
   nginx_common_init
 
-  local backend_port="${WIZ_BACKEND_PORT:-8000}"
-  local domain="${WIZ_NGINX_DOMAIN:-}"
-  local https_port="${WIZ_HTTPS_PUBLIC_PORT:-443}"
-  local http_port="${WIZ_HTTP_ACME_PORT:-80}"
   local enforce_https="true"
-  local path_sfx="/"
-  if [[ "$WIZ_APP_ENV" != "production" ]]; then
+  if [[ "${WIZ_APP_ENV:-$(env_get APP_ENV)}" != "production" ]]; then
     enforce_https="false"
   fi
 
-  ACCESS_PATH="$(nginx_normalize_access_path "${WIZ_ACCESS_PATH:-}")"
-  export ACCESS_PATH
-  export NGINX_SUBPATH_INTEGRATE="${WIZ_NGINX_SUBPATH_INTEGRATE:-false}"
-  if [[ -n "$ACCESS_PATH" ]]; then
-    path_sfx="${ACCESS_PATH}/"
+  # Firewall и перезапуск панели делает установщик, поэтому в nginx-setup.sh они отключены.
+  local rc=0
+  NGINX_FAIL_SOFT="$soft" \
+  NGINX_SKIP_FIREWALL=true \
+  SKIP_PANEL_RESTART=true \
+  ENFORCE_HTTPS="$enforce_https" \
+  ENV_FILE="$ENV_FILE" \
+  DOMAIN="${WIZ_NGINX_DOMAIN:-}" \
+  EMAIL="${WIZ_NGINX_EMAIL:-}" \
+  BACKEND_PORT="${WIZ_BACKEND_PORT:-${BACKEND_PORT:-8000}}" \
+  HTTPS_PUBLIC_PORT="${WIZ_HTTPS_PUBLIC_PORT:-443}" \
+  HTTP_ACME_PORT="${WIZ_HTTP_ACME_PORT:-80}" \
+  SSL_CERT="${WIZ_SSL_CERT:-}" \
+  SSL_KEY="${WIZ_SSL_KEY:-}" \
+  ACCESS_PATH="${WIZ_ACCESS_PATH:-}" \
+  NGINX_SUBPATH_INTEGRATE="${WIZ_NGINX_SUBPATH_INTEGRATE:-false}" \
+    "$ROOT_DIR/scripts/nginx-setup.sh" --non-interactive "$flag" || rc=$?
+
+  # 3 — Let's Encrypt не выдан (NGINX_FAIL_SOFT): установка продолжается без HTTPS.
+  if [[ "$rc" -eq 3 ]]; then
+    warn "Let's Encrypt не выдан (DNS/порт 80). Продолжаем без HTTPS — позже: sudo ./scripts/nginx-setup.sh $flag"
+    return 0
   fi
-
-  _install_nginx_panel_site() {
-    local site_domain="$1"
-    local site_backend="$2"
-    local site_cert="$3"
-    local site_key="$4"
-    local site_https="$5"
-    local site_http="$6"
-    local conf
-    if nginx_finalize_nginx_site "$site_domain" "$site_backend"; then
-      nginx_apply_behind_proxy_env "$site_domain" "$site_backend" "https" "$site_https" "$site_http"
-      return 0
-    fi
-    conf="$(nginx_render_template \
-      "$NGINX_TEMPLATE_DIR/adminpanelaz.conf.template" \
-      "$site_domain" "$site_backend" "$site_cert" "$site_key" "$site_https" "$site_http")" \
-      || die "Не удалось сформировать конфигурацию nginx"
-    nginx_install_site "$conf" "$site_domain"
-    nginx_apply_behind_proxy_env "$site_domain" "$site_backend" "https" "$site_https" "$site_http"
-  }
-
-  case "$mode" in
-    http_direct)
-      ACCESS_PATH=""
-      NGINX_SUBPATH_INTEGRATE="false"
-      export ACCESS_PATH NGINX_SUBPATH_INTEGRATE
-      nginx_apply_direct_http_env "$backend_port"
-      nginx_remove_site "$(nginx_env_get DOMAIN)"
-      log "HTTP без nginx: http://<IP>:${backend_port}/ (HTTPS — в панели)"
-      ;;
-    uvicorn_le)
-      ACCESS_PATH=""
-      NGINX_SUBPATH_INTEGRATE="false"
-      export ACCESS_PATH NGINX_SUBPATH_INTEGRATE
-      [[ -n "$domain" ]] || die "Для Let's Encrypt нужен домен"
-      NGINX_FAIL_SOFT=true
-      if ! nginx_obtain_letsencrypt_cert "$domain" "${WIZ_NGINX_EMAIL:-}"; then
-        unset NGINX_FAIL_SOFT
-        warn "Let's Encrypt не выдан (DNS/порт 80). Позже: sudo ./scripts/nginx-setup.sh --uvicorn-le"
-        return 0
-      fi
-      unset NGINX_FAIL_SOFT
-      nginx_remove_site "$(nginx_env_get DOMAIN)"
-      nginx_apply_direct_https_env "$domain" "$backend_port" \
-        "/etc/letsencrypt/live/${domain}/fullchain.pem" \
-        "/etc/letsencrypt/live/${domain}/privkey.pem" "$enforce_https"
-      systemctl enable --now snap.certbot.renew.timer 2>/dev/null || \
-        systemctl enable --now certbot.timer 2>/dev/null || true
-      log "HTTPS на uvicorn + Let's Encrypt: https://${domain}:${backend_port}/"
-      ;;
-    uvicorn_custom)
-      ACCESS_PATH=""
-      NGINX_SUBPATH_INTEGRATE="false"
-      export ACCESS_PATH NGINX_SUBPATH_INTEGRATE
-      [[ -n "$domain" ]] || die "Для HTTPS нужен домен"
-      [[ -n "${WIZ_SSL_CERT:-}" && -n "${WIZ_SSL_KEY:-}" ]] || die "Укажите WIZ_SSL_CERT и WIZ_SSL_KEY"
-      [[ -f "${WIZ_SSL_CERT}" && -f "${WIZ_SSL_KEY}" ]] || die "Файлы сертификата не найдены"
-      nginx_remove_site "$(nginx_env_get DOMAIN)"
-      nginx_apply_direct_https_env "$domain" "$backend_port" "${WIZ_SSL_CERT}" "${WIZ_SSL_KEY}" "$enforce_https"
-      log "HTTPS на uvicorn + собственные сертификаты: https://${domain}:${backend_port}/"
-      ;;
-    uvicorn_selfsigned)
-      ACCESS_PATH=""
-      NGINX_SUBPATH_INTEGRATE="false"
-      export ACCESS_PATH NGINX_SUBPATH_INTEGRATE
-      domain="$(nginx_resolve_selfsigned_cn "$domain")"
-      mkdir -p /etc/ssl/private
-      if [[ ! -f "$NGINX_SELF_SIGNED_CERT" ]]; then
-        openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
-          -keyout "$NGINX_SELF_SIGNED_KEY" \
-          -out "$NGINX_SELF_SIGNED_CERT" \
-          -subj "/CN=${domain}" >/dev/null 2>&1
-      fi
-      nginx_remove_site "$(nginx_env_get DOMAIN)"
-      nginx_apply_direct_https_env "$domain" "$backend_port" \
-        "$NGINX_SELF_SIGNED_CERT" "$NGINX_SELF_SIGNED_KEY" "$enforce_https"
-      log "HTTPS на uvicorn + самоподписанный SSL: https://${domain}:${backend_port}/"
-      ;;
-    le)
-      [[ -n "$domain" ]] || die "Для Let's Encrypt нужен домен (запустите install.sh заново или ./scripts/nginx-setup.sh)"
-      nginx_ensure_nginx || die "Не удалось установить nginx"
-      NGINX_FAIL_SOFT=true
-      if ! nginx_obtain_letsencrypt_cert "$domain" "${WIZ_NGINX_EMAIL:-}"; then
-        unset NGINX_FAIL_SOFT
-        warn "Let's Encrypt не выдан (DNS/порт 80). Продолжаем без HTTPS — позже: sudo ./scripts/nginx-setup.sh"
-        return 0
-      fi
-      unset NGINX_FAIL_SOFT
-      local cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
-      local key="/etc/letsencrypt/live/${domain}/privkey.pem"
-      _install_nginx_panel_site "$domain" "$backend_port" "$cert" "$key" "$https_port" "$http_port"
-      if [[ "$WIZ_APP_ENV" == "production" ]]; then
-        nginx_env_set ENFORCE_HTTPS "true"
-      fi
-      systemctl enable --now snap.certbot.renew.timer 2>/dev/null || \
-        systemctl enable --now certbot.timer 2>/dev/null || true
-      if [[ "$https_port" == "443" ]]; then
-        log "Nginx + Let's Encrypt: https://${domain}${path_sfx}"
-      else
-        log "Nginx + Let's Encrypt: https://${domain}:${https_port}${path_sfx}"
-      fi
-      ;;
-    selfsigned)
-      domain="$(nginx_resolve_selfsigned_cn "$domain")"
-      nginx_ensure_nginx || die "Не удалось установить nginx"
-      mkdir -p /etc/ssl/private
-      if [[ ! -f "$NGINX_SELF_SIGNED_CERT" ]]; then
-        openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
-          -keyout "$NGINX_SELF_SIGNED_KEY" \
-          -out "$NGINX_SELF_SIGNED_CERT" \
-          -subj "/CN=${domain}" >/dev/null 2>&1
-      fi
-      _install_nginx_panel_site "$domain" "$backend_port" \
-        "$NGINX_SELF_SIGNED_CERT" "$NGINX_SELF_SIGNED_KEY" "$https_port" "$http_port"
-      if [[ "$WIZ_APP_ENV" == "production" ]]; then
-        nginx_env_set ENFORCE_HTTPS "true"
-      fi
-      if [[ "$https_port" == "443" ]]; then
-        log "Nginx + самоподписанный SSL: https://${domain}${path_sfx}"
-      else
-        log "Nginx + самоподписанный SSL: https://${domain}:${https_port}${path_sfx}"
-      fi
-      ;;
-    nginx_custom)
-      [[ -n "$domain" ]] || die "Для HTTPS нужен домен"
-      [[ -n "${WIZ_SSL_CERT:-}" && -n "${WIZ_SSL_KEY:-}" ]] || die "Укажите пути к сертификату и ключу"
-      [[ -f "${WIZ_SSL_CERT}" && -f "${WIZ_SSL_KEY}" ]] || die "Файлы сертификата не найдены"
-      nginx_ensure_nginx || die "Не удалось установить nginx"
-      _install_nginx_panel_site "$domain" "$backend_port" \
-        "${WIZ_SSL_CERT}" "${WIZ_SSL_KEY}" "$https_port" "$http_port"
-      if [[ "$WIZ_APP_ENV" == "production" ]]; then
-        nginx_env_set ENFORCE_HTTPS "true"
-      fi
-      if [[ "$https_port" == "443" ]]; then
-        log "Nginx + пользовательские сертификаты: https://${domain}${path_sfx}"
-      else
-        log "Nginx + пользовательские сертификаты: https://${domain}:${https_port}${path_sfx}"
-      fi
-      ;;
-    *)
-      warn "Неизвестный режим публикации: $mode — пропуск"
-      return 0
-      ;;
-  esac
+  [[ "$rc" -eq 0 ]] || die "Не удалось настроить публикацию ($mode), код $rc"
 }
 
 is_direct_public_http_mode() {
@@ -2045,7 +1950,7 @@ restart_services_after_nginx() {
   if ! install_controller_selected; then
     return 0
   fi
-  if [[ "$WITH_SYSTEMD" == true ]] || [[ "$WITH_DAEMON" == true ]]; then
+  if [[ "$WITH_SYSTEMD" == true ]]; then
     setup_systemd
     systemctl restart adminpanelaz 2>/dev/null || warn "Не удалось запустить adminpanelaz (проверьте: systemctl status adminpanelaz)"
   fi
@@ -2083,6 +1988,8 @@ setup_firewall_if_selected() {
     has_nginx=true
     fw_https_port="${WIZ_BACKEND_PORT:-8000}"
     fw_http_port="0"
+    # Let's Encrypt проверяет домен по порту 80 при каждом продлении.
+    [[ "${WIZ_NGINX_MODE:-}" != uvicorn_le ]] || fw_http_port="80"
   elif is_direct_public_http_mode; then
     has_nginx=true
     fw_https_port="${WIZ_BACKEND_PORT:-8000}"
@@ -2137,20 +2044,6 @@ setup_firewall_if_selected() {
   fi
 }
 
-start_node_via_systemd() {
-  # --with-daemon → тот же путь, что --with-systemd
-  if ! install_node_selected; then
-    return 0
-  fi
-  local api_key="${1:-${GENERATED_NODE_KEY:-}}"
-  if [[ -n "$api_key" ]]; then
-    GENERATED_NODE_KEY="$api_key"
-  fi
-  warn "--with-daemon устарел: используйте --with-systemd (systemctl start adminpanelaz-node)"
-  setup_node_agent_systemd
-  systemctl restart adminpanelaz-node 2>/dev/null || warn "Не удалось запустить adminpanelaz-node"
-}
-
 setup_console_command() {
   install_set_step "Команда adminpanelaz"
   local link rc=0
@@ -2169,7 +2062,8 @@ print_post_install() {
   local proxy_port="${PROXY_AGENT_PORT:-${WIZ_PROXY_AGENT_PORT:-9101}}"
   local node_key="${1:-${GENERATED_NODE_KEY:-}}"
   local proxy_key="${GENERATED_PROXY_KEY:-}"
-  local admin_user="${WIZ_ADMIN_USERNAME:-admin}"
+  local admin_user="${WIZ_ADMIN_USERNAME:-$(env_get DEFAULT_ADMIN_USERNAME || true)}"
+  admin_user="${admin_user:-admin}"
   local admin_pass="${WIZ_ADMIN_PASSWORD:-}"
 
   echo
@@ -2291,6 +2185,8 @@ print_post_install() {
       pub_ip="${pub_ip:-<IP>}"
       ui_summary_row "HTTP" "http://${pub_ip}:${WIZ_BACKEND_PORT:-8000}/"
       print_info "HTTPS и домен — в панели: Настройки → Адрес сайта и HTTPS"
+    elif [[ "$KEEP_PANEL_SETTINGS" == true ]]; then
+      print_info "Адрес и HTTPS панели не менялись"
     else
       print_info "Для интернета: sudo ./scripts/nginx-setup.sh или повторно sudo ./install.sh"
     fi
@@ -2399,7 +2295,7 @@ print_post_install() {
   ui_separator
   ui_bold "Следующий шаг"
   echo
-  if [[ "$WITH_SYSTEMD" == true ]] || [[ "$WITH_DAEMON" == true ]]; then
+  if [[ "$WITH_SYSTEMD" == true ]]; then
     if install_controller_selected; then
       print_info "systemctl start adminpanelaz"
     fi
@@ -2486,6 +2382,7 @@ run_install_flow() {
   setup_backend
   seed_admin_user_from_env
   seed_wizard_db_settings
+  sync_scenario_db_settings
   setup_frontend
   setup_runtime_dirs
 
@@ -2499,9 +2396,6 @@ run_install_flow() {
     if install_controller_selected && [[ "${WIZ_NGINX_MODE:-none}" == "none" ]]; then
       systemctl restart adminpanelaz 2>/dev/null || warn "Не удалось запустить adminpanelaz (проверьте: systemctl status adminpanelaz)"
     fi
-  elif [[ "$WITH_DAEMON" == true ]]; then
-    install_set_step "Запуск daemon панели"
-    start_daemon
   fi
 
   setup_ddns_if_selected
@@ -2514,14 +2408,11 @@ run_install_flow() {
     if [[ "$WITH_SYSTEMD" == true ]]; then
       setup_node_agent_systemd
       systemctl restart adminpanelaz-node 2>/dev/null || warn "Не удалось запустить adminpanelaz-node"
-    elif [[ "$WITH_DAEMON" == true ]]; then
-      install_set_step "Запуск daemon node agent"
-      start_node_via_systemd "$GENERATED_NODE_KEY"
     fi
   fi
 
   if install_proxy_selected; then
-    if [[ "$WITH_SYSTEMD" == true ]] || [[ "$WITH_DAEMON" == true ]]; then
+    if [[ "$WITH_SYSTEMD" == true ]]; then
       setup_proxy_agent_systemd
       systemctl restart adminpanelaz-proxy 2>/dev/null || warn "Не удалось запустить adminpanelaz-proxy"
     else
@@ -2536,7 +2427,7 @@ run_install_flow() {
     setup_mss_clamp
   fi
 
-  if install_controller_selected && { [[ "$WITH_SYSTEMD" == true ]] || [[ "$WITH_DAEMON" == true ]]; }; then
+  if install_controller_selected && [[ "$WITH_SYSTEMD" == true ]]; then
     install_set_step "Проверка запуска backend"
     verify_controller_running
   fi

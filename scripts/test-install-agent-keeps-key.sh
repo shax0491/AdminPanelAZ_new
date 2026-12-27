@@ -15,7 +15,7 @@ extract() {
   done
 }
 
-INSTALL_FNS="$(extract "$ROOT_DIR/install.sh" env_escape_for_sed env_file_set node_env_set proxy_env_set is_placeholder_secret \
+INSTALL_FNS="$(extract "$ROOT_DIR/install.sh" node_env_set proxy_env_set is_placeholder_secret \
   agent_env_value agent_mtls_bundle_valid agent_env_preserve setup_node_env setup_proxy_env)"
 INSTALL_FNS+=$'\n'"$(extract "$ROOT_DIR/scripts/node-agent-mtls-check.sh" node_agent_mtls_warning)"
 
@@ -48,15 +48,17 @@ printf 'NODE_AGENT_API_KEY=change-me-node-agent-key\nNODE_AGENT_PORT=9100\n' >"$
 printf 'PROXY_AGENT_API_KEY=change-me-proxy-agent-key\nPROXY_AGENT_PORT=9101\n' >"$TMP_DIR/proxy.example"
 
 run_setup() {
+  local env_lib="$ROOT_DIR/scripts/env-file.sh"
   NODE_ENV_FILE="$NODE_ENV_FILE" PROXY_ENV_FILE="$PROXY_ENV_FILE" \
     NODE_ENV_EXAMPLE="$TMP_DIR/node.example" PROXY_ENV_EXAMPLE="$TMP_DIR/proxy.example" \
-    ROOT_DIR="$TMP_DIR" bash -c '
+    ENV_FILE_LIB="$env_lib" ROOT_DIR="$TMP_DIR" bash -c '
     set -euo pipefail
     log() { :; }
     warn() { echo "WARN $*" >>"'"$TMP_DIR"'/warn.log"; }
     install_node_selected() { return 0; }
     install_proxy_selected() { return 0; }
     random_hex() { echo "generated-0123456789abcdef0123456789abcdef"; }
+    source "$ENV_FILE_LIB"
     eval "$1"
     shift
     "$@"
@@ -82,6 +84,20 @@ run_setup setup_node_env
 [[ "$(key_of "$NODE_ENV_FILE" NODE_AGENT_MTLS_CA_CERT)" == "$PKI/ca.crt" ]] || fail "путь к CA потерян"
 [[ "$(key_of "$NODE_ENV_FILE" NODE_AGENT_PORT)" == 9100 ]] || fail "остальные значения не из примера"
 [[ "$(stat -c %a "$NODE_ENV_FILE")" == 600 ]] || fail "node_agent.env должен быть 600"
+echo "  OK"
+
+echo "[test] порт, каталог состояния и список IP панели переживают повторную установку"
+printf 'NODE_AGENT_API_KEY=live-node-key-0123456789abcdef\nNODE_AGENT_PORT=9777\nNODE_AGENT_STATE_DIR=/srv/node\nNODE_AGENT_ALLOWED_IPS=10.0.0.5\n' >"$NODE_ENV_FILE"
+run_setup setup_node_env
+[[ "$(key_of "$NODE_ENV_FILE" NODE_AGENT_PORT)" == 9777 ]] || fail "порт сброшен"
+[[ "$(key_of "$NODE_ENV_FILE" NODE_AGENT_STATE_DIR)" == /srv/node ]] || fail "каталог состояния сброшен"
+[[ "$(key_of "$NODE_ENV_FILE" NODE_AGENT_ALLOWED_IPS)" == 10.0.0.5 ]] || fail "агент открыт всем: список IP потерян"
+WIZ_NODE_AGENT_ALLOWED_IPS=- run_setup setup_node_env
+[[ -z "$(key_of "$NODE_ENV_FILE" NODE_AGENT_ALLOWED_IPS)" ]] || fail "«-» в мастере не снял ограничение"
+printf 'PROXY_AGENT_API_KEY=live-proxy-key-0123456789abcd\nPROXY_AGENT_PORT=9778\nPROXY_AGENT_ALLOWED_IPS=10.0.0.5\n' >"$PROXY_ENV_FILE"
+run_setup setup_proxy_env
+[[ "$(key_of "$PROXY_ENV_FILE" PROXY_AGENT_PORT)" == 9778 && "$(key_of "$PROXY_ENV_FILE" PROXY_AGENT_ALLOWED_IPS)" == 10.0.0.5 ]] \
+  || fail "порт или список IP прокси потерян"
 echo "  OK"
 
 echo "[test] явно переданный ключ важнее сохранённого"
@@ -118,10 +134,12 @@ run_setup setup_proxy_env
 [[ "$(key_of "$PROXY_ENV_FILE" PROXY_AGENT_API_KEY)" == live-proxy-key-0123456789abcd ]] || fail "ключ прокси сменился"
 echo "  OK"
 
-WIZARD_FNS="$(extract "$ROOT_DIR/scripts/install-wizard.sh" wizard_ask_node_agent wizard_ask_proxy_agent)"
+WIZARD_FNS="$(extract "$ROOT_DIR/scripts/install-wizard.sh" wizard_install_node wizard_ask_node_agent \
+  wizard_ask_proxy_agent)"
 run_wizard() {
   local fn="$1" answers="$2"
-  NODE_ENV_FILE="$NODE_ENV_FILE" PROXY_ENV_FILE="$PROXY_ENV_FILE" ANSWERS="$answers" bash -c '
+  NODE_ENV_FILE="$NODE_ENV_FILE" PROXY_ENV_FILE="$PROXY_ENV_FILE" ANSWERS="$answers" \
+    ENV_FILE_LIB="$ROOT_DIR/scripts/env-file.sh" bash -c '
     set -euo pipefail
     wiz_step() { :; }
     ui_info_box() { :; }
@@ -135,6 +153,7 @@ run_wizard() {
     WIZ_NODE_AGENT_PORT=9100
     WIZ_PROXY_AGENT_PORT=9101
     WIZ_INSTALL_TYPE="$3"
+    source "$ENV_FILE_LIB"
     eval "$1"
     "$2"
     echo "${WIZ_NODE_AGENT_API_KEY:-}${WIZ_PROXY_AGENT_API_KEY:-}"
@@ -163,9 +182,11 @@ ROOT_DIR="$FAKE_ROOT" bash -c '
   ensure_executable_scripts() { :; }
   backup_env_for_reinstall() { :; }
   run_install_flow() { :; }
-  offer_restore_env_backup() { :; }
+  detect_installed_panel() { :; }
+  run_wizard_if_needed() { :; }
   NON_INTERACTIVE=true
   ACCEPT_DEFAULTS=false
+  FORCE=false PANEL_WAS_INSTALLED=false KEEP_PANEL_SETTINGS=false ENV_BACKUP_DIR=x
   eval "$1"
   run_reinstall_action
 ' bash "$(extract "$ROOT_DIR/install.sh" run_reinstall_action)"

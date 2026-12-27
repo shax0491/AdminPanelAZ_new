@@ -1,15 +1,16 @@
 #!/bin/bash
 # Значения по умолчанию для backend/.env (AdminPanelAZ, синхронизировано с AdminAntizapret 1.9.0)
 
+# shellcheck source=scripts/env-file.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/env-file.sh"
+
 _ensure_env_default() {
     local key="$1"
     local value="$2"
     local env_file="${ENV_FILE:?ENV_FILE не задан}"
 
-    mkdir -p "$(dirname "$env_file")"
-    [ -f "$env_file" ] || touch "$env_file"
-    grep -q "^${key}=" "$env_file" 2>/dev/null && return 0
-    printf '%s=%s\n' "$key" "$value" >> "$env_file"
+    env_file_has "$env_file" "$key" && return 0
+    env_file_set "$env_file" "$key" "$value"
 }
 
 ensure_env_defaults() {
@@ -33,6 +34,7 @@ ensure_env_defaults() {
     _ensure_env_default "FEATURE_WARPER_ENABLED" "true"
     _ensure_env_default "FEATURE_EDIT_FILES_ENABLED" "true"
     _ensure_env_default "FEATURE_TELEGRAM_ENABLED" "true"
+    _ensure_env_default "FEATURE_TELEGRAM_WIDGETS_ENABLED" "false"
     _ensure_env_default "FEATURE_BACKUPS_ENABLED" "true"
     _ensure_env_default "FEATURE_MAINTENANCE_ENABLED" "true"
     _ensure_env_default "FEATURE_SECURITY_ENABLED" "true"
@@ -40,6 +42,7 @@ ensure_env_defaults() {
     _ensure_env_default "FEATURE_USER_MANAGEMENT_ENABLED" "true"
     _ensure_env_default "FEATURE_ACTION_LOGS_ENABLED" "true"
     _ensure_env_default "FEATURE_SYSTEM_UPDATES_ENABLED" "true"
+    # Ключ исторический: управляет выдачей VPN-профилей (скачивание конфигов), не QR
     _ensure_env_default "FEATURE_QR_DOWNLOADS_ENABLED" "true"
     _ensure_env_default "FEATURE_VPN_NETWORK_ENABLED" "true"
     _ensure_env_default "ACTIVE_WEB_SESSION_TRACKING_ENABLED" "true"
@@ -48,7 +51,6 @@ ensure_env_defaults() {
     _ensure_env_default "NIGHTLY_IDLE_RESTART_ENABLED" "true"
     _ensure_env_default "NIGHTLY_IDLE_RESTART_CRON" "0 4 * * *"
     _ensure_env_default "RUNTIME_BACKUP_CLEANUP_ENABLED" "true"
-    _ensure_env_default "ADMIN_PANEL_AZ_SERVICE_NAME" "adminpanelaz"
     # Публикация (nginx-setup.sh задаёт DOMAIN, BEHIND_NGINX, TRUSTED_PROXY_IPS)
     _ensure_env_default "BEHIND_NGINX" "false"
     _ensure_env_default "CLOUDFLARE_PROXY_ENABLED" "true"

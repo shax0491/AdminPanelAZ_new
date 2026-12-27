@@ -10,13 +10,24 @@ trap 'rm -rf "$TMP"' EXIT
 NPM_LOG="$TMP/npm.log"
 mkdir -p "$TMP/git-only-bin" "$TMP/npm-bin"
 ln -s "$(command -v git)" "$TMP/git-only-bin/git"
+# Меню и обновлённый --after-pull используют базовые coreutils; npm в этом окружении нет.
+for tool in bash readlink dirname sed head awk cut mktemp rm; do
+  ln -s "$(command -v "$tool")" "$TMP/git-only-bin/$tool"
+done
 # npm — отдельная программа: шаги после git pull выполняет уже обновлённый скрипт в новом процессе bash.
 cat >"$TMP/npm-bin/npm" <<'EOF'
 #!/usr/bin/env bash
 echo "npm $* @ $PWD" >>"$NPM_LOG"
 [[ "$*" != "${NPM_FAIL_ON:-none}" ]]
 EOF
-chmod +x "$TMP/npm-bin/npm"
+printf '#!/usr/bin/env bash\necho "${NODE_FAKE_VERSION:-v24.0.0}"\n' >"$TMP/npm-bin/node"
+# Установка Node.js здесь не удаётся: проверяется, что без неё обновление не начинается.
+printf '#!/usr/bin/env bash\necho "apt-get $*" >>"$NPM_LOG"\nexit 1\n' >"$TMP/npm-bin/apt-get"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$TMP/npm-bin/curl"
+chmod +x "$TMP/npm-bin/"*
+for tool in apt-get curl; do
+  ln -s "$TMP/npm-bin/$tool" "$TMP/git-only-bin/$tool"
+done
 
 git_q() { git -c user.email=t@t -c user.name=t -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
 
@@ -29,7 +40,9 @@ setup_repos() {
   mkdir -p "$TMP/dev/frontend/src" "$TMP/dev/scripts"
   echo '{"name":"x"}' >"$TMP/dev/frontend/package.json"
   echo 'export {}' >"$TMP/dev/frontend/src/main.ts"
-  cp "$ROOT_DIR/scripts/adminpanel-menu.sh" "$TMP/dev/scripts/"
+  cp "$ROOT_DIR/scripts/adminpanel-menu.sh" "$ROOT_DIR/scripts/env-file.sh" \
+    "$ROOT_DIR/scripts/node-runtime.sh" "$ROOT_DIR/scripts/python-runtime.sh" \
+    "$ROOT_DIR/scripts/system-packages.sh" "$TMP/dev/scripts/"
   echo v1 >"$TMP/dev/version"
   git_q -C "$TMP/dev" add -A
   git_q -C "$TMP/dev" commit -m v1
@@ -66,7 +79,7 @@ run_update() {
     PATH="$TEST_PATH"
     eval "$FN"
     echo "changed=$PANEL_UPDATE_CHANGED"
-  ' bash "$ROOT_DIR"
+  ' bash "$ROOT_DIR" </dev/null
 }
 
 fail() {
@@ -180,6 +193,22 @@ for step in "ci" "run build:all"; do
 done
 echo "  OK"
 
+echo "[test] сборка на сервере, а Node.js старый и не обновляется: код не меняется, npm не вызывается"
+setup_repos
+build_dist
+new_upstream_commit
+before="$(cat "$TMP/install/version")"
+: >"$NPM_LOG"
+set +e
+NODE_FAKE_VERSION=v20.20.2 run_update >"$TMP/out" 2>&1
+rc=$?
+set -e
+[[ "$rc" != 0 ]] || fail "обновление со старым Node.js прошло"
+[[ "$(cat "$TMP/install/version")" == "$before" ]] || fail "код сменился до проверки Node.js"
+! grep -q "^npm" "$NPM_LOG" || fail "npm вызван на старом Node.js"
+grep -q "Обновление не начато" "$TMP/out" || fail "нет причины отказа: $(cat "$TMP/out")"
+echo "  OK"
+
 echo "[test] npm не установлен, а интерфейс собирался: ошибка"
 setup_repos
 build_dist
@@ -210,6 +239,179 @@ run_update true 'PANEL_UPDATE_CODE_ONLY=true; panel_update' >"$TMP/out" 2>&1 \
   || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
 [[ ! -s "$NPM_LOG" ]] || fail "устаревший интерфейс пересобран в шаге «Код»: $(cat "$NPM_LOG")"
 grep -qx "changed=false" "$TMP/out" || fail "без обновлений отмечено изменение: $(cat "$TMP/out")"
+echo "  OK"
+
+# build_info [коммит] — метка сборки из CI в frontend/dist; по умолчанию коммит текущего HEAD установки.
+build_info() {
+  local commit="${1:-$(git -C "$TMP/install" rev-parse HEAD)}"
+  printf '{"version":"test","commit":"%s"}\n' "$commit" >"$TMP/install/frontend/dist/.build-info.json"
+}
+
+echo "[test] интерфейс собран в CI для текущего коммита: npm не вызывается, даже если dist старее исходников"
+setup_repos
+build_dist '-2 hours'
+build_info
+: >"$NPM_LOG"
+run_update >"$TMP/out" 2>&1 || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
+[[ ! -s "$NPM_LOG" ]] || fail "npm вызван при CI-сборке текущего коммита: $(cat "$NPM_LOG")"
+run_update true panel_restart >"$TMP/out" 2>&1 || fail "перезапуск завершился ошибкой"
+! grep -q -- "--update" "$TMP/out" || fail "CI-сборка считается устаревшей: $(cat "$TMP/out")"
+echo "  OK"
+
+echo "[test] интерфейс собран в CI для другого коммита: пересборка"
+setup_repos
+build_dist
+build_info
+new_upstream_commit
+: >"$NPM_LOG"
+run_update >"$TMP/out" 2>&1 || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
+[[ "$(cat "$NPM_LOG")" == "npm ci @ $TMP/install/frontend"$'\n'"npm run build:all @ $TMP/install/frontend" ]] \
+  || fail "вызовы npm: $(cat "$NPM_LOG")"
+echo "  OK"
+
+echo "[test] PANEL_FRONTEND_SKIP_BUILD=1: сборка пропускается всегда (сервер без запаса RAM)"
+setup_repos
+build_dist '-2 hours'
+new_upstream_commit
+: >"$NPM_LOG"
+PANEL_FRONTEND_SKIP_BUILD=1 run_update >"$TMP/out" 2>&1 || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
+[[ ! -s "$NPM_LOG" ]] || fail "npm вызван при PANEL_FRONTEND_SKIP_BUILD=1: $(cat "$NPM_LOG")"
+grep -q "PANEL_FRONTEND_SKIP_BUILD=1" "$TMP/out" || fail "нет предупреждения о пропуске: $(cat "$TMP/out")"
+echo "  OK"
+
+echo "[test] npm нет, а CI-сборка для текущего коммита есть: обновление проходит без node"
+setup_repos
+build_dist
+new_upstream_commit
+build_info "$(git -C "$TMP/dev" rev-parse HEAD)"
+: >"$NPM_LOG"
+run_update false >"$TMP/out" 2>&1 || fail "без npm обновление не прошло при CI-сборке: $(cat "$TMP/out")"
+[[ ! -s "$NPM_LOG" ]] || fail "npm вызван без npm в PATH: $(cat "$NPM_LOG")"
+echo "  OK"
+
+# channel_stub <код> — подменный panel-frontend-deploy.sh в установке: пишет вызов, при 0 «ставит» сборку.
+channel_stub() {
+  local code="$1"
+  mkdir -p "$TMP/install/scripts"
+  cat >"$TMP/install/scripts/panel-frontend-deploy.sh" <<EOF
+#!/usr/bin/env bash
+echo "deploy \$*" >>"$TMP/deploy.log"
+[[ "$code" == 0 ]] || exit $code
+commit=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    --commit) commit="\$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "\$INSTALL_DIR/frontend/dist"
+echo '<html>from-artifact</html>' >"\$INSTALL_DIR/frontend/dist/index.html"
+printf '{"commit":"%s"}\n' "\$commit" >"\$INSTALL_DIR/frontend/dist/.build-info.json"
+EOF
+  chmod +x "$TMP/install/scripts/panel-frontend-deploy.sh"
+}
+
+echo "[test] готовый интерфейс из GitHub для нового коммита: npm не вызывается, dist ставится из артефакта"
+setup_repos
+build_dist '-2 hours'
+new_upstream_commit
+channel_stub 0
+: >"$NPM_LOG"
+: >"$TMP/deploy.log"
+run_update >"$TMP/out" 2>&1 || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
+[[ ! -s "$NPM_LOG" ]] || fail "npm вызван при готовой сборке канала: $(cat "$NPM_LOG")"
+grep -q -- "--commit $(git -C "$TMP/install" rev-parse HEAD)" "$TMP/deploy.log" \
+  || fail "канал запрошен не для HEAD установки: $(cat "$TMP/deploy.log")"
+grep -q -- "--no-restart" "$TMP/deploy.log" || fail "деплой перезапускал панель сам: $(cat "$TMP/deploy.log")"
+grep -q "from-artifact" "$TMP/install/frontend/dist/index.html" || fail "dist не подменён готовой сборкой"
+grep -q "поставлен из готовой сборки" "$TMP/out" || fail "нет сообщения об источнике: $(cat "$TMP/out")"
+echo "  OK"
+
+echo "[test] готовой сборки для коммита нет (код 3): интерфейс собирается на сервере"
+setup_repos
+build_dist '-2 hours'
+new_upstream_commit
+channel_stub 3
+: >"$NPM_LOG"
+run_update >"$TMP/out" 2>&1 || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
+grep -q "Готовой сборки для" "$TMP/out" || fail "нет причины сборки на сервере: $(cat "$TMP/out")"
+[[ "$(cat "$NPM_LOG")" == "npm ci @ $TMP/install/frontend"$'\n'"npm run build:all @ $TMP/install/frontend" ]] \
+  || fail "вызовы npm: $(cat "$NPM_LOG")"
+echo "  OK"
+
+echo "[test] PANEL_FRONTEND_LOCAL_BUILD=1: канал не запрашивается, сборка на сервере"
+setup_repos
+build_dist '-2 hours'
+new_upstream_commit
+channel_stub 0
+: >"$NPM_LOG"
+: >"$TMP/deploy.log"
+PANEL_FRONTEND_LOCAL_BUILD=1 run_update >"$TMP/out" 2>&1 || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
+[[ ! -s "$TMP/deploy.log" ]] || fail "канал запрошен при PANEL_FRONTEND_LOCAL_BUILD=1: $(cat "$TMP/deploy.log")"
+[[ -s "$NPM_LOG" ]] || fail "при PANEL_FRONTEND_LOCAL_BUILD=1 нет сборки на сервере"
+echo "  OK"
+
+# fake_memory <MemTotal kB> <swap kB> — файлы /proc для проверки запаса RAM в тестах.
+fake_memory() {
+  printf 'MemTotal: %s kB\n' "$1" >"$TMP/meminfo"
+  {
+    printf 'Filename Type Size Used Priority\n'
+    [[ "$2" == 0 ]] || printf '/swapfile file %s 0 -2\n' "$2"
+  } >"$TMP/swaps"
+}
+
+echo "[test] нет сборки на GitHub и мало RAM: обновление не начинается, код не тронут"
+setup_repos
+build_dist
+new_upstream_commit
+fake_memory 900000 100000
+before="$(cat "$TMP/install/version")"
+: >"$NPM_LOG"
+set +e
+PANEL_FRONTEND_ARTIFACT_STATUS=missing PANEL_FRONTEND_MEMINFO="$TMP/meminfo" PANEL_FRONTEND_SWAPS="$TMP/swaps" \
+  run_update >"$TMP/out" 2>&1
+rc=$?
+set -e
+[[ "$rc" != 0 ]] || fail "обновление прошло без готовой сборки на малом RAM"
+[[ "$(cat "$TMP/install/version")" == "$before" ]] || fail "код обновлён до проверки сборки"
+[[ ! -s "$NPM_LOG" ]] || fail "npm вызван без согласия: $(cat "$NPM_LOG")"
+grep -q "Обновление не начато" "$TMP/out" || fail "нет причины отказа: $(cat "$TMP/out")"
+echo "  OK"
+
+echo "[test] та же проверка + PANEL_FRONTEND_ALLOW_LOCAL_BUILD=1: собираем на сервере"
+setup_repos
+build_dist
+new_upstream_commit
+fake_memory 900000 100000
+: >"$NPM_LOG"
+PANEL_FRONTEND_ARTIFACT_STATUS=missing PANEL_FRONTEND_ALLOW_LOCAL_BUILD=1 \
+  PANEL_FRONTEND_MEMINFO="$TMP/meminfo" PANEL_FRONTEND_SWAPS="$TMP/swaps" \
+  run_update >"$TMP/out" 2>&1 || fail "обновление с разрешённой сборкой завершилось ошибкой: $(cat "$TMP/out")"
+[[ -s "$NPM_LOG" ]] || fail "при разрешённой сборке npm не вызван"
+cmp -s "$TMP/install/version" "$TMP/dev/version" || fail "код не обновлён"
+echo "  OK"
+
+echo "[test] сборки нет, но RAM хватает и нет TTY: собираем без вопроса"
+setup_repos
+build_dist
+new_upstream_commit
+fake_memory 8388608 0
+: >"$NPM_LOG"
+PANEL_FRONTEND_ARTIFACT_STATUS=missing PANEL_FRONTEND_MEMINFO="$TMP/meminfo" PANEL_FRONTEND_SWAPS="$TMP/swaps" \
+  run_update >"$TMP/out" 2>&1 || fail "обновление завершилось ошибкой: $(cat "$TMP/out")"
+[[ -s "$NPM_LOG" ]] || fail "npm не вызван при достаточном RAM"
+cmp -s "$TMP/install/version" "$TMP/dev/version" || fail "код не обновлён"
+echo "  OK"
+
+echo "[test] origin не на GitHub (зеркало) и мало RAM: как раньше, собираем на сервере"
+setup_repos
+build_dist
+new_upstream_commit
+fake_memory 900000 100000
+: >"$NPM_LOG"
+PANEL_FRONTEND_MEMINFO="$TMP/meminfo" PANEL_FRONTEND_SWAPS="$TMP/swaps" \
+  run_update >"$TMP/out" 2>&1 || fail "обновление из зеркала завершилось ошибкой: $(cat "$TMP/out")"
+[[ -s "$NPM_LOG" ]] || fail "npm не вызван для зеркала"
 echo "  OK"
 
 echo "All menu update checks passed."

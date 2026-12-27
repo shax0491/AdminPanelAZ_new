@@ -23,6 +23,8 @@ source "$FU_DIR/update-preview.sh"
 FU_FW_ARGS=()
 
 FU_STEPS=(backup code apt pip frontend systemd nginx firewall ddns restart)
+# Шаги, которые можно выбрать для --server-only (веб-обновление): ключи уходят в FU_ONLY/--only.
+FU_SELECTABLE_STEPS=" apt systemd nginx firewall ddns "
 declare -A FU_LABELS=(
   [backup]=Бэкап [code]=Код [apt]=Пакеты [pip]=Python [frontend]=Интерфейс
   [systemd]=systemd [nginx]=nginx [firewall]=firewall [ddns]=DDNS [restart]=Перезапуск
@@ -172,13 +174,21 @@ fu_step_code() {
 full_update_reexec() {
   ui_info "Код обновлён — дальше работает обновлённый install.sh"
   exec env LC_ALL="$MENU_USER_LC_ALL" LANG="$MENU_USER_LANG" \
+    PANEL_FRONTEND_LOCAL_BUILD_CONSENT="${PANEL_FRONTEND_LOCAL_BUILD_CONSENT:-0}" \
     "${BASH:-bash}" "$INSTALL_DIR/install.sh" --update -y --update-resume="$FU_STATE"
 }
 
 fu_apt_packages() {
   local mm
   printf '%s\n' "${ADMINPANELAZ_APT_PACKAGES[@]}"
+  if [[ -f "$INSTALL_DIR/backend/proxy_agent.env" ]]; then
+    printf '%s\n' "${ADMINPANELAZ_PROXY_APT_PACKAGES[@]}"
+  fi
   mm="$(ap_python_mm "$(ap_venv_report_version "$VENV_PATH" || true)" || true)"
+  # После обновления ОС прежний Python удалён и окружение не запускается: нужны пакеты ветки этой ОС.
+  if [[ -z "$mm" ]]; then
+    mm="$(ap_python_candidate_versions | sed -n 1p)"
+  fi
   if [[ -n "$mm" ]]; then
     ap_python_apt_packages_for "$mm" | tr ' ' '\n'
   fi
@@ -209,8 +219,8 @@ fu_step_apt() {
     return 0
   fi
   ui_info "Доустановка: ${missing[*]}"
-  if DEBIAN_FRONTEND=noninteractive apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade "${missing[@]}"; then
+  if DEBIAN_FRONTEND=noninteractive ap_apt_get update -qq \
+    && DEBIAN_FRONTEND=noninteractive ap_apt_get install -y --no-upgrade "${missing[@]}"; then
     fu_row apt ok "доустановлено: ${#missing[@]} (${missing[*]})"
     return 0
   fi
@@ -218,8 +228,20 @@ fu_step_apt() {
   fu_row apt ошибка "не доустановлено: ${missing[*]}"
 }
 
+fu_sync_scenario_db() {
+  # install.sh пишет scenario только в .env: без AppSetting панель покажет «Кастомный», grace = 0.
+  [[ -x "$VENV_PATH/bin/python" && -f "$INSTALL_DIR/scripts/sync-scenario-db.py" ]] || return 0
+  "$VENV_PATH/bin/python" "$INSTALL_DIR/scripts/sync-scenario-db.py" \
+    || ui_warn "Сценарий не синхронизирован с БД — grace-период останется прежним"
+}
+
 fu_step_pip() {
   local pip="$VENV_PATH/bin/pip"
+  if [[ -z "$(ap_venv_report_version "$VENV_PATH" || true)" ]] && ! (ap_ensure_venv "$VENV_PATH"); then
+    ui_fail "Окружение Python не пересоздано: $VENV_PATH"
+    fu_row pip ошибка "окружение Python не пересоздано"
+    return 1
+  fi
   if [[ ! -x "$pip" ]]; then
     ui_fail "Нет $pip — виртуальное окружение Python не найдено"
     fu_row pip ошибка "нет $pip"
@@ -229,6 +251,7 @@ fu_step_pip() {
   "$pip" install -q -r "$INSTALL_DIR/backend/requirements.txt"
   # Каталог локальной GeoIP (docs/GeoIP.md): mmdb кладут руками, но mkdir делает обновление.
   mkdir -p "$INSTALL_DIR/backend/data/geoip"
+  fu_sync_scenario_db
   ui_ok "Python-зависимости обновлены"
   fu_row pip ok
 }
@@ -239,6 +262,7 @@ fu_step_frontend() {
     return 0
   fi
   panel_build_frontend
+  panel_update_mark_finished
   fu_row frontend ok
 }
 
@@ -274,15 +298,11 @@ fu_nginx_published() {
   esac
 }
 
-fu_vhost_ssl_value() {
-  sed -n "s/^[[:space:]]*$1[[:space:]]\{1,\}\([^;[:space:]]\{1,\}\);.*/\1/p" "$2" | sed -n 1p
-}
-
 # Сертификаты — из действующего vhost: полное обновление их не выбирает заново и не выпускает.
 fu_nginx_render() {
   local kind="$1" host="$2" file="$3" cert key backend https http
-  cert="$(fu_vhost_ssl_value ssl_certificate "$file")"
-  key="$(fu_vhost_ssl_value ssl_certificate_key "$file")"
+  cert="$(nginx_vhost_ssl_value ssl_certificate "$file")"
+  key="$(nginx_vhost_ssl_value ssl_certificate_key "$file")"
   if [[ -z "$cert" || -z "$key" ]]; then
     nginx_warn "В $file нет ssl_certificate / ssl_certificate_key"
     return 1
@@ -339,9 +359,15 @@ fu_step_nginx() {
     fu_row nginx пропущен "нет своего vhost в $(nginx_sites_available_dir) — nginx не менялся"
     return 0
   fi
+  # Как nginx_install_site на свежей установке: vhost ссылается на log_format и длинные
+  # server_name, снипеты должны лежать в conf.d до nginx -t — иначе «unknown log format».
+  nginx_ensure_server_names_hash
+  nginx_ensure_privacy_log
   for i in "${!files[@]}"; do
     if ! confs[i]="$(fu_nginx_render "${kinds[i]}" "${hosts[i]}" "${files[i]}")"; then
       nginx_install_txn_rollback
+      nginx_rollback_server_names_hash
+      nginx_rollback_privacy_log
       ui_fail "Не удалось собрать vhost ${hosts[i]} — nginx не менялся"
       fu_row nginx ошибка "не удалось собрать vhost ${hosts[i]} — nginx не менялся"
       return 1
@@ -357,6 +383,8 @@ fu_step_nginx() {
   done
   if err="$(nginx -t 2>&1)"; then
     nginx_install_txn_commit
+    nginx_cleanup_server_names_hash_bak
+    nginx_cleanup_privacy_log_bak
     if ! systemctl reload nginx; then
       ui_fail "systemctl reload nginx не прошёл"
       fu_row nginx ошибка "конфиг обновлён, но systemctl reload nginx не прошёл"
@@ -371,6 +399,8 @@ fu_step_nginx() {
     cp -a -- "$file.bak-$stamp" "$file"
   done
   nginx_install_txn_rollback
+  nginx_rollback_server_names_hash
+  nginx_rollback_privacy_log
   if ! nginx -t >/dev/null 2>&1; then
     ui_warn "nginx -t не проходит и со старым конфигом — проверьте: sudo nginx -t"
   fi
@@ -471,6 +501,8 @@ fu_firewall_args() {
         nginx=true
         https="$FIREWALL_UNINSTALL_BACKEND_PORT"
         http=0
+        # Let's Encrypt проверяет домен по порту 80 при каждом продлении.
+        [[ "$(nginx_env_get PUBLISH_MODE)" != uvicorn_le ]] || http=80
         ;;
       *) backend="$FIREWALL_UNINSTALL_BACKEND_PORT" ;;
     esac
@@ -551,17 +583,66 @@ full_update_apply() {
 }
 
 # Веб: то, что обновление из панели не делает. Код, сборку и перезапуск панель уже выполнила сама.
+# FU_STEPS здесь — выбранные шаги (--only/FU_ONLY) или все пять по умолчанию.
 full_update_server_only() {
-  fu_run apt fu_step_apt
-  fu_run systemd fu_step_systemd
-  fu_run nginx fu_step_nginx
-  fu_run firewall fu_step_firewall
-  fu_run ddns fu_step_ddns
+  local step
+  fu_sync_scenario_db
+  for step in "${FU_STEPS[@]}"; do
+    fu_run "$step" "fu_step_$step"
+  done
+}
+
+# --only/FU_ONLY: список ключей через запятую. Пустой или чужой ключ — ошибка до любых изменений.
+fu_select_steps() {
+  local raw="$1" item
+  local -a items=()
+  IFS=',' read -r -a items <<<"$raw"
+  FU_STEPS=()
+  for item in "${items[@]}"; do
+    item="${item//[[:space:]]/}"
+    [[ -n "$item" ]] || continue
+    if [[ "$FU_SELECTABLE_STEPS" != *" $item "* ]]; then
+      ui_fail "Неизвестный шаг: $item (доступны: apt, systemd, nginx, firewall, ddns)"
+      return 1
+    fi
+    if [[ " ${FU_STEPS[*]} " != *" $item "* ]]; then
+      FU_STEPS+=("$item")
+    fi
+  done
+  if [[ "${#FU_STEPS[@]}" -eq 0 ]]; then
+    ui_fail "Пустой список шагов (доступны: apt, systemd, nginx, firewall, ddns)"
+    return 1
+  fi
+}
+
+# Проверка до изменений: готовая сборка интерфейса для целевого коммита и запас RAM/swap.
+# Отказ — обновление не начиналось (ни бэкапа, ни git pull). 0 — продолжать можно.
+fu_preflight_frontend() {
+  local ref rev
+  [[ " ${FU_STEPS[*]} " == *" frontend "* ]] || return 0
+  [[ -f "$INSTALL_DIR/frontend/package.json" && -d "$INSTALL_DIR/frontend/dist" ]] || return 0
+  if [[ "${PANEL_FRONTEND_SKIP_BUILD:-0}" == "1" ]]; then
+    return 0
+  fi
+  # Без связи с origin код всё равно не обновится — это покажет шаг «Код»; здесь не блокируем.
+  git -C "$INSTALL_DIR" fetch origin --quiet 2>/dev/null || return 0
+  ref="$(panel_update_ref 2>/dev/null)" || return 0
+  rev="$(git -C "$INSTALL_DIR" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null)" || return 0
+  frontend_build_for_commit "$rev" && return 0
+  panel_frontend_preflight "$rev" || return 1
+  export PANEL_FRONTEND_LOCAL_BUILD_CONSENT="${PANEL_FRONTEND_LOCAL_BUILD_CONSENT:-0}"
+  export PANEL_FRONTEND_PREFLIGHTED="${PANEL_FRONTEND_PREFLIGHTED:-0}"
 }
 
 full_update_run() {
   local before
   before="$(fu_head)"
+  if ! fu_preflight_frontend; then
+    fu_row frontend ошибка "проверка сборки не пройдена — обновление не начиналось"
+    ui_warn "Обновление отменено, ничего не изменено"
+    FU_STOPPED=true
+    return 0
+  fi
   fu_run backup fu_step_backup
   fu_run code fu_step_code
   if [[ "$FU_STOPPED" != true && "$(fu_head)" != "$before" ]]; then
@@ -654,7 +735,7 @@ fu_show_preview() {
 FU_ASSUME_YES=false
 
 full_update_main() {
-  local resume="" preview=false preview_rev="" server_only=false
+  local resume="" preview=false preview_rev="" server_only=false only="" only_set=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --yes) FU_ASSUME_YES=true ;;
@@ -667,6 +748,16 @@ full_update_main() {
         shift
         ;;
       --server-only) server_only=true ;;
+      --only)
+        if [[ $# -lt 2 ]]; then
+          ui_fail "--only: нужен список шагов (apt,systemd,nginx,firewall,ddns)"
+          return 2
+        fi
+        only="$2"
+        only_set=true
+        shift
+        ;;
+      --only=*) only="${1#--only=}"; only_set=true ;;
       --report)
         if [[ $# -lt 2 ]]; then
           ui_fail "--report: нужен файл"
@@ -691,6 +782,14 @@ full_update_main() {
     esac
     shift
   done
+  if [[ "$only_set" == true || -n "${FU_ONLY:-}" ]]; then
+    if [[ "$server_only" != true ]]; then
+      ui_fail "--only/FU_ONLY: выборочное обновление работает только с --server-only"
+      return 2
+    fi
+    [[ "$only_set" == true ]] || only="$FU_ONLY"
+    fu_select_steps "$only" || return 2
+  fi
   require_root
   if [[ "$(menu_mode)" == none ]]; then
     ui_fail "AdminPanelAZ не установлена: используйте обычную установку (sudo ./install.sh)"
@@ -702,7 +801,9 @@ full_update_main() {
     return 0
   fi
   if [[ "$server_only" == true ]]; then
-    FU_STEPS=(apt systemd nginx firewall ddns)
+    if [[ -z "$only" ]]; then
+      FU_STEPS=(apt systemd nginx firewall ddns)
+    fi
     FU_STATE="$(mktemp "$(fu_state_dir)/adminpanelaz-update.XXXXXX")"
     full_update_server_only
     fu_finish

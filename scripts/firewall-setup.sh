@@ -2,6 +2,9 @@
 # Настройка firewall при установке AdminPanelAZ (вызывается из install.sh)
 set -euo pipefail
 
+# shellcheck source=scripts/env-file.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/env-file.sh"
+
 firewall_log() {
   echo "[firewall] $*"
 }
@@ -260,6 +263,36 @@ firewall_ufw_close_port() {
     ufw deny "${port}/tcp" >/dev/null 2>&1 || true
 }
 
+# Разрешения порта агента с конкретного IP панели. ufw проверяет все allow-правила, поэтому
+# после смены IP панели прежнее разрешение продолжало бы пускать старый адрес: снимаем свои
+# правила (точный порт и комментарий), не трогая ручные разрешения оператора.
+firewall_ufw_delete_agent_allows() {
+  local port="$1" comment="$2" added rule
+  local -a words
+  added="$(ufw show added 2>/dev/null || true)"
+  while IFS= read -r rule; do
+    [[ -n "$rule" ]] || continue
+    read -ra words <<<"$rule"
+    ufw --force delete "${words[@]}" >/dev/null 2>&1 || true
+  done < <(grep -F "comment '${comment}'" <<<"$added" \
+    | sed -n "s/^ufw \\(allow from [^ ]* to any port ${port} proto tcp\\) comment '.*'\$/\\1/p")
+}
+
+# Правила DROP порта агента ставит установщик: «не с IP панели» (! -s) или «со всех адресов».
+# Первое совпавшее правило решает судьбу пакета, поэтому при смене IP панели старый вариант
+# перекрывал бы новый. Снимаем только точные формы установщика для этого порта.
+firewall_iptables_delete_agent_drops() {
+  local port="$1" line rest
+  local re="^-p tcp (-m tcp )?--dport ${port}( !? -s [^ ]+)? -j DROP$"
+  while IFS= read -r line; do
+    [[ "$line" == "-A INPUT "* ]] || continue
+    rest="${line#-A INPUT }"
+    [[ "$rest" =~ $re ]] || continue
+    # shellcheck disable=SC2086 # раскладка правила из iptables -S на аргументы -D
+    iptables -D INPUT $rest || return 1
+  done < <(iptables -S INPUT 2>/dev/null || true)
+}
+
 firewall_apply_ufw_rules() {
   local backend_port="$1"
   local node_port="$2"
@@ -283,6 +316,7 @@ firewall_apply_ufw_rules() {
   fi
 
   if [[ "$has_node" == true ]]; then
+    firewall_ufw_delete_agent_allows "$node_port" "AdminPanelAZ node agent"
     if [[ -n "$panel_ip" ]]; then
       ufw allow from "${panel_ip}" to any port "${node_port}" proto tcp \
         comment "AdminPanelAZ node agent" >/dev/null 2>&1 || \
@@ -293,6 +327,7 @@ firewall_apply_ufw_rules() {
   fi
 
   if [[ "$has_proxy" == true ]]; then
+    firewall_ufw_delete_agent_allows "$proxy_port" "AdminPanelAZ proxy agent"
     if [[ -n "$panel_ip" ]]; then
       ufw allow from "${panel_ip}" to any port "${proxy_port}" proto tcp \
         comment "AdminPanelAZ proxy agent" >/dev/null 2>&1 || \
@@ -337,21 +372,19 @@ firewall_apply_iptables_rules() {
   fi
 
   if [[ "$has_node" == true ]]; then
+    firewall_iptables_delete_agent_drops "$node_port" || return 1
     if [[ -n "$panel_ip" ]]; then
-      if ! iptables -C INPUT -p tcp --dport "$node_port" ! -s "$panel_ip" -j DROP 2>/dev/null; then
-        iptables -A INPUT -p tcp --dport "$node_port" ! -s "$panel_ip" -j DROP
-      fi
-    elif ! iptables -C INPUT -p tcp --dport "$node_port" -j DROP 2>/dev/null; then
+      iptables -A INPUT -p tcp --dport "$node_port" ! -s "$panel_ip" -j DROP
+    else
       iptables -A INPUT -p tcp --dport "$node_port" -j DROP
     fi
   fi
 
   if [[ "$has_proxy" == true ]]; then
+    firewall_iptables_delete_agent_drops "$proxy_port" || return 1
     if [[ -n "$panel_ip" ]]; then
-      if ! iptables -C INPUT -p tcp --dport "$proxy_port" ! -s "$panel_ip" -j DROP 2>/dev/null; then
-        iptables -A INPUT -p tcp --dport "$proxy_port" ! -s "$panel_ip" -j DROP
-      fi
-    elif ! iptables -C INPUT -p tcp --dport "$proxy_port" -j DROP 2>/dev/null; then
+      iptables -A INPUT -p tcp --dport "$proxy_port" ! -s "$panel_ip" -j DROP
+    else
       iptables -A INPUT -p tcp --dport "$proxy_port" -j DROP
     fi
   fi
@@ -385,7 +418,7 @@ firewall_apply_direct_port() {
       firewall_persist_iptables_rules
       ;;
     none)
-      firewall_warn "Откройте порт ${port}/tcp вручную для прямого доступа к панели"
+      firewall_warn "Откройте порт ${port}/tcp вручную (публикация без nginx)"
       ;;
   esac
 }
@@ -400,7 +433,12 @@ firewall_apply_publish_mode() {
     nginx_le|nginx_selfsigned|nginx_custom)
       firewall_apply_rules "$backend_port" "0" "$https_public_port" "$http_acme_port" false true "" || return 1
       ;;
-    uvicorn_le|uvicorn_selfsigned|uvicorn_custom)
+    uvicorn_le)
+      firewall_apply_direct_port "$backend_port" || return 1
+      # Let's Encrypt проверяет домен по порту 80 и при каждом продлении.
+      firewall_apply_direct_port 80 || return 1
+      ;;
+    uvicorn_selfsigned|uvicorn_custom)
       firewall_apply_direct_port "$backend_port" || return 1
       ;;
     http_direct)
@@ -459,27 +497,17 @@ firewall_apply_rules() {
 }
 
 firewall_env_get() {
-  local env_file="$1"
-  local key="$2"
-  local default="${3:-}"
-
-  if [[ ! -f "$env_file" ]]; then
-    printf '%s' "$default"
-    return 0
-  fi
-
   local value
-  value="$(grep -E "^${key}=" "$env_file" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '" ' || true)"
+  value="$(env_file_get "$1" "$2")"
   if [[ -n "$value" ]]; then
     printf '%s' "$value"
   else
-    printf '%s' "$default"
+    printf '%s' "${3:-}"
   fi
 }
 
 firewall_env_bool() {
-  local value="${1,,}"
-  [[ "$value" == "true" || "$value" == "1" || "$value" == "yes" ]]
+  env_bool_is_true "$1"
 }
 
 firewall_resolve_uninstall_params() {

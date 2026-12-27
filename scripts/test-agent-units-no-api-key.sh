@@ -10,7 +10,9 @@ FAKE_ROOT="$TMP_DIR/repo"
 UNIT_DIR="$TMP_DIR/units"
 mkdir -p "$FAKE_ROOT/scripts" "$FAKE_ROOT/systemd" "$FAKE_ROOT/backend" "$UNIT_DIR" "$TMP_DIR/bin"
 cp "$ROOT_DIR"/scripts/install-node-systemd.sh "$ROOT_DIR"/scripts/install-proxy-systemd.sh \
-  "$ROOT_DIR"/scripts/refresh-systemd-units.sh "$ROOT_DIR"/scripts/lib-agent-key.sh "$FAKE_ROOT/scripts/" 2>/dev/null || true
+  "$ROOT_DIR"/scripts/refresh-systemd-units.sh "$ROOT_DIR"/scripts/lib-agent-key.sh \
+  "$ROOT_DIR"/scripts/systemd-unit-lib.sh \
+  "$ROOT_DIR"/scripts/env-file.sh "$FAKE_ROOT/scripts/" 2>/dev/null || true
 cp "$ROOT_DIR"/systemd/adminpanelaz-node.service "$ROOT_DIR"/systemd/adminpanelaz-proxy.service "$FAKE_ROOT/systemd/"
 
 for script in install-node-systemd.sh install-proxy-systemd.sh refresh-systemd-units.sh; do
@@ -24,10 +26,17 @@ cat >"$TMP_DIR/bin/id" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$#" -eq 1 && "$1" == "-u" ]]; then echo 0; else exec /usr/bin/id "$@"; fi
 EOF
+cat >"$TMP_DIR/bin/env" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >>"$TMP_DIR/env.argv.log"
+exec /usr/bin/env "\$@"
+EOF
+chmod +x "$TMP_DIR/bin/env"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP_DIR/bin/systemctl"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP_DIR/bin/netfilter-persistent"
 printf '#!/usr/bin/env bash\necho "$*" >>"%s/mktemp.log"\nexec /usr/bin/mktemp "$@"\n' "$TMP_DIR" >"$TMP_DIR/bin/mktemp"
 chmod +x "$TMP_DIR/bin/mktemp"
-chmod +x "$TMP_DIR/bin/id" "$TMP_DIR/bin/systemctl"
+chmod +x "$TMP_DIR/bin/id" "$TMP_DIR/bin/systemctl" "$TMP_DIR/bin/netfilter-persistent"
 
 run() {
   PATH="$TMP_DIR/bin:$PATH" \
@@ -122,6 +131,17 @@ printf 'NODE_AGENT_API_KEY=live-env-key-0123456789abcdef\n' >"$NODE_ENV"
 run env REFRESH_PANEL=0 REFRESH_PROXY=0 "$FAKE_ROOT/scripts/refresh-systemd-units.sh"
 grep -qx 'NODE_AGENT_API_KEY=live-env-key-0123456789abcdef' "$NODE_ENV" || fail "ключ из env-файла затёрт ключом из unit'а"
 grep -q 'AGENT_API_KEY' "$NODE_UNIT" && fail "ключ остался в unit после обновления"
+echo "  OK"
+
+echo "[test] обновление unit'ов не передаёт ключ агента через argv процесса env"
+legacy_unit adminpanelaz-node.service >"$NODE_UNIT"
+printf 'Environment=NODE_AGENT_API_KEY=legacy-argv-key-0123456789ab\n' >>"$NODE_UNIT"
+rm -f "$NODE_ENV" "$TMP_DIR/env.argv.log"
+run env REFRESH_PANEL=0 REFRESH_PROXY=0 "$FAKE_ROOT/scripts/refresh-systemd-units.sh"
+grep -qx 'NODE_AGENT_API_KEY=legacy-argv-key-0123456789ab' "$NODE_ENV" || fail "ключ не перенесён"
+if [[ -f "$TMP_DIR/env.argv.log" ]] && grep -q 'legacy-argv-key-0123456789ab' "$TMP_DIR/env.argv.log"; then
+  fail "ключ виден в argv env: $(cat "$TMP_DIR/env.argv.log")"
+fi
 echo "  OK"
 
 echo "[test] symlink на env-файл сохраняется, плейсхолдер CHANGE-ME заменяется, временных файлов не остаётся"

@@ -3,33 +3,49 @@
 # Не запускать напрямую — только source.
 #
 # Авто (пользователю ничего настраивать не нужно):
-#   Ubuntu 24.04 → сначала 3.12 (есть в официальном apt), затем 3.13
-#   Debian 13 / прочие → сначала 3.13, затем 3.12
+#   Ubuntu 24.04 → сначала 3.12 (есть в официальном apt), затем 3.13, 3.14
+#   Ubuntu 26.04+ → сначала 3.14 (в apt только он), затем 3.13, 3.12
+#   Debian 13 / прочие → сначала 3.13, затем 3.12, 3.14
+#
+# ADMINPANELAZ_OS_RELEASE — путь к os-release (для тестов; по умолчанию /etc/os-release).
 #
 # Опционально (только для отладки / особых сборок):
 #   ADMINPANELAZ_PYTHON_PIN=1 ADMINPANELAZ_PYTHON_MINOR=12  — только эта ветка
 #   ADMINPANELAZ_PYTHON_BIN=/path/to/python                 — явный интерпретатор
 
+# shellcheck source=scripts/system-packages.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/system-packages.sh"
+
 ADMINPANELAZ_PYTHON_MAJOR="${ADMINPANELAZ_PYTHON_MAJOR:-3}"
 
-# Порядок minor: "12 13" или "13 12". Не путать с PIN — список всегда полный, пока PIN!=1.
+# Порядок minor: первой идёт ветка из официального apt этой ОС. Не путать с PIN — список
+# всегда полный (3.12/3.13/3.14), пока PIN!=1: существующий venv на любой из них сохраняется.
 _ap_python_auto_minor_order() {
-  local id="" version_id=""
-  if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    id="$(. /etc/os-release && printf '%s' "${ID:-}")"
-    # shellcheck disable=SC1091
-    version_id="$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")"
+  local os_release="${ADMINPANELAZ_OS_RELEASE:-/etc/os-release}"
+  local id="" version_id="" major
+  if [[ -r "$os_release" ]]; then
+    # shellcheck disable=SC1090
+    id="$(. "$os_release" && printf '%s' "${ID:-}")"
+    # shellcheck disable=SC1090
+    version_id="$(. "$os_release" && printf '%s' "${VERSION_ID:-}")"
   fi
-  # Ubuntu 24.04: python3.13 нет в официальном репозитории
-  if [[ "$id" == "ubuntu" && "$version_id" == "24.04" ]]; then
-    printf '%s\n' 12 13
-    return
+  major="${version_id%%.*}"
+  if [[ "$id" == "ubuntu" && "$major" =~ ^[0-9]+$ ]]; then
+    # Ubuntu 24.x: python3.13 нет в официальном репозитории
+    if (( major <= 24 )); then
+      printf '%s\n' 12 13 14
+      return
+    fi
+    # Ubuntu 26.04+: в apt только python3.14
+    if (( major >= 26 )); then
+      printf '%s\n' 14 13 12
+      return
+    fi
   fi
-  printf '%s\n' 13 12
+  printf '%s\n' 13 12 14
 }
 
-# Список "3.12" / "3.13" по приоритету. Устойчив к повторному source.
+# Список "3.12" / "3.13" / "3.14" по приоритету. Устойчив к повторному source.
 ap_python_candidate_versions() {
   local major="${ADMINPANELAZ_PYTHON_MAJOR:-3}"
   local m
@@ -76,7 +92,7 @@ _ap_python_warn() {
 _ap_python_install_hint() {
   local want
   want="$(ap_python_candidate_versions | paste -sd '/' -)"
-  printf 'Нужен Python %s.x. Ubuntu 24.04: apt-get install -y python3.12 python3.12-venv python3.12-dev; Debian 13: apt-get install -y python3.13 python3.13-venv python3.13-dev' "$want"
+  printf 'Нужен Python %s.x. Ubuntu 24.04: apt-get install -y python3.12 python3.12-venv python3.12-dev; Ubuntu 26.04: apt-get install -y python3.14 python3.14-venv python3.14-dev; Debian 13: apt-get install -y python3.13 python3.13-venv python3.13-dev' "$want"
 }
 
 # Версия интерпретатора: "3.13.5" или пусто при ошибке.
@@ -99,7 +115,7 @@ ap_python_version_matches() {
   [[ "$ver" == "${want}."* ]] || [[ "$ver" == "$want" ]]
 }
 
-# true, если версия входит в список кандидатов (3.12 или 3.13).
+# true, если версия входит в список кандидатов (3.12, 3.13 или 3.14).
 ap_python_version_allowed() {
   local ver="${1:-}"
   local mm cand
@@ -121,7 +137,7 @@ ap_python_set_active_version() {
   ADMINPANELAZ_PYTHON_MINOR="${mm#*.}"
 }
 
-# Путь к python3.12 / python3.13 (или совместимому python3). Печатает путь в stdout.
+# Путь к python3.12 / python3.13 / python3.14 (или совместимому python3). Печатает путь в stdout.
 ap_resolve_python() {
   local candidates=()
   local override="${ADMINPANELAZ_PYTHON_BIN:-}"
@@ -192,7 +208,7 @@ ap_python_apt_packages_for() {
   printf 'python%s python%s-venv python%s-dev\n' "$mm" "$mm" "$mm"
 }
 
-# Установить python через apt по порядку кандидатов (Ubuntu: 3.12 первым).
+# Установить python через apt по порядку кандидатов (Ubuntu 24.04: 3.12 первым, 26.04: 3.14).
 # Возвращает 0 и печатает выбранный mm в stdout при успехе.
 ap_apt_install_python() {
   local cand pkgs
@@ -203,7 +219,7 @@ ap_apt_install_python() {
     fi
     pkgs="$(ap_python_apt_packages_for "$cand")"
     # shellcheck disable=SC2086
-    if apt-get install -y $pkgs; then
+    if ap_apt_get install -y $pkgs; then
       ap_python_set_active_version "$cand"
       printf '%s\n' "$cand"
       return 0
@@ -213,14 +229,16 @@ ap_apt_install_python() {
   return 1
 }
 
-# Создать/проверить venv. Существующий venv на любой разрешённой ветке (3.12 или 3.13)
-# сохраняется — не гоняем Ubuntu на несуществующий 3.13.
+# Создать/проверить venv. Существующий venv на любой разрешённой ветке (3.12/3.13/3.14)
+# сохраняется — не гоняем Ubuntu на отсутствующую в её apt ветку. После апгрейда ОС
+# (24.04 → 26.04) старый интерпретатор удалён, venv не запускается и пересоздаётся.
 ap_ensure_venv() {
   local venv_dir="${1:-}"
   local py bin ver mm
   [[ -n "$venv_dir" ]] || _ap_python_die "ap_ensure_venv: не указан каталог venv"
 
-  if [[ -x "${venv_dir}/bin/python" ]]; then
+  # -L: после обновления ОС bin/python — ссылка в никуда, и новый venv поверх неё не заработает.
+  if [[ -x "${venv_dir}/bin/python" || -L "${venv_dir}/bin/python" ]]; then
     ver="$(ap_venv_report_version "$venv_dir" || true)"
     if ap_python_version_allowed "$ver"; then
       mm="$(ap_python_mm "$ver")"
@@ -233,10 +251,16 @@ ap_ensure_venv() {
   fi
 
   bin="$(ap_require_python)"
-  mm="$ADMINPANELAZ_PYTHON_VERSION"
+  # ap_require_python работает в подоболочке: выбранная там ветка сюда не доходит, берём её из файла.
+  mm="$(ap_python_mm "$(ap_python_report_version "$bin")")"
+  ap_python_set_active_version "$mm"
 
   _ap_python_log "Создание venv: $venv_dir (интерпретатор $bin, Python ${mm})"
-  "$bin" -m venv "$venv_dir"
+  if ! "$bin" -m venv "$venv_dir"; then
+    # Без пакета pythonX.Y-venv остаётся каталог с python, но без pip — он выглядел бы рабочим.
+    rm -rf "$venv_dir"
+    _ap_python_die "Не удалось создать окружение Python ${mm}: нужен пакет python${mm}-venv"
+  fi
   py="${venv_dir}/bin/python"
   ver="$(ap_python_report_version "$py" || true)"
   if ! ap_python_version_matches "$ver" "$mm"; then

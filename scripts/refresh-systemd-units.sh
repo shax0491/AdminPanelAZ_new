@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Переустановка установленных systemd unit’ов из шаблонов репо (после git pull / UI «Обновить»).
-# Нужен для старых unit’ов с ExecStart=…/start.sh: без refresh restart падает.
 # Не перезапускает сервисы — caller делает systemctl restart.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/env-file.sh
+source "$ROOT_DIR/scripts/env-file.sh"
 UNIT_DIR="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 PANEL_UNIT="$UNIT_DIR/adminpanelaz.service"
 NODE_UNIT="$UNIT_DIR/adminpanelaz-node.service"
@@ -36,9 +37,14 @@ _unit_env() {
 }
 
 _env_file_value() {
-  local file="$1" key="$2"
-  [[ -f "$file" ]] || return 0
-  sed -n "s/^${key}=//p" "$file" | head -1
+  env_file_get "$1" "$2"
+}
+
+_export_args() {
+  local pair
+  for pair in "$@"; do
+    export "${pair%%=*}=${pair#*=}"
+  done
 }
 
 # _install <установленный unit> <установщик> [ПЕРЕМЕННАЯ=значение…]. REFRESH_PREVIEW=1 — не ставить, а напечатать
@@ -47,10 +53,16 @@ _install() {
   local unit="$1" script="$2" rendered
   shift 2
   if [[ "$PREVIEW" != 1 ]]; then
-    env "$@" "$script"
+    (
+      _export_args "$@"
+      "$script"
+    )
     return
   fi
-  rendered="$(env "$@" UNIT_RENDER_ONLY=1 "$script")"
+  rendered="$(
+    _export_args "$@"
+    UNIT_RENDER_ONLY=1 "$script"
+  )"
   if [[ "$rendered" != "$(cat "$unit")" ]]; then
     basename "$unit" .service
   fi
@@ -117,6 +129,11 @@ if [[ "$DO_PROXY" == "1" && -f "$PROXY_UNIT" ]]; then
     PROXY_AGENT_PORT="${port:-9101}" \
     PROXY_AGENT_API_KEY="${api_key:-change-me-proxy-agent-key}"
   refreshed=1
+fi
+
+# Общая точка обновлений из терминала и из панели: старые установки получают hook certbot здесь.
+if [[ "$DO_PANEL" == "1" && "$PREVIEW" != 1 && -f "$PANEL_UNIT" ]]; then
+  bash "$ROOT_DIR/scripts/certbot-deploy-hook.sh" --install || log "Hook certbot не установлен"
 fi
 
 if [[ "$refreshed" -eq 0 ]]; then

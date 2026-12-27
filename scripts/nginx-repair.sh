@@ -7,8 +7,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT_DIR/backend/.env}"
 SERVICE_NAME="${SERVICE_NAME:-adminpanelaz}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
-SKIP_PANEL_RESTART="${SKIP_PANEL_RESTART:-false}"
 DOMAIN_OVERRIDE="${DOMAIN:-}"
+DROP_FOREIGN_VHOSTS="${DROP_FOREIGN_VHOSTS:-false}"
 
 # shellcheck source=scripts/nginx-common.sh
 source "$ROOT_DIR/scripts/nginx-common.sh"
@@ -18,13 +18,14 @@ usage() {
   cat <<'EOF'
 Использование: sudo ./scripts/nginx-repair.sh [опции]
 
-Восстанавливает выделенный nginx vhost AdminPanelAZ по настройкам backend/.env.
-Удаляет сломанные/чужие vhost'ы домена (в т.ч. остатки StatusOpenVPN) и snippet-include.
+Восстанавливает nginx для AdminPanelAZ по настройкам backend/.env.
+Удаляет сломанные vhost'ы домена (в т.ч. остатки StatusOpenVPN) и snippet-include.
 
 Опции:
-  --non-interactive   Не спрашивать домен (нужен DOMAIN в .env или переменная DOMAIN=)
-  --no-panel-restart  Не перезапускать adminpanelaz после применения
-  --help              Справка
+  --non-interactive      Не спрашивать домен (нужен DOMAIN в .env или переменная DOMAIN=)
+  --no-panel-restart     Не перезапускать adminpanelaz после применения
+  --drop-foreign-vhosts  Удалить чужие vhost'ы домена: панель займёт весь домен
+  --help                 Справка
 
 Переменные окружения:
   DOMAIN              Переопределить домен из .env
@@ -37,28 +38,10 @@ usage() {
 EOF
 }
 
-validate_domain() {
-  local value="$1"
-  [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] || nginx_die "Неверный формат домена: $value"
-}
-
 warn_if_domain_is_az_vpn_host() {
   local msg=""
   if ! msg="$(nginx_az_vpn_host_conflict_message "${1:-}")"; then
     nginx_warn "$msg"
-  fi
-}
-
-restart_panel_if_needed() {
-  if [[ "$SKIP_PANEL_RESTART" == "true" || "$SKIP_PANEL_RESTART" == "1" ]]; then
-    nginx_log "Перезапуск панели пропущен (SKIP_PANEL_RESTART)"
-    return 0
-  fi
-  if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1 \
-    || systemctl cat "$SERVICE_NAME" >/dev/null 2>&1; then
-    systemctl restart "$SERVICE_NAME" 2>/dev/null || nginx_warn "Не удалось перезапустить $SERVICE_NAME"
-  else
-    nginx_warn "Перезапустите панель вручную: systemctl restart $SERVICE_NAME"
   fi
 }
 
@@ -86,7 +69,7 @@ load_panel_publish_settings() {
 
 prompt_domain_if_needed() {
   if [[ -n "$DOMAIN" ]]; then
-    validate_domain "$DOMAIN"
+    nginx_validate_domain "$DOMAIN"
     # Уже сохранённый DOMAIN: только предупреждение — иначе repair не сможет починить доступ.
     warn_if_domain_is_az_vpn_host "$DOMAIN"
     return 0
@@ -97,7 +80,7 @@ prompt_domain_if_needed() {
   while true; do
     local conflict_msg=""
     read -r -p "Домен панели (например, panel.example.com): " DOMAIN
-    if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+    if ! nginx_is_valid_domain "$DOMAIN"; then
       echo "Неверный формат домена."
       continue
     fi
@@ -143,40 +126,63 @@ verify_panel_health() {
   return 0
 }
 
+nginx_repair_apply_publish_mode() {
+  case "${PUBLISH_MODE:-}" in
+    nginx_le|nginx_selfsigned|nginx_custom|"") nginx_set_publish_mode "${PUBLISH_MODE:-nginx_le}" ;;
+    *) nginx_warn "PUBLISH_MODE=${PUBLISH_MODE} — .env обновлён только для nginx reverse proxy" ;;
+  esac
+}
+
 repair_nginx_for_panel() {
   local domain="$1"
+  local access_path
+  access_path="$(nginx_normalize_access_path "${ACCESS_PATH:-}")"
 
   nginx_log "Домен: ${domain}"
   nginx_log "Порт приложения: ${BACKEND_PORT}"
-  if [[ -n "$(nginx_normalize_access_path "${ACCESS_PATH:-}")" ]]; then
-    nginx_log "Подпуть ACCESS_PATH: $(nginx_normalize_access_path "${ACCESS_PATH:-}")"
+  if [[ -n "$access_path" ]]; then
+    nginx_log "Подпуть ACCESS_PATH: ${access_path}"
   else
     nginx_log "Подпуть ACCESS_PATH: корень домена"
   fi
 
   nginx_ensure_nginx || nginx_die "Не удалось установить nginx"
 
+  ACCESS_PATH="$access_path"
+  export ACCESS_PATH
+
+  # Панель подпутём на общем домене: чужой vhost и есть рабочий сайт пользователя.
+  # Встраиваем snippet панели в него, как при публикации; удаление — только явным флагом.
+  # Подпутём панель уже опубликована, поэтому include ставится без NGINX_SUBPATH_INTEGRATE
+  # (панель запускает repair без него) — иначе восстановление убрало бы include и панель пропала бы.
+  if [[ -n "$access_path" ]] && [[ "$DROP_FOREIGN_VHOSTS" != "true" ]] \
+    && nginx_has_foreign_vhost_for_domain "$domain"; then
+    nginx_log "Домен занят чужим сайтом: панель встраивается подпутём ${access_path}, чужой vhost не трогаем"
+    NGINX_SUBPATH_INTEGRATE=true nginx_finalize_nginx_site "$domain" "$BACKEND_PORT" \
+      || nginx_die "Не удалось встроить snippet панели в vhost ${domain}"
+    nginx_apply_behind_proxy_env "$domain" "$BACKEND_PORT" "https" "$HTTPS_PUBLIC_PORT" "$HTTP_ACME_PORT"
+    nginx_repair_apply_publish_mode
+    nginx_log "Nginx восстановлен (подпуть ${access_path})."
+    print_access_url
+    return 0
+  fi
+
+  # До удаления: в nginx_custom путь к сертификату записан только в самом сайте панели.
+  nginx_resolve_panel_ssl_cert_paths "$domain" || nginx_die \
+    "Не найден SSL-сертификат для ${domain}. Проверьте Let's Encrypt (/etc/letsencrypt/live/${domain}/) или SSL_CERT/SSL_KEY в ${ENV_FILE}. Сайты nginx не изменены"
+
   nginx_cleanup_subpath_snippets_for_domain "$domain"
   nginx_remove_all_vhosts_for_domain "$domain"
-  nginx_remove_our_dedicated_sites_for_domain "$domain"
-
-  nginx_resolve_panel_ssl_cert_paths "$domain" || nginx_die \
-    "Не найден SSL-сертификат для ${domain}. Проверьте Let's Encrypt (/etc/letsencrypt/live/${domain}/) или SSL_CERT/SSL_KEY в ${ENV_FILE}"
-
-  ACCESS_PATH="$(nginx_normalize_access_path "${ACCESS_PATH:-}")"
-  export ACCESS_PATH
 
   nginx_log "Установка выделенного vhost AdminPanelAZ…"
   nginx_install_dedicated_panel_vhost \
     "$domain" "$BACKEND_PORT" "$NGINX_SSL_CERT" "$NGINX_SSL_KEY" \
-    "$HTTPS_PUBLIC_PORT" "$HTTP_ACME_PORT"
+    "$HTTPS_PUBLIC_PORT" "$HTTP_ACME_PORT" \
+    || nginx_install_txn_abort "Не удалось установить vhost панели ${domain}"
 
   nginx_apply_behind_proxy_env "$domain" "$BACKEND_PORT" "https" "$HTTPS_PUBLIC_PORT" "$HTTP_ACME_PORT"
 
-  case "${PUBLISH_MODE:-}" in
-    nginx_le|nginx_selfsigned|nginx_custom|"") nginx_set_publish_mode "${PUBLISH_MODE:-nginx_le}" ;;
-    *) nginx_warn "PUBLISH_MODE=${PUBLISH_MODE} — .env обновлён только для nginx reverse proxy" ;;
-  esac
+  nginx_repair_apply_publish_mode
 
   nginx_log "Nginx восстановлен."
   print_access_url
@@ -186,6 +192,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --non-interactive) NON_INTERACTIVE=true ;;
     --no-panel-restart) SKIP_PANEL_RESTART=true ;;
+    --drop-foreign-vhosts) DROP_FOREIGN_VHOSTS=true ;;
     --help|-h) usage; exit 0 ;;
     *) nginx_die "Неизвестный аргумент: $1 (см. --help)" ;;
   esac
@@ -200,10 +207,12 @@ nginx_log "Настройки: ${ENV_FILE}"
 
 load_panel_publish_settings
 prompt_domain_if_needed
-validate_domain "$DOMAIN"
+nginx_validate_domain "$DOMAIN"
 
+# Обрыв между удалением старых сайтов и установкой нового возвращает старые; после фиксации — ничего не делает.
+trap nginx_install_txn_rollback EXIT
 repair_nginx_for_panel "$DOMAIN"
-restart_panel_if_needed
+nginx_restart_panel_if_needed
 verify_panel_health
 
 nginx_log "Готово. Бэкапы старых конфигов: /etc/nginx/backups/"
