@@ -6,7 +6,7 @@ import logging
 import re
 from collections import defaultdict
 
-from sqlalchemy import desc
+from sqlalchemy import desc, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -183,11 +183,13 @@ def load_openvpn_local_ip_map(
                     TrafficSessionState.node_id == node_id,
                     TrafficSessionState.virtual_address.isnot(None),
                     TrafficSessionState.virtual_address != "",
+                    # История общая для всех протоколов: адреса WireGuard/AmneziaWG сюда не берём.
+                    ~TrafficSessionState.profile.like("%wg%"),
                 )
                 .order_by(desc(TrafficSessionState.last_seen_at), desc(TrafficSessionState.id))
             )
             if missing is not None:
-                query = query.filter(TrafficSessionState.common_name.in_(list(missing)))
+                query = query.filter(func.lower(TrafficSessionState.common_name).in_(list(missing)))
             for common_name, virtual_address in query.limit(2000).all():
                 key = (common_name or "").strip().lower()
                 if not key or key in collected:

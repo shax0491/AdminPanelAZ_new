@@ -416,7 +416,9 @@ type ClientConnectionEntry = {
   openvpnTcp: boolean
   wireguard: boolean
   amneziawg2: boolean
-  /** Issued/live tunnel IP (OpenVPN virtual_address / WireGuard 1.5 AllowedIPs). */
+  /** Live OpenVPN virtual_address. */
+  openvpnIp?: string | null
+  /** WireGuard 1.5 AllowedIPs. */
   localIp?: string | null
   /** Native AmneziaWG 2 AllowedIPs — kept separate: a client can hold both a WireGuard
    * 1.5 peer and a native AWG2 peer at once, on different subnets, under the same name. */
@@ -467,6 +469,7 @@ function emptyConnectionEntry(): ClientConnectionEntry {
     openvpnTcp: false,
     wireguard: false,
     amneziawg2: false,
+    openvpnIp: null,
     localIp: null,
     amneziawg2Ip: null,
   }
@@ -499,7 +502,7 @@ export function buildClientConnectionMap(
       openvpn: true,
       openvpnUdp: prev.openvpnUdp || transport === 'udp',
       openvpnTcp: prev.openvpnTcp || transport === 'tcp',
-      localIp: mergeLocalIp(prev.localIp, normalizeTunnelIp(client.virtual_address)),
+      openvpnIp: mergeLocalIp(prev.openvpnIp, normalizeTunnelIp(client.virtual_address)),
     }
   }
 
@@ -537,12 +540,12 @@ export function getConfigLocalIp(
   fallback?: string | null,
   tab?: ProtocolTab,
 ): string | null {
+  // The map is keyed by name across all nodes, so the backend value for the selected node goes first.
+  const own = (fallback || '').trim()
+  if (own || tab === 'amneziawg3') return own || null
   const entry = connectionMap?.[clientName.trim().toLowerCase()]
-  // AWG3: the map is keyed by name across all nodes (a same-named WireGuard client would leak in); use the backend value.
-  if (tab === 'amneziawg3') return (fallback || '').trim() || null
-  const fromMap = tab === 'amneziawg2' ? entry?.amneziawg2Ip : entry?.localIp
-  const value = (fromMap || fallback || '').trim()
-  return value || null
+  if (tab === 'amneziawg2') return entry?.amneziawg2Ip || null
+  return (tab === 'openvpn' ? entry?.openvpnIp : entry?.localIp) || null
 }
 
 export function isConfigConnected(

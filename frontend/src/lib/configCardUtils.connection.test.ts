@@ -77,7 +77,7 @@ describe('buildClientConnectionMap / isConfigConnected', () => {
         },
       ],
     )
-    expect(map.alice?.localIp).toBe('10.0.0.2')
+    expect(map.alice?.openvpnIp).toBe('10.0.0.2')
     expect(map.bob?.localIp).toBe('10.8.0.5')
   })
 
@@ -140,5 +140,11 @@ describe('resolveDisplayedTraffic', () => {
     expect(resolveDisplayedTraffic(policy, 'GROUP_UDP')).toEqual({ bytes: 100, human: '100 B' })
     expect(resolveDisplayedTraffic(policy, 'GROUP_TCP')).toEqual({ bytes: 200, human: '200 B' })
     expect(resolveDisplayedTraffic(policy, 'GROUP_UDP\\TCP')).toEqual({ bytes: 1000, human: '1 KB' })
+  })
+
+  it('openvpn card never shows a same-named wireguard address', () => {
+    const map = { tk: { localIp: '10.29.8.16', openvpnIp: null } } as never
+    expect(getConfigLocalIp('TK', map, null, 'openvpn')).toBeNull()
+    expect(getConfigLocalIp('TK', map, '10.29.8.18', 'wireguard')).toBe('10.29.8.18')
   })
 })
