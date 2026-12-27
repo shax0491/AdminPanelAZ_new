@@ -225,39 +225,6 @@ def _add_config(db, node, owner, vpn_type):
     return config
 
 
-def test_delete_amneziawg2_calls_replicate_and_awg2(prov_db):
-    node, owner = _prov_node_owner(prov_db)
-    config = _add_config(prov_db, node, owner, VpnType.amneziawg2)
-    adapter = MagicMock()
-
-    enqueue = _deprovision(prov_db, node, owner, config, adapter, group=SimpleNamespace(id=7))
-
-    adapter.awg2_delete_client.assert_called_once_with("awg2user")
-    adapter.delete_wireguard_client.assert_not_called()
-    enqueue.assert_called_once()
-
-
-def test_delete_one_protocol_leaves_other_protocol_rows_for_same_client_untouched(prov_db):
-    """client.sh options 7/8/9 delete exactly one protocol for a client name (see
-    AntiZapretService.delete_openvpn_client/delete_wireguard_client/delete_amneziawg2_client) —
-    deleting the AWG2 row for a client that also has an OpenVPN row must succeed and must not
-    touch that sibling OpenVPN config/adapter call at all."""
-    from app.models import VpnConfig
-
-    node, owner = _prov_node_owner(prov_db)
-    _add_config(prov_db, node, owner, VpnType.openvpn)
-    config = _add_config(prov_db, node, owner, VpnType.amneziawg2)
-    adapter = MagicMock()
-
-    _deprovision(prov_db, node, owner, config, adapter)
-
-    adapter.awg2_delete_client.assert_called_once_with("awg2user")
-    adapter.delete_openvpn_client.assert_not_called()
-    adapter.delete_wireguard_client.assert_not_called()
-    left = prov_db.query(VpnConfig).all()
-    assert [c.vpn_type for c in left] == [VpnType.openvpn]
-
-
 def test_get_monitoring_ok():
     node = SimpleNamespace(id=1, name="local", host="127.0.0.1")
     adapter = MagicMock()

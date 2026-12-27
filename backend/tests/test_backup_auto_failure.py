@@ -33,7 +33,7 @@ def env(tmp_path: Path, monkeypatch):
         db.commit()
     monkeypatch.setattr(sched, "SessionLocal", Session)
     monkeypatch.setattr(sched, "_is_backups_enabled", lambda: True)
-    monkeypatch.setattr(sched, "collect_backup_config_contents", lambda _db: None)
+    monkeypatch.setattr(sched, "collect_backup_config_contents", lambda _db, *_args: None)
 
     notices: list[dict] = []
     monkeypatch.setattr(

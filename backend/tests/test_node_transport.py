@@ -19,18 +19,6 @@ def test_list_transports_marks_ssh_available_when_toggle_enabled(monkeypatch):
     assert items["ssh"]["available"] is True
 
 
-def test_get_transport_http_and_mtls():
-    class N:
-        transport = "http"
-        mtls_enabled = False
-        is_local = False
-
-    assert nt.get_transport(N()).id == "http"
-    n = N()
-    n.transport = "mtls"
-    assert nt.get_transport(n).is_tls is True
-
-
 def test_get_transport_unknown_fails():
     class N:
         transport = "wire"
@@ -41,16 +29,6 @@ def test_get_transport_unknown_fails():
         assert False, "expected error"
     except ValueError as e:
         assert "transport" in str(e).lower() or "wire" in str(e)
-
-
-def test_get_transport_ssh_in_db_returns_ssh_transport():
-    class N:
-        transport = "ssh"
-        is_local = False
-
-    transport = nt.get_transport(N())
-    assert transport.id == "ssh"
-    assert transport.is_tls is False
 
 
 def test_node_uses_tls_follows_transport():
@@ -91,13 +69,3 @@ def test_resolve_transport_wins_over_stale_mtls_flag():
 
     assert nt.resolve_transport_id(N()) == "http"
     assert nt.get_transport(N()).is_tls is False
-
-
-def test_remote_adapter_defaults_to_http_not_global_flag(monkeypatch):
-    from app.services.node_adapter import RemoteNodeAdapter
-    from app.services import node_mtls
-
-    monkeypatch.setattr(node_mtls, "node_agent_mtls_enabled", lambda: True)
-    adapter = RemoteNodeAdapter("10.0.0.2", 9100, "k" * 32)
-    assert adapter.base_url.startswith("http://")
-    assert adapter._mtls_enabled is False

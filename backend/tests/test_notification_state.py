@@ -261,8 +261,8 @@ def _telegram_send(monkeypatch, db, users, event, actor):
     settings = {"telegram_notify_enabled": "true", "telegram_bot_token": "t"}
     monkeypatch.setattr(admin_notify, "_get_setting", lambda _db, key, default="": settings.get(key, default))
     monkeypatch.setattr(admin_notify, "get_feature_service", lambda: type("F", (), {"is_enabled": lambda self, k: True})())
-    monkeypatch.setattr(admin_notify, "filter_notify_recipients", lambda _db, rows, _get: rows)
-    monkeypatch.setattr(User, "has_tg_notify_event", lambda self, key: True)
+    monkeypatch.setattr(admin_notify, "filter_notify_recipients", lambda rows, _get: rows)
+    monkeypatch.setattr(User, "has_tg_notify_event", lambda *_args: True)
     monkeypatch.setattr(admin_notify, "dispatch_admin_notify", lambda _db, **kw: sent.extend(u.username for u in kw["recipients"]))
     for index, user in enumerate(users, start=1):
         user.telegram_id = str(index)

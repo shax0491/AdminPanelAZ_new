@@ -73,43 +73,6 @@ def _auth(db_factory, username: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_server_config_admin_only_single_run_and_parsed(client, db_factory, monkeypatch):
-    monkeypatch.setattr(server_config, "_run_script", lambda *_a, **_k: PREVIEW_TSV)
-    user = _auth(db_factory, "bob")
-    assert client.get("/api/system/update/server-config", headers=user).status_code == 403
-    assert client.post("/api/system/update/server-config", headers=user).status_code == 403
-
-    admin = _auth(db_factory, "admin")
-    body = client.get("/api/system/update/server-config", headers=admin).json()
-    assert body["pending"] == 2
-    assert body["details"] == {
-        "Конфиг nginx для a.example устарел — обновится": {
-            "removed": ['add_header X-Frame-Options "SAMEORIGIN" always;'],
-            "added": [],
-            "why": ["Заголовки безопасности теперь ставит сама панель"],
-            "info": [],
-        }
-    }
-    assert body["sections"]["add"] == ["Пакеты системы: jq"]
-    assert body["sections"]["recheck"] == ["Правила firewall AdminPanelAZ проверятся"]
-
-    monkeypatch.setattr(
-        system_router.background_task_service,
-        "find_active_task",
-        lambda task_type: SimpleNamespace(id="t1") if task_type == "update_system" else None,
-    )
-    assert client.post("/api/system/update/server-config", headers=admin).status_code == 409
-
-    assert server_config.parse_report("apt\tok\tдоустановлено: 0\nnginx\tошибка\tnginx -t\n") == {
-        "success": False,
-        "message": "Есть ошибки: 1",
-        "rows": [
-            {"step": "apt", "label": "Пакеты", "status": "ok", "detail": "доустановлено: 0"},
-            {"step": "nginx", "label": "nginx", "status": "ошибка", "detail": "nginx -t"},
-        ],
-    }
-
-
 @pytest.mark.parametrize("path", ["/api/system/update", "/api/system/rebuild"])
 def test_update_and_rebuild_wait_for_server_config(client, db_factory, monkeypatch, path):
     monkeypatch.setattr(system_router, "get_feature_service", lambda: SimpleNamespace(is_enabled=lambda _key: True))

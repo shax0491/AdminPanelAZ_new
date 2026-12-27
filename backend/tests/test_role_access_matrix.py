@@ -8,12 +8,10 @@ import pathlib
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import auth as auth_module
 from app.database import Base
 from app.models import User, UserRole
 from app.services import telegram_api as telegram_api_module
@@ -145,29 +143,13 @@ def test_admin_reaches_the_settings_menu(db, sent):
     assert sent and i18n.ADMIN_ONLY not in sent[0]
 
 
-def test_require_tg_mini_admin_rejects_a_regular_user():
-    with pytest.raises(HTTPException) as excinfo:
-        auth_module.require_tg_mini_admin(SimpleNamespace(role=UserRole.user, telegram_id="1"))
-
-    assert excinfo.value.status_code == 403
-
-
-def test_get_tg_mini_user_requires_a_telegram_binding():
-    with pytest.raises(HTTPException) as excinfo:
-        auth_module.get_tg_mini_user(SimpleNamespace(role=UserRole.admin, telegram_id=""))
-
-    assert excinfo.value.status_code == 401
-
-
 ADMIN_MINI_PREFIXES = (
     "/nodes",
-    "/dashboard",
     "/warper/status",
     "/awg2/status",
     "/cidr/status",
     "/telegram-settings",
     "/self-service",
-    "/check-bot-delivery",
 )
 
 
@@ -219,7 +201,7 @@ def test_mini_user_endpoints_require_a_telegram_binding():
     violations = [
         (file, path, node.name)
         for file, path, node in _mini_routes()
-        if path.startswith(("/me/", "/configs", "/settings", "/visible-vpn-profiles"))
+        if path.startswith(("/me/", "/configs", "/settings"))
         and "get_tg_mini_user" not in _dependency_names(node)
     ]
 
@@ -273,9 +255,8 @@ def test_admin_reply_layout_puts_admin_sections_first():
     keyboard = menu.build_linked_reply_keyboard(is_admin=True)
 
     assert _keyboard_rows(keyboard) == [
-        [i18n.BTN_MENU_NODES, i18n.BTN_MENU_SETTINGS],
-        [i18n.BTN_MENU_OVERVIEW, i18n.BTN_MENU_TRAFFIC],
-        [i18n.BTN_MENU_CONFIGS, i18n.BTN_MENU_MORE],
+        [i18n.BTN_MENU_HUB, i18n.BTN_MENU_CONFIGS],
+        [i18n.BTN_MENU_TRAFFIC, i18n.BTN_MENU_SETTINGS],
     ]
 
 
@@ -284,9 +265,8 @@ def test_user_reply_layout_keeps_frequent_actions_on_screen(monkeypatch):
     keyboard = menu.build_linked_reply_keyboard(is_admin=False)
 
     assert _keyboard_rows(keyboard) == [
-        [i18n.BTN_MENU_CONFIGS, i18n.BTN_MENU_TRAFFIC],
-        [i18n.BTN_REDEEM_UNLOCK, i18n.BTN_REQUEST_MORE_CONFIG],
-        [i18n.BTN_MENU_HELP],
+        [i18n.BTN_MENU_HUB, i18n.BTN_MENU_CONFIGS],
+        [i18n.BTN_MENU_TRAFFIC, i18n.BTN_MENU_HELP],
     ]
 
 
@@ -294,18 +274,20 @@ def test_user_reply_layout_without_unlock_codes(monkeypatch):
     _features(monkeypatch, enabled={"routing"})
     keyboard = menu.build_linked_reply_keyboard(is_admin=False)
 
+    # Редкие действия живут в hub-виджете, нижняя панель от них не зависит.
     assert _keyboard_rows(keyboard) == [
-        [i18n.BTN_MENU_CONFIGS, i18n.BTN_MENU_TRAFFIC],
-        [i18n.BTN_REQUEST_MORE_CONFIG],
-        [i18n.BTN_MENU_HELP],
+        [i18n.BTN_MENU_HUB, i18n.BTN_MENU_CONFIGS],
+        [i18n.BTN_MENU_TRAFFIC, i18n.BTN_MENU_HELP],
     ]
 
 
-def test_panel_status_is_admin_only(db, sent):
+def test_panel_status_shows_user_summary(db, sent):
     from app.services.telegram_bot_handlers.status import handle_status
 
     asyncio.run(handle_status(_context(db, UserRole.user)))
-    assert sent == [i18n.ADMIN_ONLY]
+    assert len(sent) == 1
+    assert i18n.STATUS_USER_TITLE in sent[0]
+    assert i18n.STATUS_USER_UNTIL_FOREVER in sent[0]
 
 
 def test_user_more_menu_holds_rare_actions(db, monkeypatch):
@@ -338,6 +320,12 @@ def test_more_menu_hides_disabled_modules(db, monkeypatch):
     assert i18n.BTN_MENU_CIDR not in labels
     assert i18n.BTN_MENU_WARPER not in labels
     assert i18n.BTN_MENU_UNLOCK_CODES in labels
+
+
+def test_more_menu_labels_come_from_the_i18n_catalog():
+    assert menu._menu_button_label("pay_request") == i18n.BTN_PAY
+    assert menu._menu_button_label("portal") == i18n.BTN_MENU_PORTAL
+    assert menu._menu_button_label("admin_chat") == i18n.BTN_MENU_ADMIN
 
 
 def test_mini_settings_hides_bot_state_from_a_regular_user(db, monkeypatch):

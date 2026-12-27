@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -17,6 +19,7 @@ from app.routers import public_portal as public_portal_router
 from app.services import client_portal as portal
 from app.services import node_adapter
 from app.services import unlock_codes
+from app.services.profile_files import profile_files_batch_key
 
 
 def _utc_now_naive() -> datetime:
@@ -124,7 +127,8 @@ def test_get_valid_portal_token_revoked():
     db.query.side_effect = [revoked, empty]
     with pytest.raises(HTTPException) as ei:
         portal.get_valid_portal_token(db, "abc")
-    assert ei.value.status_code == 410
+    assert ei.value.status_code == 404
+    assert ei.value.detail == portal.PORTAL_LINK_INVALID_DETAIL
 
 
 def test_get_valid_portal_token_resolves_user_token():
@@ -215,6 +219,35 @@ def test_public_download_returns_attachment(public_client):
     rl.consume.assert_called_once_with("198.51.100.1")
 
 
+def test_public_download_passes_file_id_query_param(public_client):
+    token_row = ClientPortalToken(id=1, token="tok", node_id=1, client_name="alice", revoked_at=None)
+    with (
+        patch("app.routers.public_portal.get_feature_service") as feats,
+        patch("app.routers.public_portal.assert_portal_host"),
+        patch("app.routers.public_portal.ip_restriction_service") as ip_svc,
+        patch("app.routers.public_portal.public_download_rate_limit_service"),
+        patch("app.routers.public_portal.get_valid_portal_token", return_value=token_row),
+        patch("app.routers.public_portal.read_portal_profile", return_value=("alice.ovpn", b"client\n")) as read_profile,
+    ):
+        feats.return_value.is_enabled.return_value = True
+        ip_svc.get_client_ip.return_value = "198.51.100.1"
+        resp = public_client.get(
+            "/api/public/portal/tok/download",
+            params={"file_id": "f_abc123", "node_id": 2, "client_name": "bob"},
+            headers={"Host": "sub.example.com"},
+        )
+
+    assert resp.status_code == 200
+    read_profile.assert_called_once_with(
+        ANY,
+        token_row,
+        None,
+        file_id="f_abc123",
+        node_id=2,
+        client_name="bob",
+    )
+
+
 def test_link_response_builds_page_url():
     db = MagicMock()
     row = MagicMock()
@@ -248,37 +281,22 @@ def test_link_response_builds_page_url():
     assert payload["token"] == "XxYy"
 
 
-def test_build_portal_status_active_unlimited():
-    db = MagicMock()
-    # OpenVPN policy: not blocked, no limit
-    policy = MagicMock()
-    policy.is_permanent_blocked = False
-    policy.is_temp_blocked = False
-    policy.block_until = None
-    policy.traffic_limit_bytes = None
-    policy.expires_at = None
-    # traffic stats
-    stat = MagicMock()
-    stat.total_received = 1024
-    stat.total_sent = 2048
+def test_build_portal_status_active_unlimited(status_db):
+    from app.models import OpenVpnAccessPolicy, UserTrafficStatProtocol
 
-    def query_side_effect(model):
-        q = MagicMock()
-        if model.__name__ == "OpenVpnAccessPolicy":
-            q.filter.return_value.first.return_value = policy
-        elif model.__name__ == "UserTrafficStatProtocol":
-            q.filter.return_value.all.return_value = [stat]
-        else:
-            q.filter.return_value.first.return_value = None
-            q.filter.return_value.all.return_value = []
-        return q
-
-    db.query.side_effect = query_side_effect
-    cfg = MagicMock()
-    cfg.vpn_type = VpnType.openvpn
-    cfg.expires_at = None
-    cfg.cert_expires_at = None
-    status = portal.build_portal_status(db, node_id=1, client_name="alice", configs=[cfg])
+    status_db.add(OpenVpnAccessPolicy(node_id=1, client_name="alice"))
+    status_db.add(
+        UserTrafficStatProtocol(
+            node_id=1,
+            common_name="alice",
+            protocol_type="openvpn",
+            total_received=1024,
+            total_sent=2048,
+        )
+    )
+    status_db.commit()
+    cfg = SimpleNamespace(vpn_type=VpnType.openvpn, expires_at=None, cert_expires_at=None)
+    status = portal.build_portal_status(status_db, node_id=1, client_name="alice", configs=[cfg])
     assert status["status"] == "active"
     assert status["expires_label"] == "Бессрочно"
     assert status["traffic_used_bytes"] == 3072
@@ -286,37 +304,24 @@ def test_build_portal_status_active_unlimited():
     assert "/ ∞" in status["traffic_label"]
 
 
-def test_build_portal_status_marks_access_until_expired_even_if_cert_valid():
-    db = MagicMock()
+def test_build_portal_status_marks_access_until_expired_even_if_cert_valid(status_db):
+    from app.models import OpenVpnAccessPolicy
+
     now = _utc_now_naive()
-
-    policy = MagicMock()
-    policy.is_permanent_blocked = False
-    policy.is_temp_blocked = False
-    policy.block_until = None
-    policy.traffic_limit_bytes = None
-    policy.access_until = now - timedelta(days=1)
-
-    def query_side_effect(model):
-        q = MagicMock()
-        if model.__name__ == "OpenVpnAccessPolicy":
-            q.filter.return_value.first.return_value = policy
-        elif model.__name__ == "UserTrafficStatProtocol":
-            q.filter.return_value.all.return_value = []
-        else:
-            q.filter.return_value.first.return_value = None
-            q.filter.return_value.all.return_value = []
-        return q
-
-    db.query.side_effect = query_side_effect
-    cfg = MagicMock()
-    cfg.vpn_type = VpnType.openvpn
-    cfg.expires_at = None
-    cfg.cert_expires_at = now + timedelta(days=25)
-    status = portal.build_portal_status(db, node_id=1, client_name="test1", configs=[cfg])
+    expired_until = now - timedelta(days=1)
+    status_db.add(
+        OpenVpnAccessPolicy(node_id=1, client_name="test1", access_until=expired_until)
+    )
+    status_db.commit()
+    cfg = SimpleNamespace(
+        vpn_type=VpnType.openvpn,
+        expires_at=None,
+        cert_expires_at=now + timedelta(days=25),
+    )
+    status = portal.build_portal_status(status_db, node_id=1, client_name="test1", configs=[cfg])
     assert status["status"] == "expired"
     assert status["expires_label"].startswith("истёк ")
-    assert status["expires_at"] == (policy.access_until.isoformat() + "Z")
+    assert status["expires_at"] == (expired_until.isoformat() + "Z")
 
 
 def test_public_portal_redeem_returns_access_until(public_client):
@@ -381,27 +386,6 @@ def test_public_portal_redeem_returns_bad_request_for_redeem_errors(public_clien
     assert resp.status_code == 400
     assert resp.json()["detail"] == "Этот ключ вы уже активировали."
     rl.consume.assert_called_once_with("198.51.100.1")
-
-
-def test_public_portal_redeem_requires_unlock_codes_feature(public_client):
-    token_row = ClientPortalToken(id=1, token="tok", node_id=1, client_name="alice", revoked_at=None)
-    with (
-        patch("app.routers.public_portal.get_feature_service") as feats,
-        patch("app.routers.public_portal.assert_portal_host"),
-        patch("app.routers.public_portal.ip_restriction_service") as ip_svc,
-        patch("app.routers.public_portal.public_download_rate_limit_service"),
-        patch("app.routers.public_portal.get_valid_portal_token", return_value=token_row),
-    ):
-        feats.return_value.is_enabled.side_effect = lambda key: key == "client_portal"
-        ip_svc.get_client_ip.return_value = "198.51.100.1"
-        resp = public_client.post(
-            "/api/public/portal/tok/redeem",
-            json={"code": "ABCD-EFGH-IJKL"},
-            headers={"Host": "sub.example.com"},
-        )
-
-    assert resp.status_code == 403
-    assert "unlock" in resp.json()["detail"].lower()
 
 
 def test_public_portal_redeem_rejects_wrong_host_before_features(public_client):
@@ -470,6 +454,7 @@ def test_public_download_passes_user_target_query_params(public_client):
         ANY,
         user_token,
         "/tmp/bob.ovpn",
+        file_id=None,
         node_id=2,
         client_name="bob",
     )
@@ -525,11 +510,14 @@ def test_build_user_portal_payload_lists_clients_and_marks_expired_subscription(
             "traffic_label": "0 B / ∞",
         },
     }
+    def fake_entries_for_node(_db, **kwargs):
+        return [alice_entry] if kwargs["node_id"] == 1 else [bob_entry]
+
     with (
         patch("app.services.client_portal.resolve_portal_base_url", return_value="https://sub.example.com"),
         patch("app.services.client_portal.ensure_portal_user", return_value=expired_user),
         patch("app.services.client_portal._owned_portal_targets", return_value=[(1, "alice"), (2, "bob")]),
-        patch("app.services.client_portal._build_client_portal_entry", side_effect=[alice_entry, bob_entry]),
+        patch("app.services.client_portal._build_node_portal_entries", side_effect=fake_entries_for_node),
         patch(
             "app.services.client_portal._portal_node_info",
             return_value={1: portal.PortalNodeInfo("A-node", False), 2: portal.PortalNodeInfo("B-node", False)},
@@ -550,6 +538,96 @@ def test_build_user_portal_payload_lists_clients_and_marks_expired_subscription(
     assert alice["status"]["status"] == "expired"
     assert alice["status"]["status_label"] == "Истекла"
     assert bob["status"]["status"] == "blocked"
+
+
+def test_user_payload_batches_profile_files_and_policies_per_node():
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.models import Node, NodeStatus, User, UserRole
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    node = Node(
+        name="vpn-1",
+        host="10.0.0.1",
+        port=9100,
+        api_key_hash="hash",
+        api_key_encrypted="enc",
+        status=NodeStatus.online,
+        node_kind="vpn",
+        node_metadata="{}",
+    )
+    db.add(node)
+    user = User(username="owner", password_hash="x", role=UserRole.user, is_active=True)
+    db.add(user)
+    db.commit()
+    db.refresh(node)
+    db.refresh(user)
+    for name in ("a", "b", "c"):
+        db.add(
+            VpnConfig(
+                node_id=node.id,
+                client_name=name,
+                vpn_type=VpnType.openvpn,
+                owner_id=user.id,
+            )
+        )
+    db.commit()
+
+    class CountingAdapter:
+        def __init__(self):
+            self.batch_calls = 0
+            self.single_calls = 0
+
+        def get_profile_files(self, client_name, vpn_type):
+            self.single_calls += 1
+            return [{"protocol": "openvpn", "variant": "vpn", "path": f"/p/{client_name}.ovpn", "filename": "c.ovpn"}]
+
+        def get_profile_files_batch(self, clients):
+            self.batch_calls += 1
+            return {
+                profile_files_batch_key(client_name, vpn_type): [
+                    {"protocol": "openvpn", "variant": "vpn", "path": f"/p/{client_name}.ovpn", "filename": "c.ovpn"}
+                ]
+                for client_name, vpn_type in clients
+            }
+
+        def read_config_file(self, _filename):
+            return ""
+
+    adapter = CountingAdapter()
+    statements: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _params, _context, _many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(db.get_bind(), "before_cursor_execute", _capture)
+    try:
+        with (
+            patch("app.services.client_portal.resolve_portal_base_url", return_value="https://portal.example.com"),
+            patch("app.services.client_portal.ensure_portal_user", return_value=user),
+            patch("app.services.client_portal.get_adapter_for_node", return_value=adapter),
+            patch("app.services.client_portal._portal_brand_title", return_value="VPN"),
+            patch("app.services.portal_app_links.get_effective_app_links", return_value={}),
+            patch("app.services.feature_guards.get_feature_service") as feats,
+        ):
+            feats.return_value.is_enabled.return_value = True
+            payload = portal.build_user_portal_payload(
+                db,
+                UserPortalToken(id=1, token="usr", user_id=user.id, revoked_at=None),
+            )
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", _capture)
+
+    assert [c["client_name"] for c in payload["nodes"][0]["clients"]] == ["a", "b", "c"]
+    assert adapter.batch_calls == 1
+    assert adapter.single_calls == 0
+    assert len(statements) <= 12, statements
 
 
 def test_redeem_public_portal_code_user_retries_next_owned_client():
@@ -598,7 +676,7 @@ def test_redeem_public_portal_code_user_reports_manual_block_when_no_profile_lef
     assert str(excinfo.value) == unlock_codes._REDEEM_MANUAL_BLOCK_MESSAGE
 
 
-def test_admin_user_portal_get_link_route_uses_user_id():
+def test_admin_user_portal_get_link_route_is_read_only():
     app = FastAPI()
     app.include_router(client_portal_router.router, prefix="/api")
     app.dependency_overrides[get_db] = lambda: MagicMock()
@@ -609,9 +687,10 @@ def test_admin_user_portal_get_link_route_uses_user_id():
         patch("app.routers.client_portal._require_portal_domain"),
         patch("app.routers.client_portal.ensure_portal_user"),
         patch(
-            "app.routers.client_portal.get_or_create_user_portal_token",
+            "app.routers.client_portal._active_user_token",
             return_value=UserPortalToken(id=1, token="usr", user_id=9, revoked_at=None),
-        ) as create_link,
+        ),
+        patch("app.routers.client_portal.get_or_create_user_portal_token") as create_link,
         patch(
             "app.routers.client_portal.user_link_response",
             return_value={"kind": "user", "token": "usr", "user_id": 9, "url": "https://sub.example.com/p/usr", "revoked": False},
@@ -623,7 +702,29 @@ def test_admin_user_portal_get_link_route_uses_user_id():
 
     assert resp.status_code == 200
     assert resp.json()["user_id"] == 9
-    assert create_link.call_args.kwargs["user_id"] == 9
+    create_link.assert_not_called()
+
+
+def test_admin_user_portal_get_link_returns_404_without_token():
+    app = FastAPI()
+    app.include_router(client_portal_router.router, prefix="/api")
+    app.dependency_overrides[get_db] = lambda: MagicMock()
+    app.dependency_overrides[require_admin] = lambda: MagicMock(id=1, username="admin")
+
+    with (
+        patch("app.routers.client_portal.get_feature_service") as feats,
+        patch("app.routers.client_portal._require_portal_domain"),
+        patch("app.routers.client_portal.ensure_portal_user"),
+        patch("app.routers.client_portal._active_user_token", return_value=None),
+        patch("app.routers.client_portal.get_or_create_user_portal_token") as create_link,
+    ):
+        feats.return_value.is_enabled.return_value = True
+        with TestClient(app) as client:
+            resp = client.get("/api/portal/users/9/link")
+
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Ссылка портала ещё не создана"
+    create_link.assert_not_called()
 
 
 def test_admin_user_portal_revoke_route_uses_user_id():
@@ -731,7 +832,9 @@ def test_read_client_portal_profile_rejects_vpn_via_owner_visibility():
     )
     cfg = _openbox_cfg(owner_id=5)
     adapter = MagicMock()
-    adapter.get_profile_files.return_value = _openbox_openvpn_files()
+    adapter.get_profile_files_batch.return_value = {
+        profile_files_batch_key(cfg.client_name, cfg.vpn_type): _openbox_openvpn_files()
+    }
     node = MagicMock()
     db = _portal_db_for_list_and_download(configs=[cfg], node=node, owner=owner)
 
@@ -740,8 +843,8 @@ def test_read_client_portal_profile_rejects_vpn_via_owner_visibility():
         patch("app.services.feature_guards.get_feature_service") as feats,
         patch("app.services.client_portal.load_node_remote_hosts", return_value=[]),
         patch(
-            "app.services.client_portal.read_profile_file_for_delivery",
-            return_value=b"client\n",
+            "app.services.client_portal.read_profile_files_for_delivery",
+            return_value=[b"client\n"],
         ) as read_file,
     ):
         feats.return_value.is_enabled.return_value = True
@@ -768,7 +871,9 @@ def test_read_client_portal_profile_rejects_vpn_via_owner_visibility():
 def test_read_client_portal_profile_rejects_vpn_for_orphan_default_az_only():
     cfg = _openbox_cfg(owner_id=None)
     adapter = MagicMock()
-    adapter.get_profile_files.return_value = _openbox_openvpn_files()
+    adapter.get_profile_files_batch.return_value = {
+        profile_files_batch_key(cfg.client_name, cfg.vpn_type): _openbox_openvpn_files()
+    }
     node = MagicMock()
     db = _portal_db_for_list_and_download(configs=[cfg], node=node, owner=None)
 
@@ -801,10 +906,22 @@ def test_list_files_hides_wireguard_when_feature_disabled():
     cfg.vpn_type = VpnType.wireguard
     cfg.owner_id = None
     adapter = MagicMock()
-    adapter.get_profile_files.return_value = [
-        {"protocol": "wireguard", "variant": "vpn", "path": "/client/wireguard/vpn/a-wg.conf", "filename": "a-wg.conf"},
-        {"protocol": "amneziawg", "variant": "vpn", "path": "/client/amneziawg/vpn/a-am.conf", "filename": "a-am.conf"},
-    ]
+    adapter.get_profile_files_batch.return_value = {
+        profile_files_batch_key("test1", VpnType.wireguard): [
+            {
+                "protocol": "wireguard",
+                "variant": "vpn",
+                "path": "/client/wireguard/vpn/a-wg.conf",
+                "filename": "a-wg.conf",
+            },
+            {
+                "protocol": "amneziawg",
+                "variant": "vpn",
+                "path": "/client/amneziawg/vpn/a-am.conf",
+                "filename": "a-am.conf",
+            },
+        ]
+    }
     node = MagicMock()
     db.query.return_value.filter.return_value.first.return_value = node
 
@@ -895,24 +1012,30 @@ def _user_entry(node_id: int, client_name: str, *, with_files: bool = True, stat
 def _run_user_payload(targets, entries: dict, labels: dict, offline=(), calls: list | None = None) -> dict:
     info = {node_id: portal.PortalNodeInfo(label, node_id in offline) for node_id, label in labels.items()}
 
-    def fake_entry(_db, **kwargs):
+    def fake_node_entries(_db, **kwargs):
+        node_id = kwargs["node_id"]
+        client_names = kwargs["client_names"]
         if calls is not None:
-            calls.append((kwargs["node_id"], kwargs["client_name"]))
-        value = entries[(kwargs["node_id"], kwargs["client_name"])]
-        if callable(value):
-            value = value()
-        if isinstance(value, Exception):
-            raise value
-        return value
+            calls.extend((node_id, name) for name in client_names)
+        out = []
+        for client_name in client_names:
+            value = entries[(node_id, client_name)]
+            if callable(value):
+                value = value()
+            if isinstance(value, Exception):
+                raise value
+            out.append(value)
+        return out
 
     with (
         patch("app.services.client_portal.resolve_portal_base_url", return_value="https://portal.example.com"),
         patch("app.services.client_portal.ensure_portal_user", return_value=MagicMock(id=7, access_until=None)),
         patch("app.services.client_portal._owned_portal_targets", return_value=targets),
         patch("app.services.client_portal._portal_node_info", return_value=info),
-        patch("app.services.client_portal._build_client_portal_entry", side_effect=fake_entry),
+        patch("app.services.client_portal._build_node_portal_entries", side_effect=fake_node_entries),
         patch("app.services.client_portal._apply_user_subscription_status", side_effect=lambda status, _u: status),
         patch("app.services.client_portal._portal_brand_title", return_value="VPN"),
+        patch("app.services.portal_app_links.get_effective_app_links", return_value={}),
         patch("app.services.feature_guards.get_feature_service") as feats,
     ):
         feats.return_value.is_enabled.return_value = True
@@ -970,7 +1093,7 @@ def test_user_payload_caps_node_request_timeout_only_inside_portal():
     seen: list = []
 
     def entry():
-        seen.append(node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT))
+        seen.append(node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT).read)
         return _user_entry(1, "a")
 
     payload = _run_user_payload(targets=[(1, "a")], entries={(1, "a"): entry}, labels={1: "DE"})
@@ -978,25 +1101,25 @@ def test_user_payload_caps_node_request_timeout_only_inside_portal():
     assert seen == [10.0]
     assert portal.PORTAL_NODE_TIMEOUT_SECONDS == 10.0
     assert [n["node_id"] for n in payload["nodes"]] == [1]
-    assert node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT) == node_adapter.HTTP_TIMEOUT
+    assert node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT).read == node_adapter.HTTP_TIMEOUT
 
 
 def test_portal_download_caps_node_request_timeout():
     seen: list = []
 
     def fake_list(_db, _configs):
-        seen.append(node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT))
+        seen.append(node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT).read)
         return [{"path": "/tmp/alice.conf"}]
 
-    def fake_read(_adapter, _path, _hosts):
-        seen.append(node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT))
-        return "[Interface]\n"
+    def fake_read(_adapter, _paths, _hosts):
+        seen.append(node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT).read)
+        return ["[Interface]\n"]
 
     with (
         patch("app.services.client_portal._list_files_for_configs", side_effect=fake_list),
         patch("app.services.client_portal._adapter_for_node_id", return_value=MagicMock()),
         patch("app.services.client_portal.load_node_remote_hosts", return_value=[]),
-        patch("app.services.client_portal.read_profile_file_for_delivery", side_effect=fake_read),
+        patch("app.services.client_portal.read_profile_files_for_delivery", side_effect=fake_read),
     ):
         _filename, content = portal._read_client_portal_profile(
             MagicMock(),
@@ -1007,7 +1130,7 @@ def test_portal_download_caps_node_request_timeout():
 
     assert content == "[Interface]\n"
     assert seen == [10.0, 10.0]
-    assert node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT) == node_adapter.HTTP_TIMEOUT
+    assert node_adapter._effective_timeout(node_adapter.HTTP_TIMEOUT).read == node_adapter.HTTP_TIMEOUT
 
 
 def test_user_payload_logs_traceback_only_for_unexpected_errors(caplog):
@@ -1079,3 +1202,778 @@ def test_portal_node_info_loads_rows():
     finally:
         session.close()
         engine.dispose()
+
+
+def test_link_response_includes_expires_at():
+    db = MagicMock()
+    setting = MagicMock()
+    setting.value = "30"
+    db.query.return_value.filter.return_value.first.return_value = setting
+    created_at = datetime(2026, 1, 1, 12, 0)
+    token = ClientPortalToken(
+        token="XxYy",
+        node_id=1,
+        client_name="bob",
+        created_at=created_at,
+        revoked_at=None,
+    )
+    with patch("app.services.client_portal.portal_page_url", return_value="https://sub.example.com/p/XxYy"):
+        payload = portal.link_response(db, token)
+
+    assert payload["expires_at"] == (created_at + timedelta(days=30)).isoformat() + "Z"
+
+
+def test_link_response_expires_at_none_when_ttl_disabled():
+    db = MagicMock()
+    setting = MagicMock()
+    setting.value = "0"
+    db.query.return_value.filter.return_value.first.return_value = setting
+    token = UserPortalToken(
+        token="usr",
+        user_id=7,
+        created_at=datetime(2020, 1, 1),
+        revoked_at=None,
+    )
+    with patch("app.services.client_portal.portal_page_url", return_value="https://sub.example.com/p/usr"):
+        payload = portal.user_link_response(db, token)
+
+    assert payload["expires_at"] is None
+
+
+def test_portal_file_entries_expose_opaque_id_not_absolute_path():
+    files = portal._portal_file_entries(
+        base="https://sub.example.com",
+        token="tok",
+        node_id=1,
+        files_meta=[
+            {
+                "path": "/srv/antizapret/client/openvpn/AZ-test.ovpn",
+                "label": "AZ-test",
+                "filename": "AZ-test.ovpn",
+                "vpn_type": "openvpn",
+            }
+        ],
+    )
+
+    entry = files[0]
+    assert "path" not in entry
+    assert entry["file_id"] == portal._portal_file_id(1, "/srv/antizapret/client/openvpn/AZ-test.ovpn")
+    assert f"file_id={entry['file_id']}" in entry["download_url"]
+    assert "node_id=" not in entry["download_url"]
+    assert "client_name=" not in entry["download_url"]
+    assert "/srv" not in entry["download_url"]
+
+
+def test_portal_file_entries_expose_client_name_and_transport_when_known():
+    files = portal._portal_file_entries(
+        base="https://sub.example.com",
+        token="tok",
+        node_id=1,
+        files_meta=[
+            {
+                "path": "/c/openvpn/antizapret-udp/a.ovpn",
+                "label": "AZ-work-udp-udp.ovpn",
+                "filename": "AZ-work-udp-udp.ovpn",
+                "vpn_type": "openvpn",
+                "client_name": "work-udp",
+                "transport": "udp",
+            },
+            {
+                "path": "/c/wireguard/vpn/a-wg.conf",
+                "label": "WG-VPN-work.conf",
+                "filename": "WG-VPN-work.conf",
+                "vpn_type": "wireguard",
+                "client_name": "work",
+            },
+        ],
+    )
+
+    assert files[0]["client_name"] == "work-udp"
+    assert files[0]["transport"] == "udp"
+    assert files[1]["client_name"] == "work"
+    assert "transport" not in files[1]
+
+
+def test_list_files_reports_transport_independent_of_client_name():
+    db = MagicMock()
+    cfg = MagicMock()
+    cfg.id = 7
+    cfg.node_id = 3
+    cfg.client_name = "work-udp"
+    cfg.vpn_type = VpnType.openvpn
+    cfg.owner_id = None
+    adapter = MagicMock()
+    adapter.get_profile_files_batch.return_value = {
+        profile_files_batch_key("work-udp", VpnType.openvpn): [
+            {
+                "protocol": "openvpn",
+                "variant": variant,
+                "path": f"/client/openvpn/{variant}/{variant}-work-udp.ovpn",
+                "filename": f"{variant}-work-udp.ovpn",
+            }
+            for variant in ("antizapret", "antizapret-udp", "antizapret-tcp")
+        ]
+    }
+    db.query.return_value.filter.return_value.first.return_value = MagicMock()
+
+    with (
+        patch("app.services.client_portal.get_adapter_for_node", return_value=adapter),
+        patch("app.services.feature_guards.get_feature_service") as feats,
+        patch(
+            "app.services.client_portal.get_default_visible_vpn_profiles",
+            return_value={
+                "routes": ["az", "vpn"],
+                "protocols": ["openvpn", "wireguard", "amneziawg", "amneziawg2"],
+                "openvpn_groups": ["udp_tcp", "udp", "tcp"],
+            },
+        ),
+    ):
+        feats.return_value.is_enabled.return_value = True
+        files = portal._list_files_for_configs(db, [cfg])
+
+    assert [f["transport"] for f in files] == ["both", "udp", "tcp"]
+    assert {f["client_name"] for f in files} == {"work-udp"}
+    assert [f["filename"] for f in files] == ["AZ-work-udp.ovpn", "AZ-work-udp-udp.ovpn", "AZ-work-udp-tcp.ovpn"]
+
+
+def _portal_files_db():
+    db = MagicMock()
+    db.query.return_value.filter.return_value.all.return_value = []
+    return db
+
+
+def test_read_client_portal_profile_downloads_by_file_id():
+    path = "/srv/antizapret/client/openvpn/AZ-test.ovpn"
+    db = _portal_files_db()
+    with (
+        patch("app.services.client_portal._list_files_for_configs", return_value=[{"path": path}]),
+        patch("app.services.client_portal._adapter_for_node_id", return_value=MagicMock()),
+        patch("app.services.client_portal.load_node_remote_hosts", return_value=["198.51.100.7"]),
+        patch(
+            "app.services.client_portal.read_profile_files_for_delivery",
+            return_value=[b"client\n"],
+        ) as read_file,
+    ):
+        filename, content = portal._read_client_portal_profile(
+            db,
+            node_id=1,
+            client_name="alice",
+            file_id=portal._portal_file_id(1, path),
+        )
+
+    assert content == b"client\n"
+    assert filename.endswith(".ovpn")
+    read_file.assert_called_once()
+    assert read_file.call_args.args[1] == [path]
+    assert read_file.call_args.args[2] == ["198.51.100.7"]
+
+
+@pytest.mark.parametrize("file_id", ["f_deadbeefdeadbeefdeadbeef", portal._portal_file_id(1, "/srv/other/client.conf")])
+def test_read_client_portal_profile_rejects_foreign_or_forged_file_id(file_id):
+    db = _portal_files_db()
+    with (
+        patch("app.services.client_portal._list_files_for_configs", return_value=[{"path": "/srv/own/client.conf"}]),
+        patch("app.services.client_portal.read_profile_files_for_delivery") as read_file,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            portal._read_client_portal_profile(
+                db,
+                node_id=1,
+                client_name="alice",
+                file_id=file_id,
+            )
+
+    assert exc.value.status_code == 404
+    read_file.assert_not_called()
+
+
+# --- G2: downloads resolve strictly inside the token scope -------------------
+
+
+_PORTAL_DOWNLOAD_PATHS = {
+    1: "/srv/antizapret/client/alice.conf",
+    2: "/srv/antizapret/client/bob.conf",
+    3: "/srv/antizapret/client/eve.conf",
+}
+
+
+def _portal_download_db():
+    """Real session: alice@1 and bob@2 belong to owner, eve@3 to a stranger."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.models import User, UserRole
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    owner = User(username="owner", password_hash="x", role=UserRole.user, is_active=True)
+    stranger = User(username="stranger", password_hash="x", role=UserRole.user, is_active=True)
+    db.add_all([owner, stranger])
+    db.commit()
+    db.add_all(
+        [
+            VpnConfig(node_id=1, client_name="alice", vpn_type=VpnType.wireguard, owner_id=owner.id),
+            VpnConfig(node_id=2, client_name="bob", vpn_type=VpnType.wireguard, owner_id=owner.id),
+            VpnConfig(node_id=3, client_name="eve", vpn_type=VpnType.wireguard, owner_id=stranger.id),
+        ]
+    )
+    db.commit()
+    return db, owner
+
+
+@pytest.fixture()
+def portal_download_db():
+    db, owner = _portal_download_db()
+    try:
+        yield db, owner
+    finally:
+        db.close()
+
+
+@contextlib.contextmanager
+def _portal_download_patches():
+    def fake_list(_db, configs):
+        return [{"path": _PORTAL_DOWNLOAD_PATHS[configs[0].node_id]}]
+
+    def fake_read(_adapter, paths, _hosts):
+        return [f"content:{paths[0]}".encode()]
+
+    with (
+        patch("app.services.client_portal._list_files_for_configs", side_effect=fake_list),
+        patch("app.services.client_portal._adapter_for_node_id", return_value=MagicMock()),
+        patch("app.services.client_portal.load_node_remote_hosts", return_value=[]),
+        patch("app.services.client_portal.read_profile_files_for_delivery", side_effect=fake_read) as read_file,
+    ):
+        yield read_file
+
+
+def _user_resolution(user_id: int) -> portal.PortalTokenResolution:
+    return portal.PortalTokenResolution(
+        kind="user",
+        user_row=UserPortalToken(id=1, token="usr", user_id=user_id, revoked_at=None),
+    )
+
+
+def _client_resolution() -> portal.PortalTokenResolution:
+    return portal.PortalTokenResolution(
+        kind="client",
+        client_row=ClientPortalToken(id=1, token="c_tok", node_id=1, client_name="alice", revoked_at=None),
+    )
+
+
+def test_user_portal_download_resolves_file_id_without_client_hints(portal_download_db):
+    db, owner = portal_download_db
+    path = _PORTAL_DOWNLOAD_PATHS[2]
+
+    with _portal_download_patches() as read_file:
+        filename, content = portal.read_portal_profile(
+            db,
+            _user_resolution(owner.id),
+            file_id=portal._portal_file_id(2, path),
+        )
+
+    assert content == f"content:{path}".encode()
+    assert filename
+    read_file.assert_called_once()
+    assert read_file.call_args.args[1] == [path]
+
+
+def test_user_portal_download_refuses_file_of_foreign_client(portal_download_db):
+    db, owner = portal_download_db
+
+    with _portal_download_patches() as read_file:
+        with pytest.raises(HTTPException) as exc:
+            portal.read_portal_profile(
+                db,
+                _user_resolution(owner.id),
+                file_id=portal._portal_file_id(3, _PORTAL_DOWNLOAD_PATHS[3]),
+            )
+        with pytest.raises(HTTPException) as hinted:
+            portal.read_portal_profile(
+                db,
+                _user_resolution(owner.id),
+                file_id=portal._portal_file_id(3, _PORTAL_DOWNLOAD_PATHS[3]),
+                node_id=3,
+                client_name="eve",
+            )
+
+    assert exc.value.status_code == hinted.value.status_code == 404
+    read_file.assert_not_called()
+
+
+def test_client_portal_download_ignores_query_node_and_client(portal_download_db):
+    db, _owner = portal_download_db
+    own_path = _PORTAL_DOWNLOAD_PATHS[1]
+
+    with _portal_download_patches():
+        _filename, content = portal.read_portal_profile(
+            db,
+            _client_resolution(),
+            file_id=portal._portal_file_id(1, own_path),
+            node_id=2,
+            client_name="bob",
+        )
+
+    assert content == f"content:{own_path}".encode()
+
+
+def test_client_portal_download_refuses_other_clients_file_with_hints(portal_download_db):
+    db, _owner = portal_download_db
+
+    with _portal_download_patches() as read_file:
+        with pytest.raises(HTTPException) as exc:
+            portal.read_portal_profile(
+                db,
+                _client_resolution(),
+                file_id=portal._portal_file_id(2, _PORTAL_DOWNLOAD_PATHS[2]),
+                node_id=2,
+                client_name="bob",
+            )
+
+    assert exc.value.status_code == 404
+    read_file.assert_not_called()
+
+
+def test_same_path_on_two_servers_downloads_from_the_chosen_one(portal_download_db):
+    """AWG 2.0 paths of one client are equal on every node, so the id must name the node."""
+    db, owner = portal_download_db
+    path = "/srv/awg2/antizapret/antizapret-alice-am.conf"
+    adapters = {1: "server-1", 2: "server-2"}
+
+    with (
+        patch("app.services.client_portal._list_files_for_configs", return_value=[{"path": path}]),
+        patch("app.services.client_portal._adapter_for_node_id", side_effect=lambda _db, node_id: adapters[node_id]),
+        patch("app.services.client_portal.load_node_remote_hosts", return_value=[]),
+        patch(
+            "app.services.client_portal.read_profile_files_for_delivery",
+            side_effect=lambda adapter, _paths, _hosts: [adapter],
+        ),
+    ):
+        for node_id, server in adapters.items():
+            _filename, content = portal.read_portal_profile(
+                db, _user_resolution(owner.id), file_id=portal._portal_file_id(node_id, path)
+            )
+            assert content == server
+        legacy = portal._legacy_portal_file_id(path)
+        assert portal.read_portal_profile(db, _client_resolution(), file_id=legacy)[1] == "server-1"
+        with pytest.raises(HTTPException):
+            portal.read_portal_profile(db, _user_resolution(owner.id), file_id=legacy)
+
+
+# --- G3: same-origin guard on public portal writes --------------------------
+
+_CROSS_SITE_WRITE_HEADERS = [
+    {"Origin": "https://evil.example.com"},
+    {"Origin": "null"},
+    {"Sec-Fetch-Site": "cross-site"},
+    {"Sec-Fetch-Site": "same-site"},
+]
+
+_SAME_ORIGIN_WRITE_HEADERS = [
+    {},
+    {"Origin": "https://sub.example.com"},
+    {"Origin": "https://sub.example.com:443", "Sec-Fetch-Site": "same-origin"},
+]
+
+
+@pytest.mark.parametrize("headers", _CROSS_SITE_WRITE_HEADERS)
+def test_public_portal_writes_reject_cross_site_browser(public_client, headers):
+    token_row = portal.PortalTokenResolution(
+        kind="user",
+        user_row=UserPortalToken(id=1, token="tok", user_id=7, revoked_at=None),
+    )
+    with (
+        patch("app.routers.public_portal.get_feature_service"),
+        patch("app.routers.public_portal.assert_portal_host"),
+        patch("app.routers.public_portal.ip_restriction_service") as ip_svc,
+        patch("app.routers.public_portal.public_download_rate_limit_service"),
+        patch("app.routers.public_portal.get_valid_portal_token", return_value=token_row) as get_token,
+        patch("app.routers.public_portal.redeem_public_portal_code") as redeem,
+    ):
+        ip_svc.get_client_ip.return_value = "198.51.100.1"
+        redeem_resp = public_client.post(
+            "/api/public/portal/tok/redeem",
+            json={"code": "ABCD-EFGH-IJKL"},
+            headers={"Host": "sub.example.com", **headers},
+        )
+        dismiss_resp = public_client.post(
+            "/api/public/portal/tok/banner/dismiss",
+            headers={"Host": "sub.example.com", **headers},
+        )
+
+    assert redeem_resp.status_code == 403
+    assert dismiss_resp.status_code == 403
+    get_token.assert_not_called()
+    redeem.assert_not_called()
+
+
+@pytest.mark.parametrize("headers", _SAME_ORIGIN_WRITE_HEADERS)
+def test_public_portal_writes_allow_same_origin_and_direct_clients(public_client, headers):
+    token_row = portal.PortalTokenResolution(
+        kind="user",
+        user_row=UserPortalToken(id=1, token="tok", user_id=7, revoked_at=None),
+    )
+    with (
+        patch("app.routers.public_portal.get_feature_service") as feats,
+        patch("app.routers.public_portal.assert_portal_host"),
+        patch("app.routers.public_portal.ip_restriction_service") as ip_svc,
+        patch("app.routers.public_portal.public_download_rate_limit_service"),
+        patch("app.routers.public_portal.get_valid_portal_token", return_value=token_row),
+        patch(
+            "app.routers.public_portal.redeem_public_portal_code",
+            return_value={"grant_days": 7, "protocols_applied": [], "access_until": None},
+        ),
+        patch("app.routers.public_portal.clear_portal_banner"),
+    ):
+        feats.return_value.is_enabled.return_value = True
+        ip_svc.get_client_ip.return_value = "198.51.100.1"
+        redeem_resp = public_client.post(
+            "/api/public/portal/tok/redeem",
+            json={"code": "ABCD-EFGH-IJKL"},
+            headers={"Host": "sub.example.com", **headers},
+        )
+        dismiss_resp = public_client.post(
+            "/api/public/portal/tok/banner/dismiss",
+            headers={"Host": "sub.example.com", **headers},
+        )
+
+    assert redeem_resp.status_code == 200
+    assert dismiss_resp.status_code == 204
+
+
+@pytest.fixture()
+def status_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.models import Node, NodeStatus
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    db.add(
+        Node(
+            id=1,
+            name="vpn",
+            host="vpn.example",
+            port=9100,
+            status=NodeStatus.online,
+            is_local=False,
+            node_kind="vpn",
+            node_metadata="{}",
+        )
+    )
+    db.commit()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _status_config(vpn_type: VpnType) -> SimpleNamespace:
+    return SimpleNamespace(vpn_type=vpn_type, expires_at=None, cert_expires_at=None)
+
+
+def test_build_portal_status_ignores_expired_or_unflagged_temp_block(status_db):
+    from app.models import OpenVpnAccessPolicy
+
+    now = _utc_now_naive()
+    row = OpenVpnAccessPolicy(
+        node_id=1,
+        client_name="alice",
+        is_temp_blocked=True,
+        block_until=now - timedelta(days=1),
+        block_reason="manual_temp",
+    )
+    status_db.add(row)
+    status_db.commit()
+    configs = [_status_config(VpnType.openvpn)]
+
+    assert (
+        portal.build_portal_status(
+            status_db, node_id=1, client_name="alice", configs=configs
+        )["status"]
+        == "active"
+    )
+
+    row.is_temp_blocked = False
+    row.block_until = now + timedelta(days=1)
+    row.block_reason = None
+    status_db.commit()
+    assert (
+        portal.build_portal_status(
+            status_db, node_id=1, client_name="alice", configs=configs
+        )["status"]
+        == "active"
+    )
+
+    row.is_temp_blocked = True
+    status_db.commit()
+    assert (
+        portal.build_portal_status(
+            status_db, node_id=1, client_name="alice", configs=configs
+        )["status"]
+        == "blocked"
+    )
+
+
+def test_build_portal_status_uses_traffic_period_window(status_db):
+    from app.models import OpenVpnAccessPolicy, UserTrafficSample, UserTrafficStatProtocol
+    from app.services.traffic_limit import get_traffic_limit_period_bounds
+
+    gib = 1024**3
+    status_db.add(
+        OpenVpnAccessPolicy(
+            node_id=1,
+            client_name="alice",
+            traffic_limit_bytes=10 * gib,
+            traffic_limit_period_days=30,
+        )
+    )
+    status_db.add(
+        UserTrafficStatProtocol(
+            node_id=1,
+            common_name="alice",
+            protocol_type="openvpn",
+            total_received=20 * gib,
+            total_sent=0,
+        )
+    )
+    period_start, _ = get_traffic_limit_period_bounds(30)
+    start_naive = (
+        period_start.replace(tzinfo=None) if period_start.tzinfo else period_start
+    )
+    status_db.add_all(
+        [
+            UserTrafficSample(
+                node_id=1,
+                common_name="alice",
+                protocol_type="openvpn",
+                delta_received=20 * gib,
+                created_at=start_naive - timedelta(days=1),
+            ),
+            UserTrafficSample(
+                node_id=1,
+                common_name="alice",
+                protocol_type="openvpn",
+                delta_received=gib,
+                created_at=start_naive + timedelta(hours=1),
+            ),
+        ]
+    )
+    status_db.commit()
+
+    status = portal.build_portal_status(
+        status_db,
+        node_id=1,
+        client_name="alice",
+        configs=[_status_config(VpnType.openvpn)],
+    )
+
+    assert status["traffic_used_bytes"] == gib
+    assert status["traffic_limit_bytes"] == 10 * gib
+    assert status["status"] == "active"
+    assert status["traffic_label"] == "1.00 GiB / 10.00 GiB"
+
+
+def test_build_portal_status_mixed_protocols_compare_per_protocol(status_db):
+    from app.models import (
+        OpenVpnAccessPolicy,
+        UserTrafficSample,
+        UserTrafficStatProtocol,
+        WgAccessPolicy,
+    )
+    from app.services.traffic_limit import get_traffic_limit_period_bounds
+
+    gib = 1024**3
+    status_db.add(
+        OpenVpnAccessPolicy(
+            node_id=1,
+            client_name="Alice",
+            traffic_limit_bytes=100 * gib,
+            traffic_limit_period_days=30,
+        )
+    )
+    status_db.add(
+        WgAccessPolicy(
+            node_id=1,
+            client_name="alice",
+            traffic_limit_bytes=50 * gib,
+            traffic_limit_period_days=30,
+        )
+    )
+    status_db.add(
+        UserTrafficStatProtocol(
+            node_id=1,
+            common_name="alice",
+            protocol_type="openvpn",
+            total_received=0,
+            total_sent=0,
+        )
+    )
+    status_db.add(
+        UserTrafficStatProtocol(
+            node_id=1,
+            common_name="alice",
+            protocol_type="wireguard",
+            total_received=0,
+            total_sent=0,
+        )
+    )
+    period_start, _ = get_traffic_limit_period_bounds(30)
+    start_naive = (
+        period_start.replace(tzinfo=None) if period_start.tzinfo else period_start
+    )
+    status_db.add_all(
+        [
+            UserTrafficSample(
+                node_id=1,
+                common_name="alice",
+                protocol_type="openvpn",
+                delta_received=60 * gib,
+                created_at=start_naive + timedelta(hours=1),
+            ),
+            UserTrafficSample(
+                node_id=1,
+                common_name="alice",
+                protocol_type="wireguard",
+                delta_received=20 * gib,
+                created_at=start_naive + timedelta(hours=1),
+            ),
+        ]
+    )
+    status_db.commit()
+    configs = [_status_config(VpnType.openvpn), _status_config(VpnType.wireguard)]
+
+    status = portal.build_portal_status(
+        status_db, node_id=1, client_name="Alice", configs=configs
+    )
+
+    assert status["status"] == "active"
+    assert status["traffic_used_bytes"] == 60 * gib
+    assert status["traffic_limit_bytes"] == 100 * gib
+
+    status_db.add(
+        UserTrafficSample(
+            node_id=1,
+            common_name="alice",
+            protocol_type="wireguard",
+            delta_received=30 * gib,
+            created_at=start_naive + timedelta(hours=2),
+        )
+    )
+    status_db.commit()
+
+    blocked = portal.build_portal_status(
+        status_db, node_id=1, client_name="Alice", configs=configs
+    )
+    assert blocked["status"] == "blocked"
+    assert blocked["traffic_used_bytes"] == 50 * gib
+    assert blocked["traffic_limit_bytes"] == 50 * gib
+
+
+def test_traffic_by_protocol_matches_client_name_case_insensitively(status_db):
+    from app.models import OpenVpnAccessPolicy, UserTrafficStatProtocol
+
+    status_db.add(OpenVpnAccessPolicy(node_id=1, client_name="Alice"))
+    status_db.add(
+        UserTrafficStatProtocol(
+            node_id=1,
+            common_name="alice",
+            protocol_type="openvpn",
+            total_received=1024,
+            total_sent=2048,
+        )
+    )
+    status_db.commit()
+
+    status = portal.build_portal_status(
+        status_db,
+        node_id=1,
+        client_name="Alice",
+        configs=[_status_config(VpnType.openvpn)],
+    )
+    assert status["traffic_used_bytes"] == 3072
+
+
+def test_public_portal_redeem_sanitizes_reconcile_warnings(public_client):
+    token_row = ClientPortalToken(id=1, token="tok", node_id=1, client_name="alice", revoked_at=None)
+    raw_warning = "reconcile: 1 сбой(ев), первый bob@7: node down"
+    with (
+        patch("app.routers.public_portal.get_feature_service") as feats,
+        patch("app.routers.public_portal.assert_portal_host"),
+        patch("app.routers.public_portal.ip_restriction_service") as ip_svc,
+        patch("app.routers.public_portal.public_download_rate_limit_service"),
+        patch("app.routers.public_portal.get_valid_portal_token", return_value=token_row),
+        patch(
+            "app.routers.public_portal.redeem_public_portal_code",
+            return_value={
+                "grant_days": 7,
+                "protocols_applied": ["openvpn"],
+                "access_until_by_protocol": {"openvpn": None},
+                "access_until": None,
+                "warnings": [raw_warning],
+            },
+        ),
+        patch("app.routers.public_portal.log_action") as log_action,
+        patch("app.routers.public_portal.settings") as settings_mock,
+    ):
+        settings_mock.audit_log_enabled = True
+        feats.return_value.is_enabled.side_effect = lambda key: True
+        ip_svc.get_client_ip.return_value = "198.51.100.1"
+        resp = public_client.post(
+            "/api/public/portal/tok/redeem",
+            json={"code": "ABCD-EFGH-IJKL"},
+            headers={"Host": "sub.example.com"},
+        )
+
+    assert resp.status_code == 200
+    assert len(resp.json()["warnings"]) == 1
+    assert "bob" not in resp.text
+    assert "node down" not in resp.text
+    warning_calls = [
+        call for call in log_action.call_args_list
+        if call.kwargs.get("action") == "portal_unlock_redeem_warning"
+    ]
+    assert len(warning_calls) == 1
+    details = warning_calls[0].kwargs["details"]
+    assert "warnings=1" in details
+    assert "protocols=openvpn" in details
+    assert "bob" not in details
+    assert "node down" not in details
+
+
+def test_redeem_public_portal_code_sanitizes_raw_warnings():
+    token_row = ClientPortalToken(id=1, token="tok", node_id=1, client_name="alice", revoked_at=None)
+    resolution = portal.PortalTokenResolution(kind="client", client_row=token_row)
+    raw_warning = "Не удалось применить политику доступа на узле (openvpn): bob@7 node down"
+    with (
+        patch(
+            "app.services.unlock_codes.redeem_unlock_code",
+            return_value={
+                "grant_days": 7,
+                "protocols_applied": ["openvpn"],
+                "access_until_by_protocol": {"openvpn": None},
+                "warnings": [raw_warning],
+            },
+        ),
+        patch("app.services.access_until.effective_access_until_for_client", return_value=None),
+    ):
+        result = portal.redeem_public_portal_code(
+            MagicMock(),
+            resolution,
+            code="ABCD-EFGH-IJKL",
+        )
+
+    assert len(result["warnings"]) == 1
+    assert "bob" not in " ".join(result["warnings"])
+    assert "node down" not in " ".join(result["warnings"])

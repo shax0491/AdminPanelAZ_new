@@ -1,8 +1,8 @@
-"""A newer panel commit must produce one bell notification per release."""
+"""Panel update bell notifier: feature gate, bell-before-marker and background gate."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import asyncio
 
 import pytest
 from sqlalchemy import create_engine
@@ -10,18 +10,17 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base
-from app.models import AdminPanelNotification
 from app.services import panel_update_notifier as notifier
-
-SHA = "a" * 40
+from app.services.app_setting_store import _get_setting
 
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
     Base.metadata.create_all(engine)
-    make = sessionmaker(bind=engine)
-    session = make()
+    session = sessionmaker(bind=engine)()
     try:
         yield session
     finally:
@@ -29,45 +28,72 @@ def db():
         engine.dispose()
 
 
-def _patch_git(monkeypatch, *, ahead: int = 3, ref: str | None = "origin/release/2.26.6", sha: str = SHA):
-    monkeypatch.setattr(notifier, "resolve_repo_root", lambda *_a, **_k: Path("/repo"))
-    monkeypatch.setattr(notifier, "fetch_remote", lambda *_a, **_k: True)
-    monkeypatch.setattr(notifier, "resolve_update_ref", lambda _root: (ref, None if ref else "нет"))
-    monkeypatch.setattr(notifier, "ahead_count", lambda _root, _ref: ahead)
+def _enable(monkeypatch, enabled: bool = True) -> None:
+    monkeypatch.setattr(
+        notifier,
+        "get_feature_service",
+        lambda: type("_Service", (), {"is_enabled": lambda self, _key: enabled})(),
+    )
+
+
+def _git_stubs(monkeypatch, sha: str = "a" * 40) -> None:
+    monkeypatch.setattr(notifier, "resolve_repo_root", lambda: notifier.Path("/tmp/repo"))
+    monkeypatch.setattr(notifier, "fetch_remote", lambda _root: True)
+    monkeypatch.setattr(notifier, "resolve_update_ref", lambda _root: ("origin/main", None))
+    monkeypatch.setattr(notifier, "ahead_count", lambda _root, _ref: 2)
     monkeypatch.setattr(notifier, "rev_parse", lambda _root, _ref: sha)
 
 
-def test_new_commit_writes_one_readable_notification(db, monkeypatch):
-    _patch_git(monkeypatch)
+def test_system_updates_disabled_skips_fetch(db, monkeypatch):
+    _enable(monkeypatch, False)
+    fetched: list[object] = []
+    monkeypatch.setattr(notifier, "fetch_remote", lambda root: fetched.append(root))
 
+    result = notifier.check_panel_update(db, repo_root=notifier.Path("/tmp/repo"))
+
+    assert result is None
+    assert fetched == []
+
+
+def test_bell_write_failure_does_not_mark_sha_and_retries(db, monkeypatch):
+    _enable(monkeypatch, True)
+    _git_stubs(monkeypatch)
+    monkeypatch.setattr(notifier, "write_admin_panel_notification", lambda *_a, **_k: None)
+
+    assert notifier.check_panel_update(db) is None
+    assert _get_setting(db, notifier.NOTIFIED_REF_SETTING, "") == ""
+
+    monkeypatch.setattr(
+        notifier,
+        "write_admin_panel_notification",
+        lambda *_a, **_k: type("_Row", (), {"id": 1})(),
+    )
     result = notifier.check_panel_update(db)
 
-    assert result is not None and result["ahead"] == 3
-    row = db.query(AdminPanelNotification).one()
-    assert row.title == "Вышло обновление панели"
-    assert row.category == "services"
-    assert "3" in row.message
-    assert SHA[:8] in row.message
-    assert "origin/release/2.26.6" in row.message
+    assert result is not None
+    assert result["sha"] == "a" * 40
+    assert _get_setting(db, notifier.NOTIFIED_REF_SETTING, "") == "a" * 40
 
 
-def test_same_commit_is_not_notified_twice(db, monkeypatch):
-    _patch_git(monkeypatch)
+def test_loop_runs_check_through_background_gate(monkeypatch):
+    _enable(monkeypatch, True)
+    calls: list[str] = []
 
-    assert notifier.check_panel_update(db) is not None
-    assert notifier.check_panel_update(db) is None
-    assert db.query(AdminPanelNotification).count() == 1
+    async def fake_step(fn):
+        calls.append(getattr(fn, "__name__", str(fn)))
+        return None
 
+    sleeps: list[float] = []
 
-def test_up_to_date_repo_stays_silent(db, monkeypatch):
-    _patch_git(monkeypatch, ahead=0)
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= 2:
+            raise asyncio.CancelledError
 
-    assert notifier.check_panel_update(db) is None
-    assert db.query(AdminPanelNotification).count() == 0
+    monkeypatch.setattr(notifier, "run_long_background_step", fake_step)
+    monkeypatch.setattr(notifier.asyncio, "sleep", fake_sleep)
 
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(notifier.run_panel_update_check_loop())
 
-def test_missing_upstream_stays_silent(db, monkeypatch):
-    _patch_git(monkeypatch, ref=None)
-
-    assert notifier.check_panel_update(db) is None
-    assert db.query(AdminPanelNotification).count() == 0
+    assert calls == ["_check_once"]

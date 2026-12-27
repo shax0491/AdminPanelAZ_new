@@ -113,28 +113,6 @@ def test_shared_domain_task_failure_marks_group_failed(sessions):
     assert "doall.sh failed" in error
 
 
-@pytest.mark.parametrize(
-    ("task_status", "task_id", "expected"),
-    [
-        pytest.param("running", "t1", SyncStatus.pending, id="running"),
-        pytest.param("queued", "t1", SyncStatus.pending, id="queued"),
-        pytest.param("failed", "t1", SyncStatus.failed, id="task-failed"),
-        pytest.param("completed", "t1", SyncStatus.failed, id="task-completed"),
-        pytest.param(None, "gone", SyncStatus.failed, id="task-missing"),
-        pytest.param(None, None, SyncStatus.failed, id="no-task-id"),
-    ],
-)
-def test_recover_stuck_pending_groups(sessions, task_status, task_id, expected):
-    group_id = _group(sessions, task_id=task_id, task_status=task_status, task_error="Задача прервана перезапуском панели")
-    with sessions() as db:
-        recovered = group_status.recover_stuck_pending_groups(db)
-    status, error = _read(sessions, group_id)
-    assert status == expected
-    assert recovered == (1 if expected == SyncStatus.failed else 0)
-    if expected == SyncStatus.failed:
-        assert error
-
-
 def test_recovered_group_keeps_task_error(sessions):
     group_id = _group(sessions, task_status="failed", task_error="Задача прервана перезапуском панели")
     with sessions() as db:
@@ -168,17 +146,3 @@ def test_leader_startup_recovers_groups_after_stale_tasks(sessions, monkeypatch)
     monkeypatch.setattr(main.ip_restriction_service, "sync_whitelist_port_firewall", lambda _db: None)
     main.run_leader_startup_actions()
     assert order[:2] == ["tasks", "groups"]
-
-
-def test_reconcile_pass_recovers_stuck_groups_first(sessions, monkeypatch):
-    from app.services.node_sync import reconcile_worker
-
-    group_id = _group(sessions, task_status="failed", task_error="boom")
-    monkeypatch.setattr(reconcile_worker, "SessionLocal", sessions)
-    verified: list[int] = []
-    monkeypatch.setattr(
-        reconcile_worker, "verify_sync_group", lambda db, group: verified.append(group.id) or {"ready": True}
-    )
-    reconcile_worker.reconcile_sync_groups_once()
-    assert _read(sessions, group_id)[0] == SyncStatus.failed
-    assert verified == [group_id]

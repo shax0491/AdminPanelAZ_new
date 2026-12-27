@@ -1,260 +1,158 @@
-"""Short-lived state shared by uvicorn workers: bot dialogs and Telegram OIDC login state."""
+"""Shared state across workers: atomic login counters, bounded cleanup, captcha, WebAuthn and lockout."""
 
 from __future__ import annotations
 
-import subprocess
-import sys
-import textwrap
 import threading
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
-import pytest
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+from app.database import Base
 from app.models import SharedState
+from app.services import ip_restriction as ip_restriction_module
 from app.services import shared_state
-from app.services.shared_state import clear_states, delete_state, get_state, pop_state, put_state
-
-TTL = timedelta(minutes=5)
-
-
-def _factory(db_file):
-    engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False, "timeout": 30})
-    SharedState.__table__.create(engine, checkfirst=True)
-    return sessionmaker(bind=engine, autoflush=False)
+from app.services import webauthn_service
+from app.services.captcha import CaptchaService
+from app.services.ip_restriction import IpRestrictionService, rate_limit_ip_key
 
 
-@pytest.fixture(params=["memory", "db"])
-def backend(request, tmp_path):
-    shared_state.configure_shared_state(_factory(tmp_path / "panel.db") if request.param == "db" else None)
-    yield request.param
-    shared_state.configure_shared_state(None)
+def _memory_factory():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    return engine, sessionmaker(bind=engine)
 
 
-@pytest.fixture
-def db_backend(tmp_path):
-    db_file = tmp_path / "panel.db"
-    shared_state.configure_shared_state(_factory(db_file))
-    yield db_file
-    shared_state.configure_shared_state(None)
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    now = [datetime(2026, 9, 26, 12, 0, 0)]
-    monkeypatch.setattr(shared_state, "_now", lambda: now[0])
-    return now
-
-
-def test_put_get_overwrite_delete(backend):
-    assert get_state("ns", "k") is None
-    put_state("ns", "k", {"a": 1}, ttl=TTL)
-    assert get_state("ns", "k") == {"a": 1}
-    put_state("ns", "k", {"a": 2}, ttl=TTL)
-    assert get_state("ns", "k") == {"a": 2}
-    assert get_state("other", "k") is None
-    delete_state("ns", "k")
-    assert get_state("ns", "k") is None
-    delete_state("ns", "k")
-
-
-def test_keys_are_independent(backend):
-    put_state("ns", "k1", {"v": 1}, ttl=TTL)
-    put_state("ns", "k2", {"v": 2}, ttl=TTL)
-    assert get_state("ns", "k1") == {"v": 1}
-    assert get_state("ns", "k2") == {"v": 2}
-    delete_state("ns", "k1")
-    assert get_state("ns", "k1") is None
-    assert get_state("ns", "k2") == {"v": 2}
-
-
-def test_put_again_extends_ttl(backend, clock):
-    put_state("ns", "k", {"v": 1}, ttl=TTL)
-    clock[0] += TTL - timedelta(seconds=1)
-    put_state("ns", "k", {"v": 2}, ttl=TTL)
-    clock[0] += timedelta(seconds=2)
-    assert get_state("ns", "k") == {"v": 2}
-
-
-def test_pop_returns_value_once(backend):
-    put_state("ns", "k", {"v": "x"}, ttl=TTL)
-    assert pop_state("ns", "k") == {"v": "x"}
-    assert pop_state("ns", "k") is None
-    assert get_state("ns", "k") is None
-
-
-def test_expired_state_is_gone(backend, clock):
-    put_state("ns", "k", {"v": 1}, ttl=TTL)
-    clock[0] += TTL - timedelta(seconds=1)
-    assert get_state("ns", "k") == {"v": 1}
-    clock[0] += timedelta(seconds=1)
-    assert get_state("ns", "k") is None
-    assert pop_state("ns", "k") is None
-
-
-def test_clear_states_only_touches_one_namespace(backend):
-    put_state("a", "1", {}, ttl=TTL)
-    put_state("a", "2", {}, ttl=TTL)
-    put_state("b", "1", {"keep": True}, ttl=TTL)
-    clear_states("a")
-    assert get_state("a", "1") is None
-    assert get_state("a", "2") is None
-    assert get_state("b", "1") == {"keep": True}
-
-
-def test_db_state_is_visible_to_another_worker(db_backend):
-    put_state("ns", "k", {"v": 1}, ttl=TTL)
-    other_worker = _factory(db_backend)
-    shared_state.configure_shared_state(other_worker)
-    assert get_state("ns", "k") == {"v": 1}
-
-
-def test_db_state_written_by_another_process(db_backend):
-    code = textwrap.dedent(
-        f"""
-        from datetime import timedelta
-        from sqlalchemy import create_engine
-        from sqlalchemy.orm import sessionmaker
-        from app.services import shared_state
-        engine = create_engine("sqlite:///{db_backend}")
-        shared_state.configure_shared_state(sessionmaker(bind=engine))
-        shared_state.put_state("ns", "k", {{"from": "child"}}, ttl=timedelta(minutes=5))
-        """
+def _file_factory(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'shared_state.db'}",
+        connect_args={"check_same_thread": False, "timeout": 30},
     )
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
-    assert pop_state("ns", "k") == {"from": "child"}
+    Base.metadata.create_all(engine)
+    return engine, sessionmaker(bind=engine)
 
 
-def test_db_expired_rows_are_purged_on_put(db_backend, clock):
-    put_state("ns", "old", {}, ttl=TTL)
-    put_state("other", "old", {}, ttl=TTL)
-    clock[0] += TTL
-    put_state("ns", "new", {}, ttl=TTL)
-    with shared_state._session_factory() as db:
-        keys = db.execute(select(SharedState.namespace, SharedState.key)).all()
-    assert sorted(keys) == [("ns", "new"), ("other", "old")]
+def test_shared_login_attempt_increment_is_atomic_across_workers(tmp_path, monkeypatch):
+    engine, factory = _file_factory(tmp_path)
+    shared_state.configure_shared_state(factory)
+    ip = "203.0.113.10"
+    key = rate_limit_ip_key(ip)
+    barrier = threading.Barrier(2)
+    real_get_state = ip_restriction_module.get_state
+
+    def synchronized_get_state(namespace, state_key):
+        value = real_get_state(namespace, state_key)
+        if namespace == ip_restriction_module.LOGIN_ATTEMPTS_NAMESPACE and state_key == key:
+            try:
+                barrier.wait(timeout=2)
+            except threading.BrokenBarrierError:
+                pass
+        return value
+
+    monkeypatch.setattr(ip_restriction_module, "get_state", synchronized_get_state)
+    service = IpRestrictionService()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: service.record_login_attempt(ip, False), range(2)))
+
+        entry = shared_state.get_state(ip_restriction_module.LOGIN_ATTEMPTS_NAMESPACE, key)
+        assert entry is not None
+        assert int(entry.get("count") or 0) == 2
+    finally:
+        shared_state.configure_shared_state(None)
+        engine.dispose()
 
 
-def test_db_put_overwrites_one_row(db_backend):
-    for i in range(3):
-        put_state("ns", "k", {"i": i}, ttl=TTL)
-    with shared_state._session_factory() as db:
-        assert db.scalar(select(func.count()).select_from(SharedState)) == 1
-
-
-def test_db_concurrent_pops_have_one_winner(db_backend):
-    put_state("ns", "k", {"v": 1}, ttl=TTL)
-    factories = [_factory(db_backend) for _ in range(8)]
-    barrier = threading.Barrier(len(factories))
-    results: list[object] = []
-
-    def worker(factory):
-        barrier.wait()
+def test_put_state_cleanup_is_bounded_and_namespace_scoped():
+    engine, factory = _memory_factory()
+    shared_state.configure_shared_state(factory)
+    now = shared_state._now()
+    total_expired = 150
+    try:
         with factory() as db:
-            results.append(shared_state._db_pop(db, "ns", "k"))
+            for index in range(total_expired):
+                db.add(
+                    SharedState(
+                        namespace="captcha",
+                        key=f"old-{index}",
+                        payload='{"text": "X"}',
+                        expires_at=now - timedelta(seconds=1),
+                    )
+                )
+            db.add(SharedState(namespace="other", key="old", payload="{}", expires_at=now - timedelta(seconds=1)))
+            db.add(
+                SharedState(
+                    namespace="captcha",
+                    key="live",
+                    payload='{"text": "L"}',
+                    expires_at=now + timedelta(seconds=60),
+                )
+            )
+            db.commit()
 
-    threads = [threading.Thread(target=worker, args=(f,)) for f in factories]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(30)
-    assert sorted(results, key=repr) == [None] * 7 + [{"v": 1}]
+        shared_state.put_state("captcha", "fresh", {"text": "F"}, ttl=timedelta(seconds=300))
 
-
-def test_settings_dialog_continues_in_another_worker(db_backend):
-    from app.services.telegram_bot_handlers import settings_fsm
-
-    settings_fsm.set_pending("42", "sec_tmp_ip")
-    shared_state.configure_shared_state(_factory(db_backend))
-    pending = settings_fsm.get_pending("42")
-    assert (pending.field, pending.value) == ("sec_tmp_ip", "")
-    settings_fsm.set_pending_value("42", "10.0.0.1")
-    shared_state.configure_shared_state(_factory(db_backend))
-    assert settings_fsm.get_pending("42").value == "10.0.0.1"
-    settings_fsm.clear_pending("42")
-    assert settings_fsm.get_pending("42") is None
-
-
-def test_settings_dialog_value_ignored_without_pending(db_backend):
-    from app.services.telegram_bot_handlers import settings_fsm
-
-    settings_fsm.set_pending_value("42", "10.0.0.1")
-    assert settings_fsm.get_pending("42") is None
-
-
-def test_unlock_code_dialog_continues_in_another_worker(db_backend):
-    from app.services.telegram_bot_handlers import unlock_codes_fsm
-
-    unlock_codes_fsm.set_pending("7", step="mode", grant_days=30, protocols=("openvpn", "wireguard"))
-    shared_state.configure_shared_state(_factory(db_backend))
-    pending = unlock_codes_fsm.get_pending("7")
-    assert (pending.step, pending.grant_days, pending.protocols) == ("mode", 30, ("openvpn", "wireguard"))
-    unlock_codes_fsm.clear_pending("7")
-    assert unlock_codes_fsm.get_pending("7") is None
+        with factory() as db:
+            expired_captcha = (
+                db.query(SharedState)
+                .filter(SharedState.namespace == "captcha", SharedState.expires_at <= now)
+                .count()
+            )
+            assert expired_captcha == total_expired - shared_state._STATE_CLEANUP_BATCH
+            assert db.query(SharedState).filter_by(namespace="other", key="old").count() == 1
+            assert db.query(SharedState).filter_by(namespace="captcha", key="live").count() == 1
+            assert db.query(SharedState).filter_by(namespace="captcha", key="fresh").count() == 1
+    finally:
+        shared_state.configure_shared_state(None)
+        engine.dispose()
 
 
-def test_dialogs_expire(db_backend, clock):
-    from app.services.telegram_bot_handlers import settings_fsm, unlock_codes_fsm
-
-    settings_fsm.set_pending("1", "token")
-    unlock_codes_fsm.set_pending("1", step="grant_days")
-    clock[0] += settings_fsm.PENDING_TTL
-    assert settings_fsm.get_pending("1") is None
-    clock[0] += unlock_codes_fsm.PENDING_TTL - settings_fsm.PENDING_TTL
-    assert unlock_codes_fsm.get_pending("1") is None
-
-
-def test_clear_all_resets_dialogs(db_backend):
-    from app.services.telegram_bot_handlers import settings_fsm, unlock_codes_fsm
-
-    settings_fsm.set_pending("1", "token")
-    unlock_codes_fsm.set_pending("1", step="grant_days")
-    settings_fsm.clear_all()
-    unlock_codes_fsm.clear_all()
-    assert settings_fsm.get_pending("1") is None
-    assert unlock_codes_fsm.get_pending("1") is None
+def test_captcha_store_is_shared_across_workers(monkeypatch):
+    engine, factory = _memory_factory()
+    shared_state.configure_shared_state(factory)
+    try:
+        service = CaptchaService()
+        monkeypatch.setattr(service, "generate_text", lambda: "ABCDEF")
+        captcha_id, _image = service.create_captcha()
+        with factory() as db:
+            assert db.query(SharedState).filter(SharedState.namespace == "captcha").count() == 1
+        assert CaptchaService().verify(captcha_id, "abcdef") is True
+        assert CaptchaService().verify(captcha_id, "abcdef") is False
+    finally:
+        shared_state.configure_shared_state(None)
+        engine.dispose()
 
 
-def test_oidc_login_state_is_shared_and_single_use(db_backend, clock):
-    from app.services import telegram_oidc
+def test_webauthn_challenge_store_is_shared_across_workers():
+    engine, factory = _memory_factory()
+    shared_state.configure_shared_state(factory)
+    try:
+        webauthn_service._store_challenge("key-1", challenge=b"\x01\x02", purpose="register", user_id=7)
+        with factory() as db:
+            assert db.query(SharedState).count() == 1
+        assert webauthn_service.has_registration_challenge("key-1", user_id=7) is True
+        assert webauthn_service._pop_challenge("key-1", purpose="register", user_id=7) == b"\x01\x02"
+        with factory() as db:
+            assert db.query(SharedState).count() == 0
+    finally:
+        shared_state.configure_shared_state(None)
+        engine.dispose()
 
-    telegram_oidc.save_oidc_state("st", code_verifier="cv", redirect_uri="https://panel/cb")
-    shared_state.configure_shared_state(_factory(db_backend))
-    stored = telegram_oidc.pop_oidc_state("st")
-    assert stored["code_verifier"] == "cv"
-    assert stored["redirect_uri"] == "https://panel/cb"
-    assert telegram_oidc.pop_oidc_state("st") is None
 
-    telegram_oidc.save_oidc_state("late", code_verifier="cv", redirect_uri="https://panel/cb")
-    clock[0] += timedelta(seconds=telegram_oidc.OIDC_STATE_TTL)
-    assert telegram_oidc.pop_oidc_state("late") is None
-
-
-def test_lifespan_uses_panel_db_and_returns_to_memory_on_shutdown(tmp_path, monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-
-    from app import main
-
-    panel_sessions = object()
-    seen: list[object] = []
-    monkeypatch.setattr(
-        main,
-        "settings",
-        SimpleNamespace(database_url=f"sqlite:///{tmp_path / 'adminpanel.db'}", backup_root=tmp_path / "backups"),
-    )
-    monkeypatch.setattr(main, "SessionLocal", panel_sessions)
-    monkeypatch.setattr(main, "seed_database", lambda: None)
-    monkeypatch.setattr(main, "restrict_sensitive_file_permissions", lambda _paths: None)
-    monkeypatch.setattr(main, "spawn_background_tasks", lambda **_kw: {})
-    monkeypatch.setattr(main, "run_leader_startup_actions", lambda: None)
-    monkeypatch.setattr(main, "should_start_resource_monitor", lambda: False)
-
-    async def scenario():
-        async with main.lifespan(main.app):
-            seen.append(shared_state._session_factory)
-
-    asyncio.run(scenario())
-    assert seen == [panel_sessions]
-    assert shared_state._session_factory is None
+def test_login_attempt_threshold_is_shared_across_workers():
+    engine, factory = _memory_factory()
+    shared_state.configure_shared_state(factory)
+    try:
+        ip_restriction_module.LOGIN_ATTEMPTS.clear()
+        service = IpRestrictionService()
+        for suffix in ("1", "2", "3"):
+            service.record_login_attempt(f"2001:db8:dead::{suffix}", False)
+        with factory() as db:
+            assert db.query(SharedState).count() >= 1
+        ip_restriction_module.LOGIN_ATTEMPTS.clear()
+        assert service.login_needs_captcha("2001:db8:dead::4") is True
+    finally:
+        shared_state.configure_shared_state(None)
+        engine.dispose()

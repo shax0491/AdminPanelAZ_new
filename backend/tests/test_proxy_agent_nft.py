@@ -73,6 +73,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(nft_dest, "NFT_CONF", conf)
     monkeypatch.setenv("PROXY_AGENT_ONLY_DEST", DE4)
+    monkeypatch.setattr(agent.shutil, "which", lambda name: f"/usr/sbin/{name}")
     return state
 
 

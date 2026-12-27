@@ -49,7 +49,7 @@ def test_collect_samples_counts_online_awg3_peers(monkeypatch):
     monkeypatch.setattr(ch, "fetch_awg3_peers_for_adapter", lambda _a: [fresh, stale])
     persisted = {}
 
-    def fake_persist(db, node_id, *, openvpn_count, wireguard_count, amneziawg2_count=0, amneziawg3_count=0, commit=True):
+    def fake_persist(db, node_id, *, openvpn_count, wireguard_count, amneziawg2_count=0, amneziawg3_count=0, commit=True, **_kwargs):
         persisted.update(amneziawg3_count=amneziawg3_count, commit=commit)
         return MagicMock()
 

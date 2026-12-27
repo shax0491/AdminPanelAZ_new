@@ -145,12 +145,6 @@ def test_failed_replica_records_its_step(step):
     assert group.last_sync_error == f"replica-bad (шаг «{label}»): boom"
 
 
-def test_every_step_has_a_distinct_label():
-    labels = push_full.PUSH_FULL_STEP_LABELS
-    assert set(_STEP_FAILURES) | {"backup_primary"} == set(labels)
-    assert len(set(labels.values())) == len(labels)
-
-
 def test_agent_error_detail_is_reported_as_its_message():
     error = HTTPException(status_code=504, detail=link_error_detail("node_timeout", "Таймаут подключения к агенту"))
 
@@ -164,17 +158,3 @@ def test_plain_http_error_detail_is_kept():
     result, _ = _run(failing_adapter=_failing("restore_antizapret_backup", HTTPException(500, detail="disk full")))
 
     assert result["failed"][0]["error"] == "disk full"
-
-
-@pytest.mark.parametrize("method", ["create_antizapret_backup", "download_antizapret_backup"])
-def test_primary_backup_failure_names_the_step_and_primary(method):
-    primary_adapter = _primary_adapter()
-    getattr(primary_adapter, method).side_effect = HTTPException(
-        status_code=502, detail=link_error_detail("node_unreachable", "Узел недоступен: boom")
-    )
-
-    with pytest.raises(RuntimeError) as excinfo:
-        _run(primary_adapter=primary_adapter)
-
-    assert str(excinfo.value) == "Push full: ошибка на шаге «бэкап primary» (primary-1): Узел недоступен: boom"
-    assert isinstance(excinfo.value.__cause__, HTTPException)

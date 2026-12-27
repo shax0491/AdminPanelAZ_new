@@ -104,14 +104,15 @@ def test_startup_migrates_proxy_unit_holding_api_key(tmp_path: Path, monkeypatch
 def test_agents_migrate_units_on_startup(monkeypatch):
     import asyncio
     import importlib
+    import secrets
 
     calls: list[dict] = []
     monkeypatch.setattr(
         "app.services.systemd_refresh.migrate_stale_systemd_units_on_startup",
         lambda repo_root, **kwargs: calls.append(kwargs),
     )
-    monkeypatch.setenv("NODE_AGENT_API_KEY", "a" * 40)
-    monkeypatch.setenv("PROXY_AGENT_API_KEY", "b" * 40)
+    monkeypatch.setenv("NODE_AGENT_API_KEY", secrets.token_hex(32))
+    monkeypatch.setenv("PROXY_AGENT_API_KEY", secrets.token_hex(32))
     for module in ("node_agent.main", "proxy_agent.main"):
         agent = importlib.import_module(module)
 

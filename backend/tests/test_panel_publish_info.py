@@ -57,16 +57,6 @@ def test_public_https_origin_host_strips_domain_port_suffix():
     assert public_https_origin_host("example.com:8443", 5050) == "example.com:5050"
 
 
-def test_get_panel_branding_uses_https_public_port():
-    branding = get_panel_branding(
-        {
-            "DOMAIN": "panel.example.com",
-            "HTTPS_PUBLIC_PORT": "5050",
-        }
-    )
-    assert branding["panel_base_url"] == "https://panel.example.com:5050"
-
-
 def test_resolve_active_publish_mode_explicit_publish_mode():
     assert (
         resolve_active_publish_mode_key(

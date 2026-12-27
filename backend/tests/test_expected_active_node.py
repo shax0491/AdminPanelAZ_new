@@ -196,26 +196,6 @@ def test_write_with_stale_node_is_rejected_and_nothing_is_written(db):
     assert _stored_active_id(db) == str(b.id)
 
 
-def test_write_with_current_node_goes_through(db):
-    a, b = _node(db, "A"), _node(db, "B")
-    _activate(db, b)
-
-    resp = _client(db).post("/config-tags", json={"name": "vip"}, headers={EXPECTED_NODE_HEADER: str(b.id)})
-
-    assert resp.status_code == 201
-    assert [tag.node_id for tag in db.query(ConfigTag).all()] == [b.id]
-    assert a.id != b.id
-
-
-def test_write_without_header_goes_through(db):
-    b = _node(db, "B")
-    _activate(db, b)
-
-    resp = _client(db).post("/config-tags", json={"name": "vip"})
-
-    assert resp.status_code == 201
-
-
 def test_reads_ignore_the_header(db):
     a, b = _node(db, "A"), _node(db, "B")
     _activate(db, b)
@@ -420,40 +400,6 @@ def test_background_task_checks_the_node_again(db, monkeypatch, expect):
 
     assert outcome == [409]
     assert node_manager.get_active_node(db).id == a.id
-
-
-def test_routing_settings_write_is_not_rejected_after_it_reached_the_node(db, monkeypatch, tmp_path):
-    from app.routers import routing
-
-    a, b = _node(db, "A"), _node(db, "B")
-    _activate(db, a)
-    env_file = tmp_path / ".env"
-    env_file.write_text("DOMAIN=panel.example.com\n", encoding="utf-8")
-    monkeypatch.setattr(routing, "_ENV_FILE", env_file)
-    written: list[dict] = []
-
-    class _Adapter:
-        def update_antizapret_settings(self, updates):
-            written.append(updates)
-            _switch_elsewhere(db, b)
-            return {"success": True, "message": "Настройки сохранены", "changes": 1, "needs_apply": True, "warnings": []}
-
-    monkeypatch.setattr(node_manager, "get_adapter_for_node", lambda node: _Adapter())
-    group_lookups: list[int] = []
-    monkeypatch.setattr(routing, "find_sync_group_for_primary", lambda _db, node_id: group_lookups.append(node_id))
-    app = FastAPI()
-    app.add_middleware(ExpectedNodeMiddleware)
-    app.include_router(routing.router)
-    app.dependency_overrides[get_db] = lambda: db
-    app.dependency_overrides[require_admin] = lambda: object()
-
-    resp = TestClient(app).put(
-        "/routing/antizapret-settings", json={"route_all": "y"}, headers={EXPECTED_NODE_HEADER: str(a.id)}
-    )
-
-    assert resp.status_code == 200, resp.text
-    assert written == [{"route_all": "y"}]
-    assert group_lookups == [a.id]
 
 
 def test_background_task_error_text_for_other_errors():

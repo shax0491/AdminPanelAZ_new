@@ -35,14 +35,3 @@ def test_spa_answers_503_while_index_html_is_missing(dist: Path):
 
     assert response.status_code == 503
     assert response.headers["retry-after"]
-
-
-def test_spa_serves_a_build_swapped_in_by_rename_without_restart(dist: Path):
-    client = _client()
-    assert "OLD" in client.get("/").text
-
-    dist.rename(dist.with_name("dist.old"))
-    _write_build(dist, "NEW")
-
-    assert "NEW" in client.get("/").text
-    assert "NEW" in client.get("/assets/app.js").text

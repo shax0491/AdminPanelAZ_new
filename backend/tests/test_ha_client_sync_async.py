@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base
-from app.models import Node, NodeStatus, User, UserRole, VpnType
+from app.models import Node, NodeStatus, User, UserRole, VpnConfig, VpnType
 from app.services import config_provisioning
 from app.services.node_sync import client_sync
 from app.services.openvpn_profile_repair import finalize_openvpn_profiles_after_add
@@ -198,7 +199,7 @@ def test_ha_group_lock_serializes_same_group(tmp_path, monkeypatch):
 
 def test_enqueue_create_uses_ha_group_subject_key(monkeypatch):
     group = SimpleNamespace(id=7, sync_mode="auto")
-    config = SimpleNamespace(id=11, client_name="c1")
+    config = SimpleNamespace(id=11, client_name="c1", vpn_type=VpnType.openvpn)
     captured: dict = {}
 
     def fake_enqueue(**kwargs):
@@ -471,3 +472,171 @@ def test_client_create_releases_write_lock_during_replica_network(tmp_path, monk
     t.join(timeout=5)
     s1.close()
     s2.close()
+
+
+def _group_with_replica(db, node, *, name="replica", host="127.0.0.2"):
+    import json
+
+    from app.models import Node, NodeStatus, NodeSyncGroup, SyncStatus
+
+    replica = Node(
+        name=name, host=host, port=9100, api_key_hash="", api_key_encrypted="",
+        status=NodeStatus.online, is_local=False, node_metadata="{}",
+    )
+    db.add(replica)
+    db.commit()
+    db.refresh(replica)
+    group = NodeSyncGroup(
+        name="g-" + name, shared_domain="vpn.example", primary_node_id=node.id,
+        replica_node_ids=json.dumps([replica.id]), sync_mode="auto",
+        sync_status=SyncStatus.synced,
+    )
+    db.add(group)
+    db.commit()
+    db.refresh(group)
+    return group, replica
+
+
+def test_delete_disk_sync_marks_group_failed_on_replica_error(db, node, monkeypatch):
+    """HA-17: удаление клиента мимо finalize оставляло sync_status устаревшим."""
+    from app.models import SyncStatus
+
+    group, _replica = _group_with_replica(db, node)
+    monkeypatch.setattr(client_sync, "get_adapter_for_node", lambda _n: MagicMock())
+    monkeypatch.setattr(
+        client_sync, "sync_vpn_crypto_from_primary", MagicMock(side_effect=RuntimeError("boom"))
+    )
+
+    result = client_sync._sync_delete_to_replicas_disk(
+        db, group, node_id=node.id, client_name="alice", vpn_type=VpnType.wireguard
+    )
+
+    assert result["errors"]
+    db.refresh(group)
+    assert group.sync_status == SyncStatus.failed
+    assert "boom" in (group.last_sync_error or "")
+
+
+def test_delete_disk_sync_reports_runtime_drift(db, node, monkeypatch):
+    from app.models import SyncStatus
+    from app.services.node_sync import replicate
+    from app.services.node_sync.vpn_state_sync import ReplicaRuntimeError
+
+    group, replica = _group_with_replica(db, node)
+    replica.openvpn_multihome = True
+    db.add(VpnConfig(node_id=replica.id, client_name="alice", vpn_type=VpnType.openvpn, owner_id=1))
+    db.commit()
+    monkeypatch.setattr(client_sync, "get_adapter_for_node", lambda _n: MagicMock())
+    crypto_sync = MagicMock(side_effect=ReplicaRuntimeError("runtime"))
+    monkeypatch.setattr(client_sync, "sync_vpn_crypto_from_primary", crypto_sync)
+    monkeypatch.setattr(client_sync, "forget_deleted_openvpn_client", MagicMock())
+    monkeypatch.setattr(replicate, "notify_replica_drift", MagicMock())
+
+    result = client_sync._sync_delete_to_replicas_disk(
+        db, group, node_id=node.id, client_name="alice", vpn_type=VpnType.openvpn
+    )
+
+    assert result["errors"] == []
+    assert result["drifts"]
+    # Файлы на реплике уже без клиента: его строка не должна пережить сбой службы.
+    assert db.query(VpnConfig).filter_by(node_id=replica.id).count() == 0
+    assert crypto_sync.call_args.kwargs["openvpn_multihome"] is True
+    db.refresh(group)
+    assert group.sync_status == SyncStatus.drift
+
+
+def test_domain_operation_does_not_touch_group_status(db, node):
+    """nodes-02-F10: policy_apply обслуживается policy_sync, а не реестром."""
+    from app.models import SyncStatus
+    from app.services.node_sync import replicate
+
+    group, _replica = _group_with_replica(db, node)
+
+    result = replicate.replicate_to_replicas(db, group, "policy_apply", {})
+
+    assert result.skipped is True
+    assert result.errors == []
+    db.refresh(group)
+    assert group.sync_status == SyncStatus.synced
+    assert group.last_sync_error is None
+
+
+def test_openvpn_disconnect_is_not_unknown_operation(db, node):
+    from app.models import SyncStatus
+    from app.services.node_sync import replicate
+
+    group, _replica = _group_with_replica(db, node)
+
+    result = replicate.replicate_to_replicas(db, group, "openvpn_disconnect", {"client_name": "alice"})
+
+    assert result.skipped is True
+    db.refresh(group)
+    assert group.sync_status == SyncStatus.synced
+
+
+def test_mass_operation_copies_the_state_once_per_replica(db, node, monkeypatch, tmp_path):
+    """Every client used to take its own background thread and a full copy to each replica."""
+    from app.models import NodeSyncGroup, SyncStatus
+    from app.services.node_sync import vpn_state_sync
+
+    replicas = []
+    for name in ("replica-1", "replica-2"):
+        replica = Node(name=name, host=name, port=9100, status=NodeStatus.online, node_metadata="{}")
+        db.add(replica)
+        replicas.append(replica)
+    db.commit()
+    group = NodeSyncGroup(
+        name="g",
+        shared_domain="vpn.example",
+        primary_node_id=node.id,
+        replica_node_ids=json.dumps([replica.id for replica in replicas]),
+        sync_mode="auto",
+        sync_status=SyncStatus.synced,
+    )
+    owner = User(username="mass-owner", password_hash="x", role=UserRole.user)
+    db.add_all([group, owner])
+    db.commit()
+    configs = [
+        VpnConfig(node_id=node.id, client_name=f"c{index}", vpn_type=VpnType.wireguard, owner_id=owner.id)
+        for index in range(4)
+    ]
+    db.add_all(configs)
+    db.commit()
+
+    tasks = []
+
+    def fake_enqueue(_type, task_callable, **_kwargs):
+        tasks.append(task_callable)
+        return SimpleNamespace(id=f"task-{len(tasks)}")
+
+    service = client_sync.background_task_service
+    monkeypatch.setattr(service, "enqueue_background_task", fake_enqueue)
+    monkeypatch.setattr(service, "get_task", lambda task_id: SimpleNamespace(id=task_id, status="queued"))
+    monkeypatch.setattr(service, "update_background_task", lambda *_a, **_k: None)
+    monkeypatch.setattr(client_sync, "HA_GROUP_LOCK_DIR", tmp_path)
+    monkeypatch.setattr(client_sync, "SessionLocal", sessionmaker(bind=db.get_bind()))
+    monkeypatch.setattr("app.services.node_sync.replicate.get_adapter_for_node", lambda _node: MagicMock())
+    replica_ids = [replica.id for replica in replicas]
+    copied = []
+    monkeypatch.setattr(
+        vpn_state_sync, "_copy_vpn_crypto", lambda *_a, replica_node, **_k: copied.append(replica_node.id)
+    )
+
+    for config in configs:
+        client_sync.enqueue_maybe_replicate_create(db, node_id=node.id, primary_config=config)
+    # Created and deleted while the batch was waiting: its row is already gone.
+    client_sync.enqueue_maybe_replicate_delete(db, node_id=node.id, primary_config=configs[0])
+    db.delete(configs[0])
+    db.commit()
+    assert len(tasks) == 1
+
+    monkeypatch.setattr(client_sync, "get_adapter_for_node", lambda _node: MagicMock())
+    assert tasks[0]() == {"ok": True, "op": "batch", "count": 4}
+
+    assert sorted(copied) == replica_ids
+    shadows = db.query(VpnConfig).filter(VpnConfig.ha_primary_config_id.isnot(None)).all()
+    assert sorted((row.node_id, row.client_name) for row in shadows) == [
+        (replica_id, f"c{index}") for replica_id in replica_ids for index in (1, 2, 3)
+    ]
+    client_sync.enqueue_maybe_replicate_create(db, node_id=node.id, primary_config=configs[1])
+    assert len(tasks) == 2

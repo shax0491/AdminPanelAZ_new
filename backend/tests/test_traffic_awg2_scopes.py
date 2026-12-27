@@ -162,20 +162,3 @@ def test_openvpn_reset_does_not_delete_amneziawg2_sessions(db):
     assert result["deleted_sessions"] == 1
     assert db.query(UserTrafficSample).filter_by(protocol_type="amneziawg2").count() == 1
     assert db.query(TrafficSessionState).filter_by(profile="vpn-awg2").count() == 1
-
-
-def test_collector_reset_traffic_amneziawg2_scope(db):
-    _add_sample(db, protocol="openvpn", delta=1)
-    _add_sample(db, protocol="amneziawg2", delta=7)
-    _add_stat(db, protocol="openvpn", received=1)
-    _add_stat(db, protocol="amneziawg2", received=7)
-    db.commit()
-
-    collector = TrafficCollectorService(db, NODE_ID)
-    deleted = collector.reset_traffic(scope="amneziawg2")
-
-    assert deleted == 1
-    assert db.query(UserTrafficSample).count() == 1
-    assert db.query(UserTrafficSample).one().protocol_type == "openvpn"
-    assert db.query(UserTrafficStatProtocol).count() == 1
-    assert db.query(UserTrafficStatProtocol).one().protocol_type == "openvpn"

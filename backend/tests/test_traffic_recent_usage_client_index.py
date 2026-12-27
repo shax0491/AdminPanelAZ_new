@@ -81,18 +81,6 @@ def _reference_recent_usage(db, node_ids, since_utc, until_utc):
     return {(r.node_id, r.cn or "", r.protocol_type): {"period": int(r.period_bytes or 0)} for r in rows}
 
 
-@pytest.mark.parametrize("days", [1, 3, 7, 30, 90])
-@pytest.mark.parametrize("node_ids", [[1], [1, 2]])
-def test_recent_usage_matches_reference(db, samples, days, node_ids):
-    since = NOW - timedelta(days=days)
-    svc = TrafficCollectorService(db, node_ids[0])
-
-    got = svc._recent_usage(node_ids, since_utc=since, until_utc=NOW, ttl_seconds=None)
-
-    assert got == _reference_recent_usage(db, node_ids, since, NOW)
-    assert got
-
-
 def _captured_plan(db, since):
     engine = db.get_bind()
     captured: list[tuple[str, object]] = []

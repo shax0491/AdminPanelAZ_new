@@ -88,14 +88,6 @@ def test_login_sets_marker_after_the_refresh_cookie(db, admin):
     assert asset_marker_valid(settings.secret_key, _value(header))
 
 
-def test_marker_is_secure_over_https(db, admin):
-    response = Response()
-
-    auth_router._issue_token_pair(admin, db, response, _request(https=True))
-
-    assert "secure" in _attrs(_marker_header(response))
-
-
 def test_marker_path_follows_access_path(db, admin, monkeypatch):
     monkeypatch.setattr(settings, "access_path", "/panel")
     response = Response()

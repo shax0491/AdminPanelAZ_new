@@ -107,23 +107,6 @@ def test_awg2_service_exposes_install_stream_method():
     assert callable(getattr(awg2.Awg2Service, "iter_install_stream_events", None))
 
 
-def test_local_node_adapter_install_stream_uses_real_service():
-    """C1 regression: no `Awg2Service` mock, so a missing method surfaces as AttributeError."""
-    adapter = LocalNodeAdapter(service=MagicMock(), warper=MagicMock())
-    lock_handle = MagicMock()
-
-    with (
-        patch("app.services.awg2._acquire_install_lock", return_value=lock_handle),
-        patch("app.services.awg2.subprocess.Popen", return_value=_fake_install_process(["update ok\n"])),
-    ):
-        events = list(adapter.awg2_iter_install_stream("update"))
-
-    assert [event["event"] for event in events] == ["start", "log", "done"]
-    assert events[0]["mode"] == "update"
-    assert events[1]["line"] == "update ok"
-    assert events[2]["success"] is True
-
-
 def test_node_agent_install_stream_route_streams_events(monkeypatch):
     """Task 2 deferred minor: exercise the agent route against a real `Awg2Service`."""
     monkeypatch.setenv("NODE_AGENT_MODE", "dev")

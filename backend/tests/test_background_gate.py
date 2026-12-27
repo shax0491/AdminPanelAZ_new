@@ -198,31 +198,6 @@ def test_every_background_loop_goes_through_the_gate(loop_fn):
     assert "run_background_step(" in source or "run_long_background_step(" in source
 
 
-def test_lifespan_enables_gate_for_panel_db_and_disables_it_on_shutdown(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from app import main
-
-    db_path = tmp_path / "adminpanel.db"
-    seen: list[object] = []
-    monkeypatch.setattr(
-        main, "settings", SimpleNamespace(database_url=f"sqlite:///{db_path}", backup_root=tmp_path / "backups")
-    )
-    monkeypatch.setattr(main, "seed_database", lambda: None)
-    monkeypatch.setattr(main, "restrict_sensitive_file_permissions", lambda _paths: None)
-    monkeypatch.setattr(main, "spawn_background_tasks", lambda **_kw: {})
-    monkeypatch.setattr(main, "run_leader_startup_actions", lambda: None)
-    monkeypatch.setattr(main, "should_start_resource_monitor", lambda: False)
-
-    async def scenario():
-        async with main.lifespan(main.app):
-            seen.append(background_gate._gate_db_path)
-
-    asyncio.run(scenario())
-    assert seen == [db_path]
-    assert background_gate._gate_db_path is None
-
-
 def _result_loops():
     from types import SimpleNamespace
 

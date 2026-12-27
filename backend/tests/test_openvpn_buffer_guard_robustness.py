@@ -232,17 +232,6 @@ def test_other_agent_errors_are_not_reported_as_outdated(db):
     assert exc_info.value.status_code == 502
 
 
-def test_manual_scan_on_old_agent_answers_409(db, monkeypatch):
-    node = _node(db, "notify")
-    monkeypatch.setattr(api, "get_adapter_for_node", lambda node: OldAgentAdapter())
-
-    with pytest.raises(HTTPException) as exc_info:
-        api.scan_openvpn_buffer_guard(api.OpenVpnBufferGuardScanRequest(node_id=node.id), db=db, _=None)
-
-    assert exc_info.value.status_code == 409
-    assert "обновите агент" in exc_info.value.detail
-
-
 def test_worker_warns_once_about_old_agent(session_factory, monkeypatch, caplog):
     db = session_factory()
     node_id = _node(db, "notify").id

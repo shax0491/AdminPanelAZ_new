@@ -43,7 +43,7 @@ def test_unlock_root_denies_non_admin():
     ctx = _ctx(role=UserRole.user)
 
     with patch(
-        "app.services.telegram_bot_handlers.unlock_codes.send_message",
+        "app.services.telegram_bot_handlers.settings.send_message",
         new=AsyncMock(),
     ) as send:
         asyncio.run(handle_unlock_codes_root(ctx))
@@ -56,7 +56,7 @@ def test_unlock_callback_denies_non_admin():
     ctx = _ctx(role=UserRole.user)
 
     with patch(
-        "app.services.telegram_bot_handlers.unlock_codes.send_message",
+        "app.services.telegram_bot_handlers.settings.send_message",
         new=AsyncMock(),
     ) as send:
         asyncio.run(handle_unlock_codes_callback(ctx, "uc:mode:single", message_id=17))
@@ -70,7 +70,7 @@ def test_unlock_text_denies_non_admin():
     unlock_codes_fsm.set_pending(ctx.telegram_user_id, step="grant_days")
 
     with patch(
-        "app.services.telegram_bot_handlers.unlock_codes.send_message",
+        "app.services.telegram_bot_handlers.settings.send_message",
         new=AsyncMock(),
     ) as send:
         asyncio.run(handle_unlock_codes_text(ctx, "30"))
@@ -99,7 +99,7 @@ def test_unlock_flow_creates_code_after_mode_choice():
 
     with (
         patch(
-            "app.services.telegram_bot_handlers.unlock_codes.send_message",
+            "app.services.telegram_bot_handlers.settings.send_message",
             new=AsyncMock(),
         ),
         patch(

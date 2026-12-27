@@ -155,6 +155,22 @@ def test_detached_head_is_refused(repos):
     assert _git(panel, "rev-parse", "HEAD") == before
 
 
+def test_mode_only_dirty_tree_fast_forwards(repos):
+    """install.sh chmods scripts; a mode-only diff must not block the panel update."""
+    upstream, panel = repos
+    (panel / "release-work").chmod(0o755)
+    (upstream / "release-work").chmod(0o755)
+    _git(upstream, "add", "release-work")
+    _git(upstream, "commit", "-q", "-m", "make executable")
+    _git(upstream, "push", "-q", "origin", "release/9.9.9")
+    new_head = _git(upstream, "rev-parse", "HEAD")
+
+    result = git_pull(panel)
+
+    assert result["success"] is True, result
+    assert _git(panel, "rev-parse", "HEAD") == new_head
+
+
 def test_update_check_compares_with_the_branch_upstream(repos):
     upstream, panel = repos
     _git(upstream, "checkout", "-q", "main")
@@ -216,3 +232,15 @@ def test_clean_tree_pull_moves_nothing(repos):
 
     assert result["success"] is True
     assert result["prepull"] == {"moved": [], "backup": None}
+
+
+def test_panel_update_status_reports_unreachable_origin(repos, tmp_path):
+    from app.routers.system import _git_update_status
+
+    _upstream, panel = repos
+    _git(panel, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+
+    status = _git_update_status(panel)
+
+    assert status["error"]
+    assert status["updates_available"] is False

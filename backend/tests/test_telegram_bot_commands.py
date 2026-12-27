@@ -1,9 +1,8 @@
-"""Per-role Telegram command lists: users get the base list, admins the full one."""
+"""Дефолтное меню команд Telegram видят и гости — в нём только публичные команды."""
 
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine
@@ -11,18 +10,17 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base
-from app.models import User, UserRole
-from app.services import telegram_bot_commands as commands
-
-ADMIN_ONLY = {"status", "settings", "nodes", "cidr", "warper", "awg", "mtproxy", "unlock"}
+from app.services import telegram_bot_commands as commands_module
+from app.services import telegram_bot_i18n as i18n
 
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
     Base.metadata.create_all(engine)
-    make = sessionmaker(bind=engine)
-    session = make()
+    session = sessionmaker(bind=engine)()
     try:
         yield session
     finally:
@@ -30,113 +28,157 @@ def db():
         engine.dispose()
 
 
-@pytest.fixture()
-def calls(monkeypatch):
-    recorded: list[tuple[str, list[str], dict | None]] = []
+def test_default_scope_gets_only_public_commands(db, monkeypatch):
+    recorded: list[tuple[object, list[dict[str, str]]]] = []
 
-    def fake(token, command_list, *, scope=None):
-        recorded.append((token, [item["command"] for item in command_list], scope))
-        return True, ""
+    def fake_set(_token, commands, scope=None):
+        recorded.append((scope, commands))
+        return True, None
 
-    monkeypatch.setattr(commands, "set_my_commands_sync", fake)
-    monkeypatch.setattr(
-        commands, "get_feature_service", lambda: SimpleNamespace(is_enabled=lambda _name: True)
-    )
-    return recorded
+    monkeypatch.setattr(commands_module, "set_my_commands_sync", fake_set)
 
+    result = commands_module.sync_bot_commands(db, "token")
 
-def test_default_scope_gets_the_user_list(db, calls):
-    commands.sync_bot_commands(db, "token")
-
-    token, names, scope = calls[0]
-    assert token == "token"
+    assert result["default"] is True
+    scope, commands = recorded[0]
     assert scope is None
-    assert set(names) & ADMIN_ONLY == set()
-    assert {"start", "myconfigs", "configs", "traffic", "link", "admin", "help"} == set(names)
+    assert [item["command"] for item in commands] == ["start", "link", "help"]
 
 
-def test_linked_admin_gets_a_chat_scope_with_admin_commands(db, calls):
-    db.add(User(username="boss", password_hash="x", role=UserRole.admin, telegram_id="777"))
+def test_admin_list_still_contains_user_and_admin_commands():
+    admin_commands = {command for command, _ in i18n.BOT_COMMANDS_ADMIN}
+    assert {"myconfigs", "traffic", "admin", "status", "unlock"} <= admin_commands
+
+
+def test_sync_bot_commands_closes_read_transaction_before_network_calls(db, monkeypatch):
+    from app.models import User, UserRole
+
+    db.add(
+        User(
+            username="cmd_admin",
+            password_hash="x",
+            role=UserRole.admin,
+            is_active=True,
+            telegram_id="424242",
+        )
+    )
     db.commit()
+    tx_states: list[bool] = []
 
-    commands.sync_bot_commands(db, "token")
+    def fake_set(_token, commands, scope=None):
+        tx_states.append(db.in_transaction())
+        return True, None
 
-    token, names, scope = calls[-1]
-    assert scope == {"type": "chat", "chat_id": 777}
-    assert ADMIN_ONLY <= set(names)
+    monkeypatch.setattr(commands_module, "set_my_commands_sync", fake_set)
 
+    result = commands_module.sync_bot_commands(db, "token")
 
-def test_admin_without_a_telegram_binding_is_skipped(db, calls):
-    db.add(User(username="boss", password_hash="x", role=UserRole.admin, telegram_id=None))
-    db.commit()
-
-    commands.sync_bot_commands(db, "token")
-
-    assert [call[2] for call in calls] == [None]
+    assert result["default"] is True
+    assert result["admins"] == {"cmd_admin": True}
+    assert tx_states == [False, False], "setMyCommands must not run inside an open SQLite transaction"
 
 
-def test_disabled_features_drop_their_commands(db, calls, monkeypatch):
+class _Features:
+    def __init__(self, enabled: set[str]) -> None:
+        self.enabled = enabled
+
+    def is_enabled(self, key: str) -> bool:
+        return key in self.enabled
+
+
+def test_nodes_and_module_commands_are_filtered_by_feature(monkeypatch):
     monkeypatch.setattr(
-        commands,
+        commands_module,
         "get_feature_service",
-        lambda: SimpleNamespace(is_enabled=lambda name: name != "unlock_codes"),
+        lambda: _Features({"unlock_codes", "routing", "warper", "awg2"}),
     )
-    db.add(User(username="boss", password_hash="x", role=UserRole.admin, telegram_id="777"))
+    commands = {item["command"] for item in commands_module.build_commands(i18n.BOT_COMMANDS_ADMIN)}
+
+    assert "nodes" not in commands
+    assert {"cidr", "warper", "awg", "unlock"} <= commands
+
+
+def test_regular_user_link_publishes_personal_chat_commands(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.models import UserRole
+    from app.services.telegram_bot_handlers import link as link_handler
+
+    user = SimpleNamespace(id=5, username="ivan", role=UserRole.user)
+    ctx = SimpleNamespace(db=object(), bot_token="token", chat_id=1, telegram_user_id="777", user=user)
+    sent: list[str] = []
+
+    async def fake_send(_token, _chat_id, text, **_kwargs):
+        sent.append(text)
+
+    user_sync = __import__("unittest.mock").mock.AsyncMock(return_value=True)
+    admin_sync = __import__("unittest.mock").mock.AsyncMock(return_value=True)
+    start = __import__("unittest.mock").mock.AsyncMock()
+    monkeypatch.setattr(link_handler, "send_message", fake_send)
+    monkeypatch.setattr(link_handler, "sync_user_chat_commands", user_sync)
+    monkeypatch.setattr(link_handler, "sync_admin_chat_commands", admin_sync)
+    monkeypatch.setattr(link_handler, "redeem_link_code", lambda *_a, **_k: (True, "ok", user))
+    monkeypatch.setattr(link_handler.auth_rate_limit_service, "check", lambda *_a, **_k: None)
+    monkeypatch.setattr(link_handler.auth_rate_limit_service, "record_success", lambda *_a, **_k: None)
+    monkeypatch.setattr(link_handler, "log_action", lambda *_a, **_k: None)
+    monkeypatch.setattr("app.services.telegram_bot_handlers.start.handle_start", start)
+
+    asyncio.run(link_handler.handle_link(ctx, "CODE"))
+
+    user_sync.assert_awaited_once_with("token", "777")
+    admin_sync.assert_not_awaited()
+
+
+def test_unlink_clears_chat_commands_for_old_telegram(db, monkeypatch):
+    from app.services import telegram_link
+    from app.services.app_setting_store import _set_setting
+
+    _set_setting(db, "telegram_bot_token", "token")
     db.commit()
-
-    commands.sync_bot_commands(db, "token")
-
-    _, names, _ = calls[-1]
-    assert "unlock" not in names
-    assert "nodes" in names
-
-
-def test_sync_admin_chat_commands_uses_the_admin_list(monkeypatch):
-    recorded = []
-
-    async def fake(token, command_list, *, scope=None):
-        recorded.append((token, [item["command"] for item in command_list], scope))
-        return True, ""
-
-    monkeypatch.setattr(commands, "set_my_commands", fake)
+    cleared: list[tuple[str, str]] = []
+    monkeypatch.setattr("app.services.telegram.send_tg_message", lambda *_a, **_k: True)
     monkeypatch.setattr(
-        commands, "get_feature_service", lambda: SimpleNamespace(is_enabled=lambda _name: True)
+        "app.services.telegram_bot_commands.clear_chat_commands_sync",
+        lambda token, tid: cleared.append((token, tid)) or True,
     )
 
-    assert asyncio.run(commands.sync_admin_chat_commands("token", " 777 ")) is True
-    token, names, scope = recorded[0]
-    assert token == "token"
-    assert scope == {"type": "chat", "chat_id": 777}
-    assert ADMIN_ONLY <= set(names)
-
-
-def test_set_my_commands_sync_sends_the_scope(monkeypatch):
-    from app.services import telegram_api, telegram_transport
-
-    captured: dict = {}
-
-    def fake_post(_token, method, json=None, **_kwargs):
-        captured.update(method=method, payload=json)
-        return {"ok": True, "result": True}
-
-    monkeypatch.setattr(telegram_transport, "bot_api_post_sync", fake_post)
-
-    ok, error = telegram_api.set_my_commands_sync(
-        "token", [{"command": "start", "description": "x"}], scope={"type": "chat", "chat_id": 1}
+    telegram_link.notify_telegram_unlinked(
+        db, old_telegram_id="777", new_telegram_id=None, username="ivan"
     )
 
-    assert (ok, error) == (True, "")
-    assert captured["method"] == "setMyCommands"
-    assert captured["payload"] == {
-        "commands": [{"command": "start", "description": "x"}],
-        "scope": {"type": "chat", "chat_id": 1},
-    }
+    assert cleared == [("token", "777")]
 
 
-def test_sync_admin_chat_commands_skips_non_numeric_chat(monkeypatch):
-    async def fake(*_args, **_kwargs):  # pragma: no cover — не должен вызываться
-        raise AssertionError("setMyCommands must not be called")
+def test_role_change_resyncs_personal_commands(db, monkeypatch):
+    from app.models import User, UserRole
+    from app.services.app_setting_store import _set_setting
 
-    monkeypatch.setattr(commands, "set_my_commands", fake)
+    _set_setting(db, "telegram_bot_token", "token")
+    user = User(username="u", password_hash="x", role=UserRole.admin, is_active=True, telegram_id="888")
+    db.add(user)
+    db.commit()
+    called: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        commands_module,
+        "sync_user_chat_commands_sync",
+        lambda token, tid: called.append(("user", tid)) or True,
+    )
+    monkeypatch.setattr(
+        commands_module,
+        "sync_admin_chat_commands_sync",
+        lambda token, tid: called.append(("admin", tid)) or True,
+    )
+    monkeypatch.setattr(
+        commands_module,
+        "clear_chat_commands_sync",
+        lambda token, tid: called.append(("clear", tid)) or True,
+    )
 
-    assert asyncio.run(commands.sync_admin_chat_commands("token", "not-a-chat")) is False
+    user.role = UserRole.user
+    db.commit()
+    commands_module.resync_user_chat_commands_sync(db, user)
+    user.is_active = False
+    db.commit()
+    commands_module.resync_user_chat_commands_sync(db, user)
+
+    assert called == [("user", "888"), ("clear", "888")]

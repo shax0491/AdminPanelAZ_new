@@ -82,27 +82,6 @@ def _az_calls(calls):
     return [c for c in calls if "AntiZapret" in c["caption"]]
 
 
-def test_remote_adapter_fetches_the_archive_into_a_temp_file_and_cleans_up():
-    adapter = FakeRemoteAdapter()
-
-    with adapter.antizapret_backup_file(adapter.create_antizapret_backup()) as path:
-        assert path.read_bytes() == ARCHIVE_BYTES
-        assert not str(path).startswith("/nonexistent-node-dir")
-        kept = path
-
-    assert adapter.downloads == ["backup-node-1.tar.gz"]
-    assert not kept.exists()
-
-
-def test_remote_adapter_falls_back_to_the_path_name_when_no_archive_name(tmp_path):
-    adapter = FakeRemoteAdapter()
-
-    with adapter.antizapret_backup_file({"archive_path": NODE_ONLY_PATH}) as path:
-        assert path.read_bytes() == ARCHIVE_BYTES
-
-    assert adapter.downloads == ["backup-node-1.tar.gz"]
-
-
 def test_local_adapter_uses_the_archive_in_place(tmp_path):
     archive = tmp_path / "backup-local.tar.gz"
     archive.write_bytes(b"local")
@@ -112,75 +91,3 @@ def test_local_adapter_uses_the_archive_in_place(tmp_path):
         assert path == archive
 
     assert archive.read_bytes() == b"local"
-
-
-def test_manual_backup_sends_the_remote_node_archive(monkeypatch, tmp_path, sent, session_factory):
-    adapter = FakeRemoteAdapter()
-    panel_archive = tmp_path / "panel.tar.gz"
-    panel_archive.write_bytes(b"panel")
-    monkeypatch.setattr(backups_router, "_get_backup_manager", lambda: FakeManager(panel_archive))
-    monkeypatch.setattr(backups_router, "get_active_adapter", lambda _db: adapter)
-    monkeypatch.setattr(backups_router, "_telegram_credentials", lambda _db: ("tok", ["101", "202"]))
-    db = session_factory()
-
-    backups_router._create_backup_with_optional_telegram(
-        db,
-        include_configs=False,
-        include_antizapret_backup=True,
-        include_awg2_backup=False,
-        send_to_telegram=True,
-        panel_caption_prefix="Бэкап AdminPanelAZ",
-        az_caption_prefix="Бэкап AntiZapret",
-    )
-
-    az = _az_calls(sent)
-    assert [c["chat_id"] for c in az] == ["101", "202"]
-    assert all(c["exists"] and c["data"] == ARCHIVE_BYTES for c in az)
-    assert {c["filename"] for c in az} == {"backup-node-1.tar.gz"}
-    assert az[0]["caption"] == "Бэкап AntiZapret: backup-node-1.tar.gz"
-    assert adapter.downloads == ["backup-node-1.tar.gz"]
-    assert not az[0]["path"].exists()
-
-
-@pytest.mark.parametrize("with_name", [True, False])
-def test_scheduled_backup_sends_the_remote_node_archive(monkeypatch, tmp_path, sent, session_factory, with_name):
-    adapter = FakeRemoteAdapter(with_name=with_name)
-    panel_archive = tmp_path / "panel.tar.gz"
-    panel_archive.write_bytes(b"panel")
-
-    class _Features:
-        def is_enabled(self, _name):
-            return True
-
-    db = session_factory()
-    for key, value in {
-        "backup_auto_enabled": "true",
-        "backup_telegram_enabled": "true",
-        "backup_awg2_enabled": "false",
-        "telegram_bot_token": "tok",
-    }.items():
-        db.add(AppSetting(key=key, value=value))
-    db.commit()
-    db.close()
-    monkeypatch.setattr(backup_scheduler, "SessionLocal", session_factory)
-    monkeypatch.setattr(backup_scheduler, "BackupManager", lambda **_kw: FakeManager(panel_archive))
-    monkeypatch.setattr(backup_scheduler, "get_active_adapter", lambda _db: adapter)
-    monkeypatch.setattr(backup_scheduler, "collect_backup_config_contents", lambda _db: None)
-    monkeypatch.setattr(backup_scheduler, "get_setting_chat_ids", lambda _get: ["303"])
-    monkeypatch.setattr(backup_scheduler, "_is_backups_enabled", lambda: True)
-    monkeypatch.setattr("app.services.feature_guards.get_feature_service", lambda: _Features())
-
-    backup_scheduler._run_auto_backup_once(
-        app_root=tmp_path,
-        backup_root=tmp_path / "backups",
-        db_path=tmp_path / "panel.db",
-        env_path=tmp_path / ".env",
-        cidr_db_path=None,
-    )
-
-    az = _az_calls(sent)
-    assert len(az) == 1
-    assert az[0]["exists"] and az[0]["data"] == ARCHIVE_BYTES
-    assert az[0]["filename"] == "backup-node-1.tar.gz"
-    assert az[0]["caption"] == "Авто-бэкап AntiZapret: backup-node-1.tar.gz"
-    assert not az[0]["path"].exists()

@@ -212,6 +212,12 @@ def test_health_worker_refreshes_dual_stack_after_online_health(monkeypatch):
         def close(self):
             pass
 
+        def commit(self):
+            pass
+
+        rollback = commit
+
+    monkeypatch.setattr(node_health_worker, "_replay_user_blocks", lambda _db, _node: None)
     monkeypatch.setattr(node_health_worker, "SessionLocal", FakeDb)
     node_health_worker._poll_all_nodes()
     assert calls == ["audit"]

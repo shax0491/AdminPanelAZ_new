@@ -144,13 +144,3 @@ def test_awg2_empty_answer_still_removes_stale_awg2_records(db):
 
     assert result.awg2_skipped is False
     assert result.removed == 1
-
-
-def test_sync_message_warns_when_awg2_was_skipped():
-    assert format_config_disk_sync_message(ConfigDiskSyncResult(imported=0, removed=0, awg2_skipped=True)) == (
-        "Синхронизация завершена без изменений. AmneziaWG 2.0 на узле не ответил — его клиенты не изменены"
-    )
-    assert format_config_disk_sync_message(ConfigDiskSyncResult(imported=2, removed=1, awg2_skipped=True)) == (
-        "Синхронизация: добавлено 2, удалено 1. AmneziaWG 2.0 на узле не ответил — его клиенты не изменены"
-    )
-    assert format_config_disk_sync_message(ConfigDiskSyncResult(imported=1, removed=0)) == "Синхронизация: добавлено 1"

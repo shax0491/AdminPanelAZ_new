@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import create_engine
@@ -12,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 from app.database import Base
 from app.models import AppSetting
 from app.routers import backups as backups_router
+from app.services import backup_operations
 from app.services import backup_scheduler, backup_telegram_privacy as privacy
 from app.services.admin_notify import admin_notify_service
 
@@ -39,7 +41,8 @@ class FakeManager:
     def __init__(self, panel_archive: Path):
         self._panel_archive = panel_archive
 
-    def create_backup(self, **_kwargs):
+    def create_backup(self, **kwargs):
+        self.created_with = kwargs
         return {"file_name": self._panel_archive.name}
 
     def get_backup_path(self, _name):
@@ -85,15 +88,17 @@ def test_manual_send_skips_group_without_password(monkeypatch, tmp_path, session
     panel_archive.write_bytes(b"panel")
     sent: list[dict] = []
     notices: list[dict] = []
+    manager = FakeManager(panel_archive)
 
-    monkeypatch.setattr(backups_router, "_get_backup_manager", lambda: FakeManager(panel_archive))
+    monkeypatch.setattr(backup_operations, "_get_backup_manager", lambda: manager)
+    monkeypatch.setattr(backup_operations, "collect_awg2_backup_archive", lambda _db, _failures: b"awg2")
     monkeypatch.setattr(
-        backups_router,
+        backup_operations,
         "_telegram_credentials",
         lambda _db: ("tok", ["101", "-100999"]),
     )
     monkeypatch.setattr(
-        backups_router,
+        backup_operations,
         "send_tg_document",
         lambda token, chat_id, file_path, **kwargs: sent.append(
             {"chat_id": chat_id, "path": file_path, "kwargs": kwargs}
@@ -111,13 +116,15 @@ def test_manual_send_skips_group_without_password(monkeypatch, tmp_path, session
         db,
         include_configs=False,
         include_antizapret_backup=False,
-        include_awg2_backup=False,
+        include_awg2_backup=True,
         send_to_telegram=True,
         panel_caption_prefix="Бэкап AdminPanelAZ",
         az_caption_prefix="Бэкап AntiZapret",
     )
 
     assert [c["chat_id"] for c in sent] == ["101"]
+    assert sent[0]["kwargs"]["run_async"] is False
+    assert manager.created_with["awg2_archive"] == b"awg2"
     assert any(
         n.get("settings_key") == privacy.GROUP_PAUSE_SETTINGS_KEY
         or privacy.GROUP_PAUSE_MESSAGE in str(n.get("subject_name") or n.get("details") or "")
@@ -130,14 +137,14 @@ def test_manual_send_encrypts_when_password_set(monkeypatch, tmp_path, session_f
     panel_archive.write_bytes(b"panel-plain")
     sent: list[dict] = []
 
-    monkeypatch.setattr(backups_router, "_get_backup_manager", lambda: FakeManager(panel_archive))
+    monkeypatch.setattr(backup_operations, "_get_backup_manager", lambda: FakeManager(panel_archive))
     monkeypatch.setattr(
-        backups_router,
+        backup_operations,
         "_telegram_credentials",
         lambda _db: ("tok", ["-100999"]),
     )
     monkeypatch.setattr(
-        backups_router,
+        backup_operations,
         "send_tg_document",
         lambda token, chat_id, file_path, **kwargs: sent.append(
             {
@@ -199,7 +206,7 @@ def test_scheduled_send_skips_group_without_password(monkeypatch, tmp_path, sess
 
     monkeypatch.setattr(backup_scheduler, "SessionLocal", session_factory)
     monkeypatch.setattr(backup_scheduler, "BackupManager", lambda **_kw: FakeManager(panel_archive))
-    monkeypatch.setattr(backup_scheduler, "collect_backup_config_contents", lambda _db: None)
+    monkeypatch.setattr(backup_scheduler, "collect_backup_config_contents", lambda _db, _failures: None)
     monkeypatch.setattr(backup_scheduler, "get_setting_chat_ids", lambda _get: ["101", "-100555"])
     monkeypatch.setattr(backup_scheduler, "_is_backups_enabled", lambda: True)
     monkeypatch.setattr("app.services.feature_guards.get_feature_service", lambda: _Features())
@@ -219,3 +226,31 @@ def test_scheduled_send_skips_group_without_password(monkeypatch, tmp_path, sess
     )
 
     assert [c["chat_id"] for c in sent] == ["101"]
+
+
+def test_manual_backup_reports_layers_that_did_not_get_in(monkeypatch, tmp_path, session_factory):
+    archive = tmp_path / "panel.tar.gz"
+    archive.write_bytes(b"panel")
+    adapter = MagicMock()
+    adapter.create_antizapret_backup.side_effect = RuntimeError("client.sh failed")
+
+    def _collect(_db, failures):
+        failures.append("AWG 2.0: node down")
+
+    monkeypatch.setattr(backup_operations, "_get_backup_manager", lambda: FakeManager(archive))
+    monkeypatch.setattr(backup_operations, "collect_awg2_backup_archive", _collect)
+    monkeypatch.setattr(backup_operations, "get_active_adapter", lambda _db: adapter)
+
+    result = backups_router._create_backup_with_optional_telegram(
+        session_factory(),
+        include_configs=False,
+        include_antizapret_backup=True,
+        include_awg2_backup=True,
+        send_to_telegram=False,
+        panel_caption_prefix="p",
+        az_caption_prefix="a",
+    )
+
+    warnings = " ".join(result["warnings"])
+    assert "node down" in warnings
+    assert "client.sh failed" in warnings

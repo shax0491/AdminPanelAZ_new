@@ -199,12 +199,12 @@ def test_text_report_shows_awg3_totals_and_per_node_when_enabled():
     text = nr.format_noc_report_message({"period": "daily", "summary": _summary(True)})
     assert "AWG3 <b>4</b>" in text and "AWG3 <b>6</b>" in text
     assert "AWG3 4 (макс. 6)" in text
-    assert "AWG2 <b>3</b>" in text
+    assert "AWG 2.0 <b>3</b>" in text
 
 
 def test_text_report_omits_awg3_when_disabled():
     text = nr.format_noc_report_message({"period": "daily", "summary": _summary(False)})
-    assert "AWG3" not in text and "AWG2 <b>3</b>" in text
+    assert "AWG3" not in text and "AWG 2.0 <b>3</b>" in text
 
 
 @pytest.mark.parametrize("awg2,awg3", [(False, False), (True, False), (False, True), (True, True)])

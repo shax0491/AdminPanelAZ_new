@@ -1,224 +1,90 @@
-"""Shared domain apply: replicas must get byte-copied .ovpn from primary."""
+"""HA group shared domain must be a bare host (or IPv4), not a URL.
 
-from unittest.mock import MagicMock, patch
+The value is written to OPENVPN_HOST/WIREGUARD_HOST on every node of the group;
+a copied browser address produced client configs with a broken `remote`.
+"""
 
-from app.services.node_sync import shared_domain
+from __future__ import annotations
 
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-def _make_node(node_id: int, name: str) -> MagicMock:
-    node = MagicMock()
-    node.id = node_id
-    node.name = name
-    node.openvpn_remote_hosts = None
-    node.openvpn_multihome = False
-    return node
-
-
-def _make_group(
-    *,
-    primary_id: int = 1,
-    domain: str = "vpn.example.com",
-    wireguard_domain: str | None = None,
-) -> MagicMock:
-    group = MagicMock()
-    group.id = 10
-    group.primary_node_id = primary_id
-    group.replica_node_ids = [2]
-    group.shared_domain = domain
-    group.shared_domain_wireguard = wireguard_domain
-    return group
+from app.auth import require_admin
+from app.database import Base, get_db
+from app.models import User, UserRole
+from app.routers import node_sync as node_sync_router
 
 
-def _adapter() -> MagicMock:
-    adapter = MagicMock()
-    adapter.apply_config_changes.return_value = "doall ok"
-    adapter.recreate_profiles.return_value = "recreate ok"
-    return adapter
+@pytest.fixture()
+def db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
 
 
-def test_apply_shared_domain_copies_ovpn_from_primary_to_replica():
-    group = _make_group()
-    primary = _make_node(1, "primary")
-    replica = _make_node(2, "replica")
-    db = MagicMock()
-
-    primary_adapter = _adapter()
-    replica_adapter = _adapter()
-    adapters = {1: primary_adapter, 2: replica_adapter}
-
-    copy_mock = MagicMock()
-    patch_mock = MagicMock(return_value={"patched": 0, "warnings": []})
-    with patch.object(shared_domain, "get_member_nodes", return_value=[primary, replica]):
-        with patch.object(
-            shared_domain, "get_adapter_for_node", side_effect=lambda node: adapters[node.id]
-        ):
-            with patch.object(shared_domain, "copy_openvpn_profiles_from_primary", copy_mock):
-                with patch.object(shared_domain, "patch_openvpn_profiles_on_node", patch_mock):
-                    with patch.object(
-                        shared_domain,
-                        "restart_all_openvpn_servers",
-                        return_value={"restarted": [], "failed": [], "skipped": [], "success": True},
-                    ):
-                        result = shared_domain.apply_shared_domain_to_members(db, group)
-
-    assert result["success"] is True
-    # client.sh 7 ran on both nodes (hosts must land in profiles)
-    primary_adapter.recreate_profiles.assert_called_once()
-    replica_adapter.recreate_profiles.assert_called_once()
-    # but replica .ovpn got replaced with a byte-copy from primary
-    copy_mock.assert_called_once_with(primary_adapter, replica_adapter)
-    # 2.26.6: each member's remote hosts are aligned to the shared domain first, so even an empty
-    # openvpn_remote_hosts list gets patched with the domain (primary + replica).
-    assert [c.args[1] for c in patch_mock.call_args_list] == [["vpn.example.com"], ["vpn.example.com"]]
+@pytest.fixture()
+def admin(db):
+    user = User(username="root", password_hash="x", role=UserRole.admin, is_active=True)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
 
 
-def test_apply_shared_domain_patches_remotes_per_node_after_recreate():
-    """Primary: recreate → patch → copy; replica: recreate → copy → patch.
-
-    2.26.6 aligns every member's remote hosts to the shared domain (foreign hosts must not stay in .ovpn),
-    so both nodes are patched with the domain, not their own host lists.
-    """
-    group = _make_group()
-    primary = _make_node(1, "primary")
-    primary.openvpn_remote_hosts = '["1.1.1.1"]'
-    replica = _make_node(2, "replica")
-    replica.openvpn_remote_hosts = '["2.2.2.2"]'
-    db = MagicMock()
-
-    primary_adapter = _adapter()
-    replica_adapter = _adapter()
-    adapters = {1: primary_adapter, 2: replica_adapter}
-    timeline: list[tuple] = []
-
-    def _patch(adapter, hosts):
-        timeline.append(("patch", adapter, list(hosts)))
-        return {"patched": 1, "warnings": []}
-
-    def _copy(src, dst):
-        timeline.append(("copy", src, dst))
-
-    with patch.object(shared_domain, "get_member_nodes", return_value=[primary, replica]):
-        with patch.object(
-            shared_domain, "get_adapter_for_node", side_effect=lambda node: adapters[node.id]
-        ):
-            with patch.object(shared_domain, "copy_openvpn_profiles_from_primary", side_effect=_copy):
-                with patch.object(
-                    shared_domain, "patch_openvpn_profiles_on_node", side_effect=_patch
-                ):
-                    with patch.object(
-                        shared_domain,
-                        "restart_all_openvpn_servers",
-                        return_value={"restarted": [], "failed": [], "skipped": [], "success": True},
-                    ):
-                        result = shared_domain.apply_shared_domain_to_members(db, group)
-
-    assert result["success"] is True
-    assert timeline == [
-        ("patch", primary_adapter, ["vpn.example.com"]),
-        ("copy", primary_adapter, replica_adapter),
-        ("patch", replica_adapter, ["vpn.example.com"]),
-    ]
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://ovpn.example.com/",
+        "ovpn example.com",
+        "ovpn.example.com/panel",
+        "ovpn.example.com:443",
+        "https://10.0.0.5",
+        ".example.com",
+        "example..com",
+    ],
+)
+def test_reject_non_host_values(value):
+    with pytest.raises(HTTPException) as excinfo:
+        node_sync_router._validate_shared_domain_input(value)
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail
 
 
-def test_apply_shared_domain_skips_copy_and_records_error_when_primary_apply_failed():
-    group = _make_group()
-    primary = _make_node(1, "primary")
-    replica = _make_node(2, "replica")
-    db = MagicMock()
-
-    primary_adapter = _adapter()
-    primary_adapter.apply_config_changes.side_effect = RuntimeError("doall failed")
-    replica_adapter = _adapter()
-    adapters = {1: primary_adapter, 2: replica_adapter}
-
-    copy_mock = MagicMock()
-    with patch.object(shared_domain, "get_member_nodes", return_value=[primary, replica]):
-        with patch.object(
-            shared_domain, "get_adapter_for_node", side_effect=lambda node: adapters[node.id]
-        ):
-            with patch.object(shared_domain, "copy_openvpn_profiles_from_primary", copy_mock):
-                with patch.object(
-                    shared_domain,
-                    "restart_all_openvpn_servers",
-                    return_value={"restarted": [], "failed": [], "skipped": [], "success": True},
-                ):
-                    result = shared_domain.apply_shared_domain_to_members(db, group)
-
-    assert result["success"] is False
-    copy_mock.assert_not_called()
-    stages = {item.get("stage") for item in result["errors"]}
-    assert "profile_copy" in stages
+@pytest.mark.parametrize(
+    "value",
+    ["ovpn.example.com", "10.0.0.5", "vpn", "пример.рф", "ha-1.example.com"],
+)
+def test_accept_hosts_and_ipv4(value):
+    node_sync_router._validate_shared_domain_input(value)
 
 
-def test_apply_shared_domain_records_error_when_copy_fails():
-    group = _make_group()
-    primary = _make_node(1, "primary")
-    replica = _make_node(2, "replica")
-    db = MagicMock()
-
-    primary_adapter = _adapter()
-    replica_adapter = _adapter()
-    adapters = {1: primary_adapter, 2: replica_adapter}
-
-    copy_mock = MagicMock(side_effect=RuntimeError("copy failed"))
-    with patch.object(shared_domain, "get_member_nodes", return_value=[primary, replica]):
-        with patch.object(
-            shared_domain, "get_adapter_for_node", side_effect=lambda node: adapters[node.id]
-        ):
-            with patch.object(shared_domain, "copy_openvpn_profiles_from_primary", copy_mock):
-                with patch.object(
-                    shared_domain,
-                    "restart_all_openvpn_servers",
-                    return_value={"restarted": [], "failed": [], "skipped": [], "success": True},
-                ):
-                    result = shared_domain.apply_shared_domain_to_members(db, group)
-
-    assert result["success"] is False
-    assert any("copy failed" in str(item.get("error")) for item in result["errors"])
+def test_existing_dirty_value_stays_editable():
+    node_sync_router._validate_shared_domain_input("https://old.example.com/", previous="https://old.example.com/")
 
 
-def test_apply_shared_domain_writes_separate_openvpn_and_wireguard_hosts():
-    group = _make_group(domain="ovpn.example.com", wireguard_domain="awg.example.com")
-    primary = _make_node(1, "primary")
-    replica = _make_node(2, "replica")
-    db = MagicMock()
+def test_route_rejects_url_before_touching_nodes(db, admin):
+    app = FastAPI()
+    app.include_router(node_sync_router.router, prefix="/api")
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[require_admin] = lambda: admin
 
-    primary_adapter = _adapter()
-    replica_adapter = _adapter()
-    adapters = {1: primary_adapter, 2: replica_adapter}
-
-    with patch.object(shared_domain, "get_member_nodes", return_value=[primary, replica]):
-        with patch.object(
-            shared_domain, "get_adapter_for_node", side_effect=lambda node: adapters[node.id]
-        ):
-            with patch.object(shared_domain, "copy_openvpn_profiles_from_primary"):
-                with patch.object(
-                    shared_domain,
-                    "restart_all_openvpn_servers",
-                    return_value={"restarted": [], "failed": [], "skipped": [], "success": True},
-                ):
-                    result = shared_domain.apply_shared_domain_to_members(db, group, run_apply=False)
-
-    assert result["success"] is True
-    assert result["openvpn_host"] == "ovpn.example.com"
-    assert result["wireguard_host"] == "awg.example.com"
-    expected = {"openvpn_host": "ovpn.example.com", "wireguard_host": "awg.example.com"}
-    primary_adapter.update_antizapret_settings.assert_called_with(expected)
-    replica_adapter.update_antizapret_settings.assert_called_with(expected)
-
-
-def test_apply_shared_domain_falls_back_wireguard_to_openvpn_when_empty():
-    group = _make_group(domain="vpn.example.com", wireguard_domain="")
-    primary = _make_node(1, "primary")
-    db = MagicMock()
-    primary_adapter = _adapter()
-
-    with patch.object(shared_domain, "get_member_nodes", return_value=[primary]):
-        with patch.object(shared_domain, "get_adapter_for_node", return_value=primary_adapter):
-            result = shared_domain.apply_shared_domain_to_members(db, group, run_apply=False)
-
-    assert result["success"] is True
-    assert result["wireguard_host"] == "vpn.example.com"
-    primary_adapter.update_antizapret_settings.assert_called_once_with(
-        {"openvpn_host": "vpn.example.com", "wireguard_host": "vpn.example.com"}
+    response = TestClient(app).post(
+        "/api/nodes/sync-groups",
+        json={
+            "name": "ha",
+            "shared_domain": "https://ovpn.example.com/",
+            "primary_node_id": 1,
+            "replica_node_ids": [2],
+        },
     )
+
+    assert response.status_code == 400, response.text

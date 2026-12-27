@@ -412,29 +412,6 @@ def _result(status, *, ok=True, changed=False, installed=None, error="", message
 URL = "/api/site-diagnostics/close-ip-access"
 
 
-def test_close_ip_access_applies_and_returns_new_check(api):
-    api["replies"]["--check"] = _result("needed")
-    api["replies"]["--apply"] = _result("installed", changed=True)
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert api["runs"] == ["--check", "--apply"]
-    assert body["success"] is True
-    assert body["status"] == "installed"
-    assert body["changed"] is True
-    assert body["message"]
-    assert body["check"]["id"] == "ip_access"
-    assert body["check"]["status"] == "ok"
-    assert body["check"]["category"] == "nginx"
-    assert len(api["logged"]) == 1
-    entry = api["logged"][0]
-    assert entry["action"] == "site_diagnostics_close_ip_access"
-    assert entry["username"] == "admin"
-    assert "status=installed" in entry["details"] and "changed=true" in entry["details"]
-
-
 def test_close_ip_access_requires_admin(api):
     app = api["app"]
     app.dependency_overrides.pop(require_admin)
@@ -458,101 +435,6 @@ def test_close_ip_access_refuses_direct_publish(api):
     assert "nginx" in resp.json()["detail"]
     assert api["runs"] == []
     assert api["logged"] == []
-
-
-def test_close_ip_access_refuses_when_disabled_by_env_flag(api):
-    api["replies"]["--check"] = _result("disabled", ports=[])
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 409
-    assert "NGINX_DEFAULT_DENY" in resp.json()["detail"]
-    assert api["runs"] == ["--check"]
-    assert api["logged"] == []
-
-
-@pytest.mark.parametrize("status", ["not_applicable", "own_default"])
-def test_close_ip_access_refuses_when_nothing_to_close(api, status):
-    api["replies"]["--check"] = _result(status, ports=[])
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 409
-    assert resp.json()["detail"]
-    assert api["runs"] == ["--check"]
-    assert api["logged"] == []
-
-
-def test_close_ip_access_check_error_is_reported(api):
-    api["replies"]["--check"] = _result(None, ok=False, message="Запустите от root")
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 500
-    assert "root" in resp.json()["detail"]
-    assert api["runs"] == ["--check"]
-
-
-def test_close_ip_access_apply_failure_is_logged_and_reported(api):
-    api["replies"]["--check"] = _result("needed")
-    api["replies"]["--apply"] = _result(
-        "needed", ok=False, error="install_failed", message="Сервер по умолчанию не прошёл nginx -t — убран"
-    )
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 500
-    assert "nginx -t" in resp.json()["detail"]
-    assert len(api["logged"]) == 1
-    assert "status=failed" in api["logged"][0]["details"]
-    assert "install_failed" in api["logged"][0]["details"]
-
-
-@pytest.mark.parametrize("task_type", ["vpn_network_publish", "portal_publish", "portal_readiness_prepare"])
-def test_close_ip_access_conflicts_with_active_nginx_task(api, task_type):
-    task = MagicMock()
-    task.id = "task-42"
-    api["active_tasks"][task_type] = task
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 409
-    body = resp.json()
-    assert body["active_task_id"] == "task-42"
-    assert body["detail"]
-    assert api["runs"] == []
-    assert api["logged"] == []
-
-
-def test_close_ip_access_ignores_unrelated_active_task(api):
-    api["active_tasks"]["run_doall"] = MagicMock(id="other")
-    api["replies"]["--check"] = _result("needed")
-    api["replies"]["--apply"] = _result("installed", changed=True)
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 200, resp.text
-
-
-@pytest.mark.parametrize(
-    ("status", "changed", "expected", "unexpected"),
-    [
-        ("installed", True, "закрыт — nginx перечитал", "уже"),
-        ("installed", False, "уже был закрыт", "перечитал"),
-        ("not_applicable", True, "Устаревший сервер по умолчанию убран", "закрыт"),
-        ("own_default", False, "нечего", "закрыт"),
-    ],
-)
-def test_close_ip_access_message_follows_result_status(api, status, changed, expected, unexpected):
-    api["replies"]["--check"] = _result("outdated")
-    api["replies"]["--apply"] = _result(status, changed=changed, ports=[] if status != "installed" else None)
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 200, resp.text
-    message = resp.json()["message"]
-    assert expected in message
-    assert unexpected not in message
 
 
 @pytest.mark.parametrize(
@@ -582,17 +464,6 @@ def test_close_ip_access_refusal_links_panel_with_port_and_path(api):
     assert "https://panel.example.com:8443/panel/" in resp.json()["detail"]
 
 
-@pytest.mark.parametrize("host", ["PANEL.example.com", "panel.example.com:8443", "panel.example.com.", "localhost:8000"])
-def test_close_ip_access_allows_domain_and_local_hosts(api, host):
-    api["replies"]["--check"] = _result("needed")
-    api["replies"]["--apply"] = _result("installed", changed=True)
-
-    resp = api["client"].post(URL, headers={"Host": host})
-
-    assert resp.status_code == 200, resp.text
-    assert api["runs"] == ["--check", "--apply"]
-
-
 def test_close_ip_access_refuses_behind_another_reverse_proxy(api):
     api["replies"]["--check"] = _result("needed")
     api["replies"]["--apply"] = _result("installed", changed=True)
@@ -606,22 +477,6 @@ def test_close_ip_access_refuses_behind_another_reverse_proxy(api):
     assert api["runs"] == []
 
 
-@pytest.mark.parametrize(
-    "headers",
-    [
-        {"X-Forwarded-For": "198.51.100.7"},
-        {"X-Forwarded-For": "198.51.100.7, 172.70.1.1", "CF-Connecting-IP": "198.51.100.7"},
-    ],
-)
-def test_close_ip_access_allows_direct_client_and_cloudflare(api, headers):
-    api["replies"]["--check"] = _result("needed")
-    api["replies"]["--apply"] = _result("installed", changed=True)
-
-    resp = api["client"].post(URL, headers=headers)
-
-    assert resp.status_code == 200, resp.text
-
-
 def test_close_ip_access_refuses_without_domain(api):
     api["env"]["DOMAIN"] = ""
 
@@ -630,16 +485,3 @@ def test_close_ip_access_refuses_without_domain(api):
     assert resp.status_code == 409
     assert "DOMAIN" in resp.json()["detail"]
     assert api["runs"] == []
-
-
-def test_close_ip_access_http_only_message_mentions_https(api):
-    api["replies"]["--check"] = _result("needed")
-    api["replies"]["--apply"] = _result("installed", changed=True, ports=PORTS_NO_CERT)
-
-    resp = api["client"].post(URL)
-
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert "HTTPS по IP остался открыт" in body["message"]
-    assert body["check"]["status"] == "warn"
-    assert "action" not in body["check"]

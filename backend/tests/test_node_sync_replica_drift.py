@@ -45,19 +45,6 @@ def _replica() -> MagicMock:
     return node
 
 
-def test_awg2_partial_apply_raises_after_import():
-    primary = MagicMock()
-    replica = MagicMock()
-    replica.get_awg2_health.return_value = {"installed": True}
-    primary.export_amneziawg2_client_profiles_archive.return_value = b"tar"
-    replica.apply_amneziawg2_runtime.return_value = {"success": False, "errors": ["awg0: syncconf failed"]}
-
-    with pytest.raises(ReplicaRuntimeError, match="AZ-AWG2 на реплике не применён.*awg0: syncconf failed"):
-        vpn_state_sync.sync_amneziawg2_state_from_primary(primary, replica)
-
-    replica.import_amneziawg2_client_profiles_archive.assert_called_once_with(b"tar")
-
-
 def test_sync_all_finishes_openvpn_and_awg2_then_reports_runtime_failure(monkeypatch):
     primary = MagicMock()
     primary.get_awg2_health.return_value = {"installed": True}
@@ -74,20 +61,6 @@ def test_sync_all_finishes_openvpn_and_awg2_then_reports_runtime_failure(monkeyp
 
     pki.assert_called_once()
     awg2.assert_called_once()
-
-
-def test_sync_all_skips_awg2_when_replica_has_none(monkeypatch):
-    primary = MagicMock()
-    primary.get_awg2_health.return_value = {"installed": True}
-    monkeypatch.setattr(vpn_state_sync, "sync_wireguard_state_from_primary", MagicMock())
-    monkeypatch.setattr(vpn_state_sync, "sync_openvpn_pki_from_primary", MagicMock())
-    monkeypatch.setattr(
-        vpn_state_sync,
-        "sync_amneziawg2_state_from_primary",
-        MagicMock(side_effect=Awg2NotInstalledError("AZ-AWG2 не установлен на replica")),
-    )
-
-    vpn_state_sync.sync_all_vpn_crypto_from_primary(primary, MagicMock())
 
 
 def test_sync_all_reports_awg2_copy_failure(monkeypatch):

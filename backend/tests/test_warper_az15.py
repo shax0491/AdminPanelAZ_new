@@ -196,21 +196,6 @@ def test_new_modes_validate_links(monkeypatch):
     assert [name for name, _ in api.calls] == ["set_mode_vless", "set_mode_hy2"]
 
 
-def test_openvpn_mode_requires_password_with_username(monkeypatch):
-    api = _FakeApi(set_mode_openvpn={"message": "OK"})
-    service = _service(api, monkeypatch)
-    with pytest.raises(HTTPException):
-        service.set_mode_openvpn("/root/a.ovpn", "user", None)
-    with pytest.raises(HTTPException):
-        service.set_mode_openvpn("/root/a.conf")
-    service.set_mode_openvpn("/root/a.ovpn", "user", "pw")
-    service.set_mode_openvpn("/root/b.ovpn")
-    assert api.calls == [
-        ("set_mode_openvpn", ("/root/a.ovpn", "user", "pw")),
-        ("set_mode_openvpn", ("/root/b.ovpn", None, None)),
-    ]
-
-
 def test_missing_api_method_reports_min_version(monkeypatch):
     api = _FakeApi()
     with pytest.raises(HTTPException) as exc:

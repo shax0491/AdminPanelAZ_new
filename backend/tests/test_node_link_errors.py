@@ -1,98 +1,19 @@
+"""Node link error classification: forbidden agent operations are not API-key auth errors."""
+
 from __future__ import annotations
 
-import httpx
-import pytest
-from fastapi import status
-
-from app.services import node_link_errors as link
-from app.services.node_health import NODE_AGENT_VERSION, build_health_payload
+from app.services import node_link_errors
 
 
-class _FakeService:
-    base_path = "/opt/antizapret"
+def test_forbidden_operation_error_is_not_api_key_auth_error():
+    code, message = node_link_errors.classify_http_status(
+        403, "Нет прав на запись в setup", mtls_enabled=False, from_agent=True
+    )
+    assert code == node_link_errors.CODE_ERROR
+    assert message == "Нет прав на запись в setup"
+    assert node_link_errors.http_status_for_code(code, upstream_status=403) == 403
 
-    def get_service_status(self):
-        return []
-
-    def get_antizapret_version(self):
-        return "test"
-
-    def get_server_ip(self):
-        return "1.2.3.4"
-
-
-def test_node_agent_version():
-    assert NODE_AGENT_VERSION == "1.26.0"
-
-
-def test_build_health_payload_includes_uptime_and_optional_tls():
-    payload = build_health_payload(_FakeService(), listen_tls=True)
-    assert "started_at" in payload
-    assert isinstance(payload["uptime_sec"], int)
-    assert payload["uptime_sec"] >= 0
-    assert payload["listen_tls"] is True
-    assert payload["agent_version"] == "1.26.0"
-
-
-def test_classify_401_is_node_auth():
-    code, message = link.classify_http_status(401, "nope", mtls_enabled=False)
-    assert code == link.CODE_AUTH
-    assert "X-Node-Key" in message
-
-
-def test_classify_http_status_ignores_incidental_ssl_substring():
-    # A successful HTTP response (even a 4xx one) proves the connection already
-    # worked - it must never be reclassified as a TLS mismatch just because the
-    # agent's own error text happens to contain "ssl"/"tls" (e.g. an install
-    # hint with `curl -fsSL ...`).
-    detail = "AZ-AWG2 не установлен. Установите: bash <(curl -fsSL https://example.com/install.sh)"
-    code, message = link.classify_http_status(409, detail, mtls_enabled=False)
-    assert code == link.CODE_ERROR
-    assert message == detail
-
-
-def test_classify_timeout():
-    code, _ = link.classify_request_error(httpx.TimeoutException("t"), mtls_enabled=False)
-    assert code == link.CODE_TIMEOUT
-    assert link.http_status_for_code(code) == status.HTTP_504_GATEWAY_TIMEOUT
-
-
-def test_classify_wrong_version_ssl():
-    exc = httpx.ConnectError("WRONG_VERSION_NUMBER")
-    code, message = link.classify_request_error(exc, mtls_enabled=False)
-    assert code == link.CODE_TLS_MISMATCH
-    assert "WRONG_VERSION_NUMBER" in message
-
-
-def test_raise_link_error_uses_502_for_auth():
-    with pytest.raises(Exception) as ei:
-        link.raise_link_error(link.CODE_AUTH, "bad key")
-    exc = ei.value
-    assert exc.status_code == status.HTTP_502_BAD_GATEWAY
-    assert exc.detail["code"] == link.CODE_AUTH
-
-
-def test_raise_link_error_preserves_upstream_404_for_node_error():
-    with pytest.raises(Exception) as ei:
-        link.raise_link_error(link.CODE_ERROR, "missing", upstream_status=404)
-    exc = ei.value
-    assert exc.status_code == 404
-    assert exc.detail["code"] == link.CODE_ERROR
-
-
-def test_raise_link_error_supports_ssh_codes():
-    with pytest.raises(Exception) as ei:
-        link.raise_link_error(link.CODE_SSH_UNREACHABLE, "ssh down")
-    exc = ei.value
-    assert exc.status_code == status.HTTP_502_BAD_GATEWAY
-    assert exc.detail["code"] == link.CODE_SSH_UNREACHABLE
-    assert exc.detail["hint"]
-
-
-def test_classify_ssh_error_from_code_attr():
-    class _Exc(Exception):
-        code = link.CODE_SSH_AUTH
-
-    code, message = link.classify_ssh_error(_Exc("bad key")) or ("", "")
-    assert code == link.CODE_SSH_AUTH
-    assert "bad key" in message
+    auth_code, _ = node_link_errors.classify_http_status(
+        403, "Доступ запрещён с вашего IP", mtls_enabled=False, from_agent=True
+    )
+    assert auth_code == node_link_errors.CODE_AUTH

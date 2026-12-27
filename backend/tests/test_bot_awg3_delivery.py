@@ -44,9 +44,9 @@ def test_other_types_use_node_files():
     assert files[0]["protocol"] == "amneziawg2"
 
 
-def test_awg2_and_awg3_labelled_as_amneziawg():
-    assert classify_config_profile_groups([{"protocol": "amneziawg3"}], VpnType.amneziawg3) == frozenset({"awg"})
-    assert classify_config_profile_groups([{"protocol": "amneziawg2"}], VpnType.amneziawg2) == frozenset({"awg"})
+def test_awg2_and_awg3_have_their_own_groups():
+    assert classify_config_profile_groups([{"protocol": "amneziawg3"}], VpnType.amneziawg3) == frozenset({"awg3"})
+    assert classify_config_profile_groups([{"protocol": "amneziawg2"}], VpnType.amneziawg2) == frozenset({"awg2"})
 
 
 def test_awg3_install_instruction_names_supported_apps():

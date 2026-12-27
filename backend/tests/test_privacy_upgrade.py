@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -10,10 +11,9 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base
-from app.models import AppSetting, User, UserConfigAccess, UserRole
+from app.models import AdminPanelNotification, User, UserConfigAccess, UserRole
 from app.services import privacy_upgrade
 from app.services.app_setting_store import _get_setting, _set_setting
-from app.services.qr_download import is_stored_pin_hash, verify_pin
 
 
 @pytest.fixture()
@@ -35,6 +35,27 @@ def db(session_factory):
         session.close()
 
 
+def test_nginx_privacy_init_survives_clean_sudo_environment(tmp_path, monkeypatch):
+    root = tmp_path / "panel test"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "nginx-common.sh").write_text(
+        'nginx_common_init() { [[ "$ROOT_DIR" == "$PWD" && "$ENV_FILE" == "$PWD/backend/.env" ]]; }\n'
+        'nginx_ensure_privacy_log() { [[ "$DOMAIN" == "panel.example" ]]; }\n'
+    )
+    monkeypatch.setattr(privacy_upgrade, "_PROJECT_ROOT", root)
+    monkeypatch.setattr(privacy_upgrade, "_ENV_FILE", root / "backend" / ".env")
+    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(domain="panel.example", behind_nginx=True))
+
+    def clean_env_run(argv, **kwargs):
+        assert argv[:3] == ["sudo", "-n", "bash"]
+        kwargs["env"] = {"PATH": str(tmp_path)}
+        return subprocess.run(["/bin/bash", *argv[3:]], **kwargs)
+
+    runner = SimpleNamespace(run=clean_env_run, TimeoutExpired=subprocess.TimeoutExpired)
+    monkeypatch.setattr(privacy_upgrade, "subprocess", runner)
+    assert privacy_upgrade.ensure_nginx_privacy_log()
+
+
 def _seed_pre_2266(db) -> User:
     """DB state mimicking an install before privacy upgrade."""
     user = User(username="grantee", password_hash="x", role=UserRole.user)
@@ -42,7 +63,6 @@ def _seed_pre_2266(db) -> User:
     db.flush()
     db.add(UserConfigAccess(user_id=user.id, config_group="ivan"))
     db.add(UserConfigAccess(user_id=user.id, config_group="fam*"))
-    _set_setting(db, "qr_download_pin", "654321")  # plain text
     _set_setting(db, "telegram_chat_id", "101,-100999")
     _set_setting(db, "telegram_bot_token", "123:ABC")
     _set_setting(db, "telegram_bot_interactive_enabled", "true")
@@ -64,8 +84,7 @@ def _snapshot(db, user_id: int) -> dict:
     return {
         "grants": _grant_groups(db, user_id),
         "prefix_marker": _get_setting(db, "config_access_explicit_prefix", ""),
-        "pin_is_hash": is_stored_pin_hash(_get_setting(db, "qr_download_pin", "")),
-        "pin_verifies": verify_pin("654321", _get_setting(db, "qr_download_pin", "")),
+        "prefix_reverted": _get_setting(db, "config_access_prefix_rewrite_reverted", ""),
         "webhook_secret_required": _get_setting(db, "telegram_webhook_secret_required", ""),
         "webhook_privacy_upgraded": _get_setting(db, privacy_upgrade.WEBHOOK_PRIVACY_UPGRADED, ""),
         "group_pause_warned": _get_setting(db, "backup_group_pause_warned", ""),
@@ -105,11 +124,11 @@ def test_privacy_upgrade_twice_same_end_state(monkeypatch, db):
     first = privacy_upgrade.run_privacy_upgrade(db)
     snap1 = _snapshot(db, user.id)
 
-    assert first["grants_changed"] == 1
-    assert snap1["grants"] == ["fam*", "ivan*"]
+    assert first["grants_changed"] == 0
+    assert first["grants_restored"] == 0
+    assert snap1["grants"] == ["fam*", "ivan"]
     assert snap1["prefix_marker"] == "1"
-    assert snap1["pin_is_hash"] is True
-    assert snap1["pin_verifies"] is True
+    assert snap1["prefix_reverted"] == "1"
     assert snap1["webhook_secret_required"] in ("1", "true")
     assert snap1["webhook_privacy_upgraded"] == "1"
     assert snap1["group_pause_warned"] == "1"
@@ -125,9 +144,46 @@ def test_privacy_upgrade_twice_same_end_state(monkeypatch, db):
 
     assert snap2 == snap1
     assert second["grants_changed"] == 0
-    assert second["pin_migrated"] is False
     assert len(webhook_calls) == 1  # no second setWebhook
     assert len(nginx_calls) == 1
+
+
+def test_privacy_upgrade_narrows_grants_rewritten_by_old_release(monkeypatch, db):
+    """Install that already ran the 2.27.0 rewrite: name* goes back to name, one bell row."""
+    user = _seed_pre_2266(db)
+    db.query(UserConfigAccess).delete()
+    db.add(UserConfigAccess(user_id=user.id, config_group="ivan*"))
+    db.add(UserConfigAccess(user_id=user.id, config_group="fam*"))
+    _set_setting(db, "config_access_explicit_prefix", "1")
+    db.commit()
+
+    monkeypatch.setattr(
+        privacy_upgrade,
+        "get_webhook_info_sync",
+        lambda _token: (True, {"url": "https://panel.example/api/telegram/webhook/oldsec"}),
+    )
+    monkeypatch.setattr(privacy_upgrade, "set_webhook_sync", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr(privacy_upgrade, "ensure_nginx_privacy_log", lambda: True)
+    monkeypatch.setattr(
+        "app.services.admin_notify.admin_notify_service.send_settings_change",
+        lambda *_a, **_k: None,
+    )
+
+    first = privacy_upgrade.run_privacy_upgrade(db)
+    assert first["grants_changed"] == 0
+    assert first["grants_restored"] == 2
+    assert _grant_groups(db, user.id) == ["fam", "ivan"]
+    assert _get_setting(db, "config_access_prefix_rewrite_reverted", "") == "1"
+
+    rows = db.query(AdminPanelNotification).all()
+    assert len(rows) == 1
+    assert rows[0].event_type == "config_access_grants_reverted"
+    assert "grantee" in rows[0].message
+
+    second = privacy_upgrade.run_privacy_upgrade(db)
+    assert second["grants_restored"] == 0
+    assert _grant_groups(db, user.id) == ["fam", "ivan"]
+    assert db.query(AdminPanelNotification).count() == 1
 
 
 def test_webhook_failure_does_not_require_secret_or_silence_bot(monkeypatch, db):
@@ -153,9 +209,8 @@ def test_webhook_failure_does_not_require_secret_or_silence_bot(monkeypatch, db)
     assert _get_setting(db, "telegram_webhook_secret_required", "") != "true"
     assert _get_setting(db, "telegram_webhook_secret_required", "") != "1"
     assert _get_setting(db, privacy_upgrade.WEBHOOK_PRIVACY_UPGRADED, "") != "1"
-    # Grants / PIN still applied
+    # Grants still applied
     assert _get_setting(db, "config_access_explicit_prefix", "") == "1"
-    assert is_stored_pin_hash(_get_setting(db, "qr_download_pin", ""))
 
 
 def test_webhook_skipped_when_not_registered(monkeypatch, db):
@@ -232,14 +287,14 @@ def test_nginx_privacy_log_subprocess_gets_root_dir_and_env_file(monkeypatch):
     captured: dict = {}
 
     def fake_run(cmd, **kwargs):
-        captured["env"] = kwargs["env"]
         captured["cmd"] = cmd
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(privacy_upgrade.subprocess, "run", fake_run)
 
     assert privacy_upgrade.ensure_nginx_privacy_log() is True
-    # sudo -n сбрасывает окружение, поэтому переменные должны быть в самой команде
-    assert f"ROOT_DIR={privacy_upgrade._PROJECT_ROOT}" in captured["cmd"]
-    assert captured["env"]["ROOT_DIR"] == str(privacy_upgrade._PROJECT_ROOT)
-    assert captured["env"]["ENV_FILE"].replace("\\", "/").endswith("backend/.env")
+    # sudo -n сбрасывает окружение, поэтому значения передаются аргументами команды
+    root, env_file, domain = captured["cmd"][-3:]
+    assert root == str(privacy_upgrade._PROJECT_ROOT)
+    assert env_file.replace("\\", "/").endswith("backend/.env")
+    assert domain == "panel.example.test"

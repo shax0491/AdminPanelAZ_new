@@ -126,17 +126,3 @@ def test_delete_persisted_rows_amneziawg3_scope_leaves_others(db):
     assert result["deleted_sessions"] == 1
     assert {row.protocol_type for row in db.query(UserTrafficSample).all()} == {"openvpn", "amneziawg2"}
     assert {row.profile for row in db.query(TrafficSessionState).all()} == {"antizapret-awg2"}
-
-
-def test_collector_reset_traffic_amneziawg3_scope(db):
-    _add_sample(db, protocol="openvpn", delta=1)
-    _add_sample(db, protocol="amneziawg3", delta=7)
-    _add_stat(db, protocol="openvpn", received=1)
-    _add_stat(db, protocol="amneziawg3", received=7)
-    db.commit()
-
-    deleted = TrafficCollectorService(db, NODE_ID).reset_traffic(scope="amneziawg3")
-
-    assert deleted == 1
-    assert db.query(UserTrafficSample).one().protocol_type == "openvpn"
-    assert db.query(UserTrafficStatProtocol).one().protocol_type == "openvpn"

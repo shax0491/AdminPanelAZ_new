@@ -21,6 +21,7 @@ from app.models import (
     NodeStatus,
     OpenVpnAccessPolicy,
     User,
+    UserReminderLog,
     UserRole,
     UserTrafficSample,
     UserTrafficStatProtocol,
@@ -229,8 +230,8 @@ def test_enforce_unblocks_only_user_traffic_limit_keeps_manual(db, node, monkeyp
     )
     db.add(u)
     db.commit()
-    cfg_a = _make_config(db, node, u, "eve-a")
-    cfg_b = _make_config(db, node, u, "eve-b")
+    _make_config(db, node, u, "eve-a")
+    _make_config(db, node, u, "eve-b")
     _make_policy_row(db, node, "eve-a", reason="user_traffic_limit", permanent=True)
     _make_policy_row(db, node, "eve-b", reason="manual_permanent", permanent=True)
     db.commit()
@@ -395,4 +396,91 @@ def test_patch_null_clears_limit_and_lifts_block(api, db, node, regular_user):
     assert regular_user.traffic_limit_bytes is None
     assert regular_user.traffic_limit_blocked is False
     row = db.query(OpenVpnAccessPolicy).filter_by(node_id=node.id, client_name="ivan").one()
+    assert row.block_reason != "user_traffic_limit"
+
+
+def test_reminder_is_sent_outside_transaction_and_persisted(db, node, monkeypatch):
+    class _Features:
+        def is_enabled(self, key):
+            return True
+
+    u = User(
+        username="carol",
+        password_hash="x",
+        role="user",
+        is_active=True,
+        can_create_configs=True,
+        panel_login_enabled=True,
+        provision_state="unmanaged",
+        traffic_limit_bytes=100,
+        traffic_counter_reset_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        telegram_id="777",
+    )
+    db.add(u)
+    db.commit()
+    monkeypatch.setattr("app.services.user_traffic_limit.get_feature_service", lambda: _Features())
+    consumed = {"value": 90}
+    monkeypatch.setattr("app.services.user_traffic_limit.user_consumed_bytes", lambda db, user: consumed["value"])
+    in_transaction: list[bool] = []
+    monkeypatch.setattr(
+        "app.services.user_traffic_limit._notify_owner",
+        lambda db, user, text: in_transaction.append(db.in_transaction()),
+    )
+
+    reconcile_user_traffic_limits(db)
+    db.rollback()
+
+    assert in_transaction == [False]
+
+    # Через двое суток тот же порог не повторяется, 95% приходит один раз и без 80% следом.
+    db.query(UserReminderLog).update({UserReminderLog.sent_at: datetime.utcnow() - timedelta(days=2)})
+    db.commit()
+    assert reconcile_user_traffic_limits(db)["reminded"] == 0
+    consumed["value"] = 96
+    assert reconcile_user_traffic_limits(db)["reminded"] == 1
+    consumed["value"] = 85
+    assert reconcile_user_traffic_limits(db)["reminded"] == 0
+
+
+def test_patch_zero_clears_limit_instead_of_storing_zero(api, db, regular_user):
+    regular_user.traffic_limit_bytes = 1000
+    db.commit()
+
+    r = api.patch(f"/api/users/{regular_user.id}", json={"traffic_limit_bytes": 0})
+
+    assert r.status_code == 200, r.text
+    db.refresh(regular_user)
+    assert regular_user.traffic_limit_bytes is None
+
+
+def test_reconcile_treats_legacy_zero_limit_as_no_limit(db, node, monkeypatch):
+    monkeypatch.setattr(
+        "app.services.user_traffic_limit.get_feature_service", lambda: _FeatureService(True)
+    )
+    user = User(
+        username="zero-limit",
+        password_hash="x",
+        role="user",
+        is_active=True,
+        can_create_configs=True,
+        panel_login_enabled=True,
+        provision_state="unmanaged",
+        traffic_limit_bytes=0,
+        traffic_limit_blocked=True,
+        traffic_counter_reset_at=datetime.now(timezone.utc) - timedelta(days=1),
+    )
+    db.add(user)
+    db.commit()
+    cfg = _make_config(db, node, user, "zero-limit")
+    _make_policy_row(db, node, "zero-limit", reason="user_traffic_limit", permanent=True)
+
+    result = reconcile_user_traffic_limits(db)
+    db.refresh(user)
+    db.refresh(cfg)
+
+    assert result["blocked"] == 0, result
+    assert result["unblocked"] == 1, result
+    assert user.traffic_limit_bytes is None
+    assert user.traffic_limit_blocked is False
+    row = db.query(OpenVpnAccessPolicy).filter_by(node_id=node.id, client_name="zero-limit").one()
     assert row.block_reason != "user_traffic_limit"

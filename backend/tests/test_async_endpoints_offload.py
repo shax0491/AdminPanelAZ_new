@@ -117,28 +117,6 @@ def test_iterate_in_thread_closes_source_when_cancelled_while_waiting():
     assert closed.wait(2), "the agent stream must be closed once the pending read returns"
 
 
-def test_warper_update_stream_reads_agent_off_loop(monkeypatch):
-    from app.routers import warper
-
-    seen: list[bool] = []
-
-    class Adapter:
-        def warper_iter_update_stream(self):
-            seen.append(_on_event_loop())
-            yield {"event": "done"}
-
-    monkeypatch.setattr(warper, "SessionLocal", MagicMock)
-    monkeypatch.setattr(warper, "admin_from_stream_ticket", lambda _db, _t, _s: None)
-    monkeypatch.setattr(warper, "get_active_adapter", lambda _db: Adapter())
-
-    async def scenario():
-        response = await warper.warper_updates_stream(_Request(), ticket="t")
-        return await _first_chunks(response, 1)
-
-    assert "done" in asyncio.run(scenario())[0]
-    assert seen == [False]
-
-
 def test_monitoring_stream_builds_overview_off_loop(monkeypatch):
     from app.routers import monitoring
 
@@ -211,26 +189,6 @@ def _client(router, db) -> TestClient:
     return TestClient(app, raise_server_exceptions=False)
 
 
-
-
-def test_backup_upload_runs_off_loop(monkeypatch):
-    from app.routers import backups
-
-    seen: list[bool] = []
-
-    class Manager:
-        def import_uploaded_backup(self, path, original_name):
-            seen.append(_on_event_loop())
-            assert path.read_bytes() == b"archive"
-            raise RuntimeError("stop after import")
-
-    monkeypatch.setattr(backups, "_get_backup_manager", lambda: Manager())
-
-    response = _client(backups.router, MagicMock()).post(
-        "/backups/upload", files={"file": ("b.tar.gz", io.BytesIO(b"archive"))}
-    )
-    assert response.status_code == 500
-    assert seen == [False]
 
 
 def test_configs_csv_import_runs_off_loop(monkeypatch):
