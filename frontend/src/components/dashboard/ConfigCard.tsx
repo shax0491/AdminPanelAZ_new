@@ -206,9 +206,9 @@ function formatConnectionMeta(online: boolean | null): MetaRow {
   )
 }
 
-function formatLocalIpMeta(localIp?: string | null): MetaRow {
+function formatLocalIpMeta(localIp?: string | null, empty = '—'): MetaRow {
   const value = (localIp || '').trim()
-  return metaRow('localIp', Network, 'Локальный IP', value || '—', 'default', true, undefined, true)
+  return metaRow('localIp', Network, 'Локальный IP', value || empty, 'default', Boolean(value), undefined, true)
 }
 
 function buildCompactMeta(
@@ -260,7 +260,8 @@ function buildCompactMeta(
     )
   }
 
-  rows.push(formatLocalIpMeta(localIp ?? config.local_ip))
+  // OpenVPN раздаёт адреса при подключении: пока клиент не подключался, адреса нет.
+  rows.push(formatLocalIpMeta(localIp ?? config.local_ip, config.vpn_type === 'openvpn' ? 'при подключении' : undefined))
 
   const trafficGroup = tab === 'openvpn' ? openvpnGroup : null
   rows.push(formatTrafficMeta(policy, trafficGroup))
