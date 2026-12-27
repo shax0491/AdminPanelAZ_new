@@ -236,6 +236,8 @@ def _relay_port_for(own_port: str, native_port: str) -> str:
     """Порт реле под порт профиля: «relay:6201» даёт 6201 профилю AntiZapret и 6200 обычному VPN."""
     if not _is_relay_port(own_port):
         return own_port
+    if _is_relay_port(native_port):  # файл уже с портами реле (повторная обработка): слой остаётся тем же
+        return str(int(own_port) // 100 * 100 + int(native_port) % 100)
     native = _OVPN_PORT_ALIASES.get(native_port, native_port)
     return relay_endpoint(f"relay:{own_port}", native)[1] if int(native) in RELAY_NATIVE_PORTS else own_port
 

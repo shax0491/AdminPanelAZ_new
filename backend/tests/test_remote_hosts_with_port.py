@@ -97,3 +97,14 @@ def test_amneziawg_redirect_ports_go_to_relay():
     assert relay_endpoint("relay.example:6201", "52443") == ("relay.example", "6203")
     assert relay_endpoint("relay.example:6201", "52080") == ("relay.example", "6202")
     assert relay_endpoint("de.example", "52443") == ("de.example", "52443")
+
+
+def test_relay_only_hosts_keep_vpn_port_on_second_pass():
+    from app.services.openvpn_remote_hosts import apply_openvpn_remote_hosts
+
+    hosts = ["relay.example:6201", "192.0.2.5:6201"]
+    once = apply_openvpn_remote_hosts("client\nremote node.example 50080 udp4\n", hosts)
+
+    assert "remote relay.example 6200 udp4\n" in once
+    assert "6201" not in once
+    assert apply_openvpn_remote_hosts(once, hosts) == once
