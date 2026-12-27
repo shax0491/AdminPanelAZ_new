@@ -31,7 +31,7 @@
 |------------|--------------|----------|
 | `APP_ENV` | `development` | `production` включает проверку секретов и усиленную политику паролей |
 | `SECRET_KEY` | *(слабый)* | JWT и шифрование API-ключей узлов; **обязателен** в production (≥32 символа) |
-| `REQUIRE_PRODUCTION_SECRETS` | `true` | Отказ запуска при слабых секретах в production |
+| `REQUIRE_PRODUCTION_SECRETS` | `true` | Отказ запуска при слабых секретах в production; дефолтный пароль администратора `admin` блокируется независимо от флага |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | TTL access JWT (короткий) |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | TTL refresh-токена (httpOnly cookie) |
 | `REFRESH_TOKEN_COOKIE_SECURE` | `false` | Cookie только по HTTPS (включите в production) |
@@ -135,14 +135,7 @@
 
 ### Ручная генерация (legacy / отладка)
 
-> Ручная настройка через `scripts/generate-mtls-certs.sh` устарела — используйте кнопку в UI.
-
-```bash
-sudo chmod +x scripts/generate-mtls-certs.sh
-sudo ./scripts/generate-mtls-certs.sh /etc/adminpanelaz/mtls
-```
-
-Затем включите переменные в `backend/.env` и `backend/node_agent.env` (см. вывод скрипта) и перезапустите панель и node agent. Для новых установок предпочтительнее per-node включение из панели.
+Ручная генерация сертификатов mTLS через отдельный скрипт больше не поддерживается — включайте mTLS per-node кнопкой в UI (раздел выше).
 
 ## Rate limit при нескольких uvicorn workers
 
