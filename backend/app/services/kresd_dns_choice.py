@@ -48,7 +48,7 @@ _DNS_LABELS: dict[str, str] = {
     "comss_dns": "Comss (доп. проксирование)",
     "geohide_dns": "GeoHide (доп. проксирование)",
 }
-_DNS_BRANCH = re.compile(r"dns\s*==\s*(\d+)\s+then\s*\n?\s*return\s+([A-Za-z_][\w.]*)")
+_DNS_BRANCH = re.compile(r"dns\s*==\s*(\d+)\s+then\s*\n?\s*return\s+([A-Za-z_]\w*_dns)\b")
 
 _ANTIZAPRET_LINE = re.compile(r"^(local\s+antizapret_dns\s*=\s*)(\d+)([^\n]*)$", re.MULTILINE)
 _VPN_LINE = re.compile(r"^(local\s+vpn_dns\s*=\s*)(\d+)([^\n]*)$", re.MULTILINE)

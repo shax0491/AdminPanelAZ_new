@@ -168,3 +168,9 @@ def test_apply_rolls_back_when_kresd_fails(service, monkeypatch):
     assert exc.value.status_code == 400
     assert (service.knot_resolver_dir / "kresd.conf").read_text(encoding="utf-8") == KRESD_CONF
     assert (service.base_path / "setup").read_text(encoding="utf-8") == SETUP
+
+
+def test_unknown_branch_format_keeps_named_options():
+    content = "if dns == 3 then\n\treturn policy.FORWARD({'192.0.2.1'})\nend\n"
+
+    assert choice.antizapret_dns_options(content) == choice.ANTIZAPRET_DNS_OPTIONS
