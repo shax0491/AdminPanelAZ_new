@@ -49,7 +49,7 @@ from app.services.node_manager import (
     node_metadata_dict,
 )
 from app.services.node_compare_metrics import extract_cidr_routes_count, get_traffic_totals_by_node
-from app.services.proxy_noc_enrich import get_mappings_for_proxy, match_client_ip, normalize_proxy_host
+from app.services.proxy_noc_enrich import get_mappings_for_proxy, match_client_ip, resolve_proxy_host
 from app.services.resource_metrics import get_latest_samples_by_node
 from app.services.wireguard_status import wireguard_peer_is_online as _wg_is_online
 
@@ -321,21 +321,19 @@ def _load_proxy_noc_context(db: Session) -> tuple[set[str], dict[str, list[dict[
     if not is_proxy_nodes_enabled(db):
         return set(), {}
 
-    by_ip = {
-        proxy_ip: node
-        for node in db.query(Node).filter(Node.node_kind == NODE_KIND_PROXY).all()
-        if (proxy_ip := normalize_proxy_host(node.host))
-    }
-    online = {proxy_ip: node for proxy_ip, node in by_ip.items() if not _known_offline(node)}
-    mappings = _ask_nodes(
-        list(online.values()),
-        # Copy list — get_mappings_for_proxy may return a shared cached reference.
-        lambda node: list(get_mappings_for_proxy(lambda _node_id: get_proxy_adapter(node), node.id)),
-    )
-    proxy_ips = set(by_ip)
-    mappings_by_proxy_ip = {proxy_ip: [] for proxy_ip in by_ip} | dict(zip(online, mappings, strict=True))
+    def _ask(node: Node) -> tuple[str | None, list[dict[str, Any]]]:
+        proxy_ip = resolve_proxy_host(node.host)
+        if not proxy_ip or _known_offline(node):
+            return proxy_ip, []
+        return proxy_ip, get_mappings_for_proxy(lambda _node_id: get_proxy_adapter(node), node.id)
 
-    return proxy_ips, mappings_by_proxy_ip
+    # Несколько прокси могут стоять за одним адресом (разные порты агента) — их записи складываются.
+    mappings_by_proxy_ip: dict[str, list[dict[str, Any]]] = {}
+    for proxy_ip, mappings in _ask_nodes(db.query(Node).filter(Node.node_kind == NODE_KIND_PROXY).all(), _ask):
+        if proxy_ip:
+            mappings_by_proxy_ip.setdefault(proxy_ip, []).extend(mappings)
+
+    return set(mappings_by_proxy_ip), mappings_by_proxy_ip
 
 
 def _match_endpoint_proxy(

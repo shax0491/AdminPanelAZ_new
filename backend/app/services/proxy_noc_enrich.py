@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import socket
 from typing import Any, Callable
 
 from app.services.ip_geo import parse_client_endpoint
@@ -12,6 +13,7 @@ from app.services.node_remote_cache import get_cached_monitoring_overview
 logger = logging.getLogger(__name__)
 
 PROXY_MAPPINGS_CACHE_TTL_SEC = 45
+PROXY_HOST_CACHE_TTL_SEC = 300
 
 
 def normalize_proxy_host(host: str) -> str | None:
@@ -28,6 +30,25 @@ def normalize_proxy_host(host: str) -> str | None:
     if addr.version != 4:
         return None
     return str(addr)
+
+
+def resolve_proxy_host(host: str) -> str | None:
+    """IPv4 of the proxy node: a literal as is, a domain name through DNS (cached)."""
+    literal = normalize_proxy_host(host)
+    name = (host or "").strip()
+    if literal or not name:
+        return literal
+
+    def _lookup() -> str | None:
+        try:
+            return socket.getaddrinfo(name, None, socket.AF_INET)[0][4][0]
+        except OSError:
+            return None
+
+    address, _from_cache = get_cached_monitoring_overview(
+        f"proxy:host:{name}", PROXY_HOST_CACHE_TTL_SEC, _lookup, share_build=True
+    )
+    return address
 
 
 def match_client_ip(
