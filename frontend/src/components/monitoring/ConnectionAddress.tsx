@@ -158,7 +158,7 @@ export function collectMonitoringGeoConnections(
 export function NodeScopeBadge({ nodeName }: { nodeName?: string | null }) {
   if (!nodeName) return null
   return (
-    <Badge variant="outline" className="text-[10px]">
+    <Badge variant="outline" className="max-w-full whitespace-normal break-all text-[10px]">
       {nodeName}
     </Badge>
   )

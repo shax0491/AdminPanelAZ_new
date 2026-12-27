@@ -692,19 +692,19 @@ export default function MonitoringConnectionsList({
         ))}
         desktop={
           <Table
-            className="w-full table-fixed"
+            className="w-full min-w-[1180px] table-fixed"
             containerClassName="max-h-[70vh] overflow-auto rounded-xl border"
             caption="Активные VPN-подключения"
           >
             <TableHeader className="sticky top-0 z-10 bg-card">
               <TableRow className="hover:bg-transparent">
-                <TableHead className="w-[86px] text-xs uppercase tracking-wide">Протокол</TableHead>
-                {showNodeColumn && <TableHead className="w-[90px]">Узел</TableHead>}
-                <TableHead className="w-[140px] xl:w-[200px]" aria-sort={ariaSort('client')}>
+                <TableHead className="w-[104px] text-xs uppercase tracking-wide">Протокол</TableHead>
+                {showNodeColumn && <TableHead className="w-[160px]">Узел</TableHead>}
+                <TableHead className="w-[150px]" aria-sort={ariaSort('client')}>
                   <SortHeader label={NOC_SORT_LABELS.client} sortKey="client" active={sortKey === 'client'} dir={sortDir} onSort={handleSort} />
                 </TableHead>
-                <TableHead className="w-[140px]">Адрес / локация</TableHead>
-                <TableHead className="w-[90px]">{COL_VPN_IP}</TableHead>
+                <TableHead className="w-[190px]">Адрес / локация</TableHead>
+                <TableHead className="w-[130px]">{COL_VPN_IP}</TableHead>
                 <TableHead className="w-[120px] text-right" aria-sort={ariaSort('traffic')}>
                   <SortHeader label={NOC_SORT_LABELS.traffic} sortKey="traffic" active={sortKey === 'traffic'} dir={sortDir} onSort={handleSort} className="justify-end" />
                 </TableHead>
@@ -740,7 +740,7 @@ export default function MonitoringConnectionsList({
                     </div>
                   </TableCell>
                   {showNodeColumn && (
-                    <TableCell className="text-sm">
+                    <TableCell className="break-words text-sm">
                       <NodeCell row={row} />
                     </TableCell>
                   )}
@@ -784,7 +784,7 @@ export default function MonitoringConnectionsList({
                       proxyResolved={row.proxyResolved}
                     />
                   </TableCell>
-                  <TableCell className="font-mono text-sm">{row.vpnIp}</TableCell>
+                  <TableCell className="break-words font-mono text-sm">{row.vpnIp}</TableCell>
                   <TableCell className="text-right font-mono text-sm tabular-nums">
                     <div className="flex items-center justify-end gap-1">
                       <ArrowDownToLine size={13} className="text-primary" />
