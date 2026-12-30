@@ -1283,6 +1283,8 @@ class AntiZapretService:
             units = ["kresd@1"]
             if before is None or after is None or after[1] != before[1]:
                 units.append("kresd@2")
+                if "'^3'" in previous:  # Proxy DNS берёт тот же набор, что kresd@2
+                    units.append("kresd@3")
             conf_path.write_text(updated, encoding="utf-8")
             error: str | None = None
             for unit in units:
@@ -1313,8 +1315,9 @@ class AntiZapretService:
         except OSError as exc:
             warnings.append(f"setup не обновлён ({exc}): следующий setup.sh спросит DNS заново")
 
-        # up.sh строит DNAT/DoT-правила по VPN_DNS — их применяет перезапуск antizapret.
-        if vpn_option_before != str(vpn):
+        # up.sh строит DNAT/DoT-правила по VPN_DNS, а по набору kresd@2/@3 решает, выводить ли DNS
+        # в WARP, — и то и другое применяет перезапуск antizapret.
+        if vpn_option_before != str(vpn) or "kresd@2" in restarted:
             error = self._restart_antizapret()
             if error is None:
                 restarted.append("antizapret")

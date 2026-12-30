@@ -5,6 +5,7 @@ AntiZapret keeps the choice in two lines of ``kresd.conf``:
     local antizapret_dns = 1 -- AntiZapret VPN DNS
     local vpn_dns = 2 -- Full VPN DNS
 
+AntiZapret-VPN_new names the same lines ``dns1`` / ``dns2``; both spellings are supported.
 ``setup.sh`` rewrites them with ``sed`` while installing and nothing re-applies
 ``ANTIZAPRET_DNS`` / ``VPN_DNS`` from ``setup`` at runtime (``up.sh`` reads only ``VPN_DNS``
 for the DNAT/DoT rules). The panel therefore patches the same two lines and restarts
@@ -50,8 +51,8 @@ _DNS_LABELS: dict[str, str] = {
 }
 _DNS_BRANCH = re.compile(r"dns\s*==\s*(\d+)\s+then\s*\n?\s*return\s+([A-Za-z_]\w*_dns)\b")
 
-_ANTIZAPRET_LINE = re.compile(r"^(local\s+antizapret_dns\s*=\s*)(\d+)([^\n]*)$", re.MULTILINE)
-_VPN_LINE = re.compile(r"^(local\s+vpn_dns\s*=\s*)(\d+)([^\n]*)$", re.MULTILINE)
+_ANTIZAPRET_LINE = re.compile(r"^(local\s+(?:antizapret_dns|dns1)\s*=\s*)(\d+)([^\n]*)$", re.MULTILINE)
+_VPN_LINE = re.compile(r"^(local\s+(?:vpn_dns|dns2)\s*=\s*)(\d+)([^\n]*)$", re.MULTILINE)
 
 
 def antizapret_dns_options(content: str | None) -> tuple[tuple[str, str], ...]:
@@ -125,7 +126,7 @@ def with_dns_choice(content: str, *, antizapret: int, vpn: int) -> str:
         raise KresdDnsChoiceError("VPN_DNS: допустимо 1–2")
     if read_dns_choice(content) is None:
         raise KresdDnsChoiceError(
-            "в kresd.conf нет строк local antizapret_dns / local vpn_dns — обновите AntiZapret-VPN на узле"
+            "в kresd.conf нет строк local antizapret_dns / vpn_dns (или dns1 / dns2) — обновите AntiZapret-VPN на узле"
         )
     vpn_value = effective_vpn_dns(antizapret, vpn)
     updated = _ANTIZAPRET_LINE.sub(lambda m: f"{m.group(1)}{antizapret}{m.group(3)}", content, count=1)

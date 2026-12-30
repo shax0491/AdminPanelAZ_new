@@ -158,6 +158,8 @@
 
 ### 🐛 Fixed
 
+- **Выбор DNS в «Конфиг AntiZapret»** работает и с `kresd.conf` от AntiZapret-VPN_new (`local dns1` / `local dns2`); при смене набора полного VPN перезапускается и `kresd@3` (Proxy DNS).
+- **Страница DNS:** «утечка» больше не показывается, когда полный VPN намеренно выходит с IP узла (`VPN_WARP=1`): для заблокированных доменов проверяется `kresd@3`, `kresd@2` — только если полный VPN тоже идёт через WARP/Proton.
 - **Скилл `react-best-practices` не подхватывался агентом** — во frontmatter стояло `name: vercel-react-best-practices` при каталоге `.cursor/skills/react-best-practices`, поэтому DSH скилл не видел; имя приведено к имени каталога.
 
 - **Узлы / очередь запросов к агенту** — панель сериализует HTTP-вызовы к одному `host:port` агента: раньше выдача, health, traffic, policy sync и обзор UI били в `:9100` одновременно и на слабом узле делили CPU/диск агента, а ответы доходили до таймаута 120 с и UI выглядел зависшим. Фоновые циклы (health, traffic, метрики, WG-политики, cert-sync, awg2-expire, buffer-guard) при занятом слоте узел пропускают, а не ждут; интерактивный запрос ждёт не дольше 20 с и получает ошибку `node_busy` («узел занят») вместо потока, висящего до таймаута. Долгие операции (сборка патча OpenVPN до 30 минут, бэкапы, `configs/apply`, `system/update`, warper resync) и Telegram-relay слот не занимают — иначе один такой вызов замораживал бы весь UI узла. Запись в БД вынесена из-под слота, чтобы ожидание не сталкивалось с write-транзакцией SQLite (`node_http_gate.py`, `node_adapter.py`, `node_link_errors.py`, воркеры, регрессионный тест `test_node_http_gate.py`).

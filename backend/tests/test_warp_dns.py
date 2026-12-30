@@ -96,19 +96,31 @@ def test_alternative_client_ip_labels():
     assert rows[0]["label"] == "AntiZapret VPN"
 
 
+WARP = ("10.2.0.2", ["warp-antizapret"] * 3)
+SERVER = (None, ["eth0"])
+
+
 def _status(**kwargs):
-    base = dict(enabled=True, warp_active=True, dns2="2", outgoing2="10.2.0.2", kresd2_devs=["warp-antizapret"] * 3)
-    base.update(kwargs)
-    return warp_dns.evaluate_status(**base)[0]
+    return warp_dns.evaluate_status(**{"enabled": True, "dns2": "2", "checks": {3: WARP}, **kwargs})[0]
 
 
 def test_evaluate_status():
     assert _status() == "ok"
     assert _status(enabled=False) == "off"
-    assert _status(warp_active=False) == "no_warp"
+    assert _status(checks={}) == "no_warp"
     assert _status(dns2="1") == "russian_set"
-    assert _status(outgoing2=None, kresd2_devs=["eth0"]) == "leak"
-    assert _status(kresd2_devs=["warp-antizapret", "eth0"]) == "leak"
+    assert _status(checks={3: SERVER}) == "leak"
+    assert _status(checks={3: ("10.2.0.2", ["warp-antizapret", "eth0"])}) == "leak"
+    assert _status(checks={2: SERVER, 3: WARP}) == "leak"
+
+
+def test_warp_instances_follow_the_layers():
+    new, old = KRESD_CONF + "string.match(systemd_instance, '^3')", KRESD_CONF
+    # полный VPN с IP узла: DNS kresd@2 с IP узла - не утечка, проверяется только kresd@3
+    assert warp_dns.warp_instances({"ANTIZAPRET_WARP": "2", "VPN_WARP": "1"}, new) == [3]
+    assert warp_dns.warp_instances({"ANTIZAPRET_WARP": "2", "VPN_WARP": "2"}, new) == [2, 3]
+    assert warp_dns.warp_instances({"ANTIZAPRET_WARP": "2", "VPN_WARP": "1"}, old) == [2]
+    assert warp_dns.warp_instances({}, new) == []
 
 
 def test_mode_class_ignores_warp_dns_rule():

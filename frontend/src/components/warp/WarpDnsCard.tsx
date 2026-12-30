@@ -107,7 +107,9 @@ export default function WarpDnsCard({ nodeId }: { nodeId: number | null }) {
   }, [nodeId])
 
   const badge = data ? STATUS_BADGE[data.status] : null
-  const kresd2 = data?.kresd['kresd@2']
+  // kresd@3 (заблокированные домены) есть с октября 2026; на старых узлах его роль у kresd@2
+  const proxyName = data?.kresd['kresd@3'] ? 'kresd@3' : 'kresd@2'
+  const proxyKresd = data?.kresd[proxyName]
 
   return (
     <Card>
@@ -134,10 +136,10 @@ export default function WarpDnsCard({ nodeId }: { nodeId: number | null }) {
                 <span className="text-sm text-muted-foreground">{data.status_text}</span>
               </div>
               <p className="text-xs text-muted-foreground">
-                Наборы DNS: kresd@1 (российские домены) — {data.dns1 || '?'}, kresd@2 (заблокированные домены, WARP,
-                полный VPN) — {data.dns2 || '?'}. Адрес источника kresd@2:{' '}
-                <span className="font-mono">{kresd2?.outgoing ?? 'адрес сервера'}</span>
-                {kresd2 && !kresd2.reachable && ' (kresd@2 не ответил на управляющий сокет)'}
+                Наборы DNS: kresd@1 (российские домены) — {data.dns1 || '?'}, {proxyName} (заблокированные домены) и
+                kresd@2 (полный VPN) — {data.dns2 || '?'}. Адрес источника {proxyName}:{' '}
+                <span className="font-mono">{proxyKresd?.outgoing ?? 'адрес сервера'}</span>
+                {proxyKresd && !proxyKresd.reachable && ` (${proxyName} не ответил на управляющий сокет)`}
               </p>
             </div>
 

@@ -174,3 +174,27 @@ def test_unknown_branch_format_keeps_named_options():
     content = "if dns == 3 then\n\treturn policy.FORWARD({'192.0.2.1'})\nend\n"
 
     assert choice.antizapret_dns_options(content) == choice.ANTIZAPRET_DNS_OPTIONS
+
+
+FORK_CONF = """\
+local dns1 = 1
+local dns2 = 2
+local proxy_dns = dns2 -- Proxy DNS (kresd@3)
+elseif string.match(systemd_instance, '^3') then
+"""
+
+
+def test_fork_line_names_are_supported(service):
+    conf = service.knot_resolver_dir / "kresd.conf"
+    conf.write_text(FORK_CONF, encoding="utf-8")
+    assert service.get_dns_servers()["supported"] is True
+
+    result = service.apply_dns_servers(antizapret=3, vpn=1)
+
+    assert conf.read_text(encoding="utf-8") == FORK_CONF.replace("dns1 = 1", "dns1 = 3").replace("dns2 = 2", "dns2 = 3")
+    assert result["restarted"] == ["kresd@1", "kresd@2", "kresd@3", "antizapret"]
+
+
+def test_fork_defaults_are_not_rewritten():
+    # setup.sh при ANTIZAPRET_DNS=1 и VPN_DNS=1 оставляет dns2 = 2 - повторное сохранение ничего не меняет
+    assert choice.with_dns_choice(FORK_CONF, antizapret=1, vpn=1) == FORK_CONF

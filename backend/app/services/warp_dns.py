@@ -2,9 +2,11 @@
 клиентов перехватывает сервер.
 
 Клиентский DNS отвечает локальный kresd, а его запросы к внешним резолверам - трафик самого
-сервера. kresd@1 (российские резолверы) ходит с адреса сервера всегда. kresd@2 (зарубежные:
-домены из proxy.rpz/warp.rpz и DNS полного VPN) при ANTIZAPRET_WARP_DNS=y up.sh выводит в WARP:
-адрес источника = адрес WARP-интерфейса, правило "from <адрес>" ведёт в его таблицу. По умолчанию
+сервера. kresd@1 (российские резолверы) ходит с адреса сервера всегда. Зарубежные при
+ANTIZAPRET_WARP_DNS=y up.sh выводит в WARP: адрес источника = адрес WARP-интерфейса, правило
+"from <адрес>" ведёт в его таблицу. kresd@3 (заблокированные домены) идёт туда при
+ANTIZAPRET_WARP=2-4, kresd@2 (DNS полного VPN) - при VPN_WARP=2-4; полный VPN с IP узла и его DNS
+с IP узла - норма, а не утечка. На старых установках без kresd@3 обе роли у kresd@2. По умолчанию
 опция выключена, как у апстрима.
 
 Всё читается только из ядра и kresd (ip route get, управляющий сокет kresd, счётчики iptables),
@@ -24,7 +26,7 @@ from app.services.warp_geo import _read_setup_file
 
 KRESD_CONF = Path("/etc/knot-resolver/kresd.conf")
 FALLBACK_LUA = Path("/usr/lib/knot-resolver/kres_modules/fallback.lua")
-KRESD_CONTROL = {1: "/run/knot-resolver/control/1", 2: "/run/knot-resolver/control/2"}
+KRESD_CONTROL = {1: "/run/knot-resolver/control/1", 2: "/run/knot-resolver/control/2", 3: "/run/knot-resolver/control/3"}
 
 # Наборы DNS, которые up.sh выводит в WARP: 2 Cloudflare/Quad9/ControlD/UltraDNS, 4 Google, 5 AdGuard.
 # Российские (1 MSK-IX/НСДИ/ТТК, 3 Яндекс, 6-8 Comss/XBox/GeoHide) остаются на адресе сервера.
@@ -167,32 +169,45 @@ def parse_dns_counters(nat_save: str, mangle_save: str, client_prefix: str = "10
     }
 
 
-def _warp_active(raw: dict[str, str]) -> bool:
-    return raw.get("ANTIZAPRET_WARP", "1") in ("2", "3", "4") or raw.get("VPN_WARP", "1") in ("2", "3", "4")
+_WARP_MODES = ("2", "3", "4")
+
+
+def warp_instances(raw: dict[str, str], conf_text: str) -> list[int]:
+    """Какие kresd обязаны ходить через WARP при этом setup и этой версии kresd.conf."""
+    az = raw.get("ANTIZAPRET_WARP", "1") in _WARP_MODES
+    vpn = raw.get("VPN_WARP", "1") in _WARP_MODES
+    if "'^3'" not in conf_text:
+        return [2] if az or vpn else []
+    return [instance for instance, wanted in ((2, vpn), (3, az)) if wanted]
 
 
 def evaluate_status(
-    *, enabled: bool, warp_active: bool, dns2: str, outgoing2: str | None, kresd2_devs: list[str | None]
+    *, enabled: bool, dns2: str, checks: dict[int, tuple[str | None, list[str | None]]]
 ) -> tuple[str, str]:
-    """(код, пояснение). Коды: off / no_warp / russian_set / ok / leak."""
+    """(код, пояснение). Коды: off / no_warp / russian_set / ok / leak.
+
+    checks: {номер kresd, который обязан идти через WARP: (адрес источника, интерфейсы до резолверов)}.
+    """
     if not enabled:
         return "off", "Выключено (как у апстрима): kresd ходит к резолверам с IP сервера. Включить — ANTIZAPRET_WARP_DNS=y"
-    if not warp_active:
+    if not checks:
         return "no_warp", "Включено, но WARP не используется (режимы WARP = 1): выводить DNS некуда"
+    names = ", ".join(f"kresd@{instance}" for instance in checks)
     if dns2 not in FOREIGN_DNS_SETS:
-        return "russian_set", f"Набор DNS kresd@2 = {dns2 or '?'} (российский): через WARP не выводится, иначе резолверы не отвечают"
-    devs = [dev for dev in kresd2_devs if dev]
-    if outgoing2 and devs and all(dev.startswith("warp-") for dev in devs):
-        return "ok", f"Зарубежный DNS (kresd@2) идёт через WARP с адреса {outgoing2}"
-    if not outgoing2:
-        return "leak", "Утечка: kresd@2 отправляет запросы с IP сервера (адрес WARP не задан — WARP не поднят или up.sh не применён)"
-    return "leak", "Утечка: часть запросов kresd@2 уходит мимо WARP"
+        return "russian_set", f"Набор DNS {names} = {dns2 or '?'} (российский): через WARP не выводится, иначе резолверы не отвечают"
+    for instance, (outgoing, all_devs) in checks.items():
+        devs = [dev for dev in all_devs if dev]
+        if not outgoing:
+            return "leak", f"Утечка: kresd@{instance} отправляет запросы с IP сервера (адрес WARP не задан — WARP не поднят или up.sh не применён)"
+        if not devs or not all(dev.startswith("warp-") for dev in devs):
+            return "leak", f"Утечка: часть запросов kresd@{instance} уходит мимо WARP"
+    sources = ", ".join(dict.fromkeys(str(outgoing) for outgoing, _devs in checks.values()))
+    return "ok", f"Зарубежный DNS ({names}) идёт через WARP с адреса {sources}"
 
 
 def dns_diagnostics(antizapret_path: Path) -> dict:
     raw = _read_setup_file(antizapret_path)
     enabled = raw.get("ANTIZAPRET_WARP_DNS", "").strip().lower() == "y"
-    warp_active = _warp_active(raw)
     client_prefix = "172" if raw.get("ALTERNATIVE_CLIENT_IP", "n") == "y" else "10"
 
     conf_text = KRESD_CONF.read_text(encoding="utf-8", errors="replace") if KRESD_CONF.is_file() else ""
@@ -201,18 +216,20 @@ def dns_diagnostics(antizapret_path: Path) -> dict:
     choice = parse_dns_choice(conf_text)
     fallback = parse_fallback_resolvers(fallback_text)
 
-    reachable1, outgoing1 = read_kresd_outgoing(1)
-    reachable2, outgoing2 = read_kresd_outgoing(2)
+    expected = warp_instances(raw, conf_text)
+    instances = (1, 2, 3) if "'^3'" in conf_text else (1, 2)
+    kresd = {instance: read_kresd_outgoing(instance) for instance in instances}
 
     resolvers: list[dict] = []
-    kresd2_devs: list[str | None] = []
-    for instance, set_key, outgoing in ((1, "dns1", outgoing1), (2, "dns2", outgoing2)):
+    devs: dict[int, list[str | None]] = {instance: [] for instance in instances}
+    for instance, (_reachable, outgoing) in kresd.items():
+        set_key = "dns1" if instance == 1 else "dns2"
         set_number = choice.get(set_key, "")
         for role, ips in (("основной", sets.get(set_number, [])), ("fallback", fallback)):
             for ip in ips:
                 dev = route_dev(ip, outgoing)
-                if instance == 2 and role == "основной":
-                    kresd2_devs.append(dev)
+                if role == "основной":
+                    devs[instance].append(dev)
                 resolvers.append({
                     "instance": f"kresd@{instance}",
                     "set": set_number,
@@ -223,20 +240,20 @@ def dns_diagnostics(antizapret_path: Path) -> dict:
                 })
 
     status_code, status_text = evaluate_status(
-        enabled=enabled, warp_active=warp_active, dns2=choice.get("dns2", ""),
-        outgoing2=outgoing2, kresd2_devs=kresd2_devs,
+        enabled=enabled, dns2=choice.get("dns2", ""),
+        checks={instance: (kresd[instance][1], devs[instance]) for instance in expected},
     )
     counters = parse_dns_counters(_iptables_save("nat"), _iptables_save("mangle"), client_prefix)
     return {
         "status": status_code,
         "status_text": status_text,
         "enabled": enabled,
-        "warp_active": warp_active,
+        "warp_active": bool(expected),
         "dns1": choice.get("dns1", ""),
         "dns2": choice.get("dns2", ""),
         "kresd": {
-            "kresd@1": {"reachable": reachable1, "outgoing": outgoing1},
-            "kresd@2": {"reachable": reachable2, "outgoing": outgoing2},
+            f"kresd@{instance}": {"reachable": reachable, "outgoing": outgoing}
+            for instance, (reachable, outgoing) in kresd.items()
         },
         "resolvers": resolvers,
         "counters": counters,
