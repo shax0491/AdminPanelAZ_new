@@ -722,6 +722,9 @@ class NodeAdapter(ABC):
     def get_warp_dns(self) -> dict: ...
 
     @abstractmethod
+    def get_node_watch(self, after: int, limits: dict[str, int]) -> dict: ...
+
+    @abstractmethod
     def get_mtproxy_status(self) -> dict: ...
 
     @abstractmethod
@@ -1273,6 +1276,11 @@ class LocalNodeAdapter(NodeAdapter):
         from app.services.warp_dns import dns_diagnostics
 
         return dns_diagnostics(self._service.base_path)
+
+    def get_node_watch(self, after: int, limits: dict[str, int]) -> dict:
+        from app.services.node_watch import read_node_watch
+
+        return read_node_watch(after, limits)
 
     def get_mtproxy_status(self) -> dict:
         from app.services.mtproxy_monitor import collect_mtproxy_status
@@ -2861,6 +2869,9 @@ class RemoteNodeAdapter(NodeAdapter):
 
     def get_warp_dns(self) -> dict:
         return self._request("GET", "/warp-geo/dns", timeout=30.0)
+
+    def get_node_watch(self, after: int, limits: dict[str, int]) -> dict:
+        return self._request("POST", "/node-watch", json={"after": after, "limits": limits}, timeout=15.0)
 
     def get_mtproxy_status(self) -> dict:
         return self._request("GET", "/mtproxy/status", timeout=40.0)

@@ -101,10 +101,10 @@ def _timezone_suffix(dt: datetime) -> str:
     return f"UTC{sign}{hours}"
 
 
-def format_notify_when(tz_name: str | None = None) -> str:
+def format_notify_when(tz_name: str | None = None, moment: datetime | None = None) -> str:
     """Return 'YYYY-MM-DD HH:MM <zone>' for notification footers."""
     resolved = _normalize_timezone_name(tz_name)
-    now_utc = datetime.now(timezone.utc)
+    now_utc = moment or datetime.now(timezone.utc)
     if resolved:
         tz = ZoneInfo(resolved)
         local = now_utc.astimezone(tz)

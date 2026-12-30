@@ -31,6 +31,7 @@ from app.services.shared_helpers import as_utc as _as_utc
 from app.services.shared_helpers import format_avg_peak as _format_resource_avg_peak
 from app.services.feature_guards import get_feature_service
 from app.services.feature_toggles import is_awg2_enabled, is_awg3_enabled
+from app.services.node_watch import relay_loss_by_node
 from app.services.node_compare_metrics import get_traffic_totals_by_node
 from app.services.notify_time import _timezone_suffix, format_notify_when, resolve_notify_timezone
 from app.services.protocols import protocol_badge, protocol_from_profile
@@ -308,11 +309,24 @@ def _format_session_count(value: float | int | None) -> str:
     return str(int(value))
 
 
+def _is_relay(node: Node) -> bool:
+    return (node.node_kind or "").strip().lower() == "proxy"
+
+
+def _relay_loss(db: Session, node: Node) -> dict | None:
+    """Потери реле «RU3_DE1» = замеры «ru3» сторожа relay-watch на связанном VPN-узле."""
+    if not _is_relay(node) or node.linked_vpn_node_id is None:
+        return None
+    for relay, loss in relay_loss_by_node(db, node.linked_vpn_node_id).items():
+        if node.name.casefold().startswith(f"{relay.casefold()}_"):
+            return loss
+    return None
+
+
 def build_noc_summary(db: Session) -> dict:
     """Aggregate NOC metrics from DB without live node adapter calls."""
-    # VPN-узлы и «только MTProxy» сверху, RU-прокси (relay) - в конце списка
-    nodes = sorted(db.query(Node).order_by(Node.id.asc()).all(),
-                   key=lambda n: ((n.node_kind or "").strip().lower() == "proxy", n.id))
+    # VPN-узлы и «только MTProxy» сверху, RU-прокси (relay) - в конце списка; внутри - по имени
+    nodes = sorted(db.query(Node).all(), key=lambda n: (_is_relay(n), n.name.casefold()))
     latest_metrics = get_latest_samples_by_node(db)
     traffic_totals = get_traffic_totals_by_node(db)
     awg2_enabled = is_awg2_enabled(db)
@@ -367,6 +381,8 @@ def build_noc_summary(db: Session) -> dict:
                 "node_id": node.id,
                 "name": node.name,
                 "status": node.status.value,
+                "is_relay": _is_relay(node),
+                "relay_loss": _relay_loss(db, node),
                 "openvpn": sessions["openvpn"],
                 "wireguard": sessions["wireguard"],
                 "amneziawg2": awg2_count,
@@ -416,14 +432,6 @@ def _format_period_window(since: datetime, until: datetime, *, period: str, tz_n
     tz = start_dt.tzinfo
     suffix = _timezone_suffix(start_dt) if isinstance(tz, ZoneInfo) else "UTC"
     return f"{start_dt.strftime('%d.%m')} — {end_dt.strftime('%d.%m')} {suffix} (7 дн.)"
-
-
-def _period_average_label(period: str) -> str:
-    return "среднее за 7 дн." if period == "weekly" else "среднее за день"
-
-
-def _period_peak_label(period: str) -> str:
-    return "пик за 7 дн." if period == "weekly" else "пик за день"
 
 
 def _traffic_by_node_period(db: Session, *, since: datetime, until: datetime) -> dict[int, int]:
@@ -753,182 +761,138 @@ def _format_incident_line(incident: dict, *, tz_name: str | None = None) -> str:
     return f"• {name} · {when}"
 
 
+def _avg_peak(avg: float | None, peak: float | None) -> str | None:
+    if avg is None:
+        return None
+    return f"{avg:.0f}/{peak:.0f}%" if peak is not None else f"{avg:.0f}%"
+
+
+def _resource_line(values: dict, *, avg_suffix: str) -> str:
+    parts = [
+        f"{label} {text}"
+        for label, field in (("CPU", "cpu"), ("RAM", "memory"), ("диск", "disk"))
+        if (text := _avg_peak(values.get(f"{field}_{avg_suffix}"), values.get(f"{field}_peak")))
+    ]
+    return " · ".join(parts)
+
+
+def _session_line(values: dict, summary: dict, *, prefix: str = "") -> str:
+    protocols = [("OVPN", "openvpn"), ("WG", "wireguard")]
+    if summary.get("awg2_enabled"):
+        protocols.append(("AWG2", "amneziawg2"))
+    if summary.get("awg3_enabled"):
+        protocols.append(("AWG3", "amneziawg3"))
+    return " · ".join(
+        f"{label} {_format_session_count(values.get(prefix + field, 0))}/{values.get(f'{prefix}{field}_peak', 0)}"
+        for label, field in protocols
+    )
+
+
+def _short_node_name(name: str) -> str:
+    """«de1.example.com» → «DE1»; IP-адреса и имена без точек остаются как есть."""
+    head, dot, _tail = name.partition(".")
+    return html.escape(head.upper() if dot and not head.isdigit() else name)
+
+
+def _relay_lines(relays: list[dict]) -> list[str]:
+    """Одна строка, если всё спокойно; строка на реле - только при офлайне, потерях или трафике."""
+    online = sum(1 for relay in relays if relay.get("status") == NodeStatus.online.value)
+    details = []
+    lossy = False
+    for relay in relays:
+        is_online = relay.get("status") == NodeStatus.online.value
+        loss = relay.get("relay_loss") or {}
+        # Один потерянный ping из 50 раз в сутки - шум: смотрим среднее, округлённое до процента
+        average = round(float(loss.get("avg") or 0))
+        lossy = lossy or average > 0
+        parts = [
+            "" if is_online else "офлайн",
+            f"потери {average}% (макс. {loss.get('max', 0):g}%)" if average else "",
+            human_bytes(relay.get("period_traffic_bytes")) if relay.get("period_traffic_bytes") else "",
+        ]
+        if any(parts):
+            icon = "🔴" if not is_online else "🟡" if average else "🟢"
+            details.append(f"{icon} {html.escape(str(relay.get('name')))} · {' · '.join(filter(None, parts))}")
+    measured = any(relay.get("relay_loss") for relay in relays)
+    icon = "🔴" if online < len(relays) else "🟡" if lossy else "🟢"
+    tail = " · есть потери" if lossy else " · потерь нет" if measured else ""
+    return [f"{icon} Реле: <b>{online}/{len(relays)}</b> online{tail}", *details]
+
+
 def format_noc_report_message(
     report_data: dict,
     *,
     client_timezone: str | None = None,
 ) -> str:
-    period = str(report_data.get("period") or "daily")
+    """Шапка (4 строки) → предупреждения, если есть → топ клиентов → узлы по 2 строки → реле."""
+    weekly = str(report_data.get("period") or "daily") == "weekly"
     summary = report_data.get("summary") or report_data
     since = report_data.get("period_start")
     until = report_data.get("period_end")
+    traffic_window = "7 дн." if weekly else "24 ч"
+    nodes = summary.get("nodes") or []
 
-    period_label = "еженедельная" if period == "weekly" else "ежедневная"
-    traffic_window = "7 дн." if period == "weekly" else "24 ч"
-    average_label = _period_average_label(period)
-    peak_label = _period_peak_label(period)
-    when = format_notify_when(client_timezone)
-
+    window = format_notify_when(client_timezone)
+    if weekly and isinstance(since, datetime) and isinstance(until, datetime):
+        window = _format_period_window(since, until, period="weekly", tz_name=client_timezone)
+    all_online = summary["nodes_online"] == summary["nodes_total"]
+    totals = [
+        f"{'🟢' if all_online else '🔴'} Узлы <b>{summary['nodes_online']}/{summary['nodes_total']}</b>"
+    ]
+    if traffic := human_bytes(summary.get("period_traffic_bytes")):
+        delta = summary.get("traffic_delta_pct")
+        compare = str(report_data.get("compare_label") or "к прошлому периоду")
+        totals.append(f"трафик <b>{traffic}</b>" + (f" ({delta} {compare})" if delta else ""))
     lines = [
-        f"📊 <b>NOC сводка ({period_label})</b>",
-        f"🕐 {when}",
+        f"📊 <b>NOC за {'неделю' if weekly else 'сутки'}</b> · {window}",
+        " · ".join(totals),
+        f"👥 {_session_line(summary, summary, prefix='total_')}",
     ]
-    if isinstance(since, datetime) and isinstance(until, datetime):
-        lines.append(
-            f"📅 Период: {_format_period_window(since, until, period=period, tz_name=client_timezone)}"
-        )
-    lines.append("")
-    lines.append(f"Узлы: <b>{summary['nodes_online']}/{summary['nodes_total']}</b> online")
-    awg2_enabled = bool(summary.get("awg2_enabled"))
-    session_avg_parts = [
-        f"{protocol_badge('openvpn')} <b>{_format_session_count(summary['total_openvpn'])}</b>",
-        f"{protocol_badge('wireguard')} <b>{_format_session_count(summary['total_wireguard'])}</b>",
-    ]
-    session_peak_parts = [
-        f"{protocol_badge('openvpn')} <b>{summary.get('total_openvpn_peak', 0)}</b>",
-        f"{protocol_badge('wireguard')} <b>{summary.get('total_wireguard_peak', 0)}</b>",
-    ]
-    if awg2_enabled:
-        session_avg_parts.append(
-            f"{protocol_badge('amneziawg2')} <b>{_format_session_count(summary.get('total_amneziawg2', 0))}</b>"
-        )
-        session_peak_parts.append(
-            f"{protocol_badge('amneziawg2')} <b>{summary.get('total_amneziawg2_peak', 0)}</b>"
-        )
-    if bool(summary.get("awg3_enabled")):
-        session_avg_parts.append(
-            f"AWG3 <b>{_format_session_count(summary.get('total_amneziawg3', 0))}</b>"
-        )
-        session_peak_parts.append(
-            f"AWG3 <b>{summary.get('total_amneziawg3_peak', 0)}</b>"
-        )
-    lines.append(f"Сессии, {average_label}: {' · '.join(session_avg_parts)}")
-    lines.append(f"Макс. одновременно, {peak_label}: {' · '.join(session_peak_parts)}")
-
-    period_traffic_label = human_bytes(summary.get("period_traffic_bytes"))
-    if period_traffic_label:
-        traffic_line = f"Трафик за {traffic_window}: <b>{period_traffic_label}</b>"
-        delta_pct = summary.get("traffic_delta_pct")
-        compare_label = str(report_data.get("compare_label") or "к прошлому периоду")
-        if delta_pct:
-            traffic_line += f" ({delta_pct} {compare_label})"
-        lines.append(traffic_line)
-
-    cumulative_label = human_bytes(summary.get("total_traffic_bytes"))
-    if cumulative_label and period == "weekly":
-        lines.append(f"Накопительно: {cumulative_label}")
-
-    resource_fleet = summary.get("resource_fleet") or {}
-    resource_parts: list[str] = []
-    cpu_label = _format_resource_avg_peak(resource_fleet.get("cpu_avg"), resource_fleet.get("cpu_peak"))
-    if cpu_label:
-        resource_parts.append(f"CPU {cpu_label}")
-    ram_label = _format_resource_avg_peak(resource_fleet.get("memory_avg"), resource_fleet.get("memory_peak"))
-    if ram_label:
-        resource_parts.append(f"RAM {ram_label}")
-    disk_label = _format_resource_avg_peak(resource_fleet.get("disk_avg"), resource_fleet.get("disk_peak"))
-    if disk_label:
-        resource_parts.append(f"Диск {disk_label}")
-    if resource_parts:
-        lines.append(f"Ресурсы (среднее / пик): {' · '.join(resource_parts)}")
+    if resources := _resource_line(summary.get("resource_fleet") or {}, avg_suffix="avg"):
+        lines.append(f"🖥 {resources}")
 
     traffic_sync = report_data.get("traffic_sync") or {}
-    lag_seconds = traffic_sync.get("lag_seconds")
     if traffic_sync.get("stale"):
         lines.append(
-            f"⚠️ Сбор трафика устарел · последний сэмпл {_format_lag_duration(lag_seconds)}"
+            f"⚠️ Сбор трафика устарел · последний замер {_format_lag_duration(traffic_sync.get('lag_seconds'))}"
         )
-    elif lag_seconds is not None:
-        lines.append(f"📡 Сбор трафика · {_format_lag_duration(lag_seconds)}")
-
     traffic_limit = report_data.get("traffic_limit") or {}
     blocked_now = int(traffic_limit.get("blocked_now") or 0)
     blocks_in_period = int(traffic_limit.get("blocks_in_period") or 0)
     if blocked_now or blocks_in_period:
-        limit_parts = []
-        if blocked_now:
-            limit_parts.append(f"<b>{blocked_now}</b> сейчас")
-        if blocks_in_period:
-            limit_parts.append(f"<b>{blocks_in_period}</b> за {traffic_window}")
-        lines.append(f"🚫 Лимит трафика: {' · '.join(limit_parts)}")
-
-    offline_nodes = [
-        html.escape(str(node.get("name")))
-        for node in summary.get("nodes") or []
-        if node.get("status") != NodeStatus.online.value and node.get("name")
-    ]
-    if offline_nodes:
-        lines.append(f"🔴 Офлайн: <b>{', '.join(offline_nodes)}</b>")
-
+        lines.append(
+            f"🚫 Лимит трафика: <b>{blocked_now}</b> сейчас · <b>{blocks_in_period}</b> за {traffic_window}"
+        )
     incidents = report_data.get("incidents") or []
     if incidents:
-        lines.append("")
-        lines.append(f"⚠️ Алерты: <b>{len(incidents)}</b> срабатываний")
-        for incident in incidents[:3]:
-            lines.append(_format_incident_line(incident, tz_name=client_timezone))
+        lines.append(f"⚠️ Алерты: <b>{len(incidents)}</b>")
+        lines.extend(_format_incident_line(incident, tz_name=client_timezone) for incident in incidents[:3])
         if len(incidents) > 3:
             lines.append(f"… и ещё {len(incidents) - 3}")
+    if cidr_failures := report_data.get("cidr_failures") or []:
+        lines.append(_format_cidr_failures_line(cidr_failures))
 
-    cidr_failures = report_data.get("cidr_failures") or []
-    if period == "weekly" or cidr_failures:
-        if cidr_failures:
-            lines.append(_format_cidr_failures_line(cidr_failures))
-        elif period == "weekly":
-            lines.append("🌐 CIDR: без ошибок")
+    if top_clients := report_data.get("top_clients") or []:
+        lines += ["", f"<b>Топ клиентов за {traffic_window}</b>"]
+        ranked = sorted(top_clients, key=lambda client: int(client.get("traffic_bytes") or 0), reverse=True)
+        for idx, client in enumerate(ranked, start=1):
+            volume = human_bytes(client.get("traffic_bytes")) or "0 B"
+            lines.append(f"{idx}. {html.escape(str(client.get('common_name') or '—'))} — {volume}")
 
-    top_clients = report_data.get("top_clients") or []
-    if top_clients:
-        lines.append("")
-        lines.append(f"<b>Топ клиентов ({traffic_window}):</b>")
-        for idx, client in enumerate(top_clients, start=1):
-            client_label = human_bytes(client.get("traffic_bytes")) or "0 B"
-            lines.append(f"{idx}. {html.escape(str(client.get('common_name') or '—'))} — {client_label}")
-
-    nodes = summary.get("nodes") or []
-    multi_node = int(summary.get("nodes_total") or 0) > 1
-    lines.append("")
+    lines += ["", "<b>Узлы</b> (среднее/пик)"]
     for node in nodes:
-        status_icon = "🟢" if node.get("status") == NodeStatus.online.value else "🔴"
-        parts = [
-            f"{protocol_badge('openvpn')} {_format_session_count(node.get('openvpn', 0))} (макс. {node.get('openvpn_peak', 0)})",
-            f"{protocol_badge('wireguard')} {_format_session_count(node.get('wireguard', 0))} (макс. {node.get('wireguard_peak', 0)})",
-        ]
-        if awg2_enabled:
-            parts.append(
-                f"{protocol_badge('amneziawg2')} {_format_session_count(node.get('amneziawg2', 0))}"
-                f" (макс. {node.get('amneziawg2_peak', 0)})"
-            )
-        if bool(summary.get("awg3_enabled")):
-            parts.append(
-                f"AWG3 {_format_session_count(node.get('amneziawg3', 0))}"
-                f" (макс. {node.get('amneziawg3_peak', 0)})"
-            )
-        if node.get("cpu_percent") is not None:
-            cpu_peak = node.get("cpu_peak")
-            if cpu_peak is not None:
-                parts.append(f"CPU {node['cpu_percent']}% (пик {cpu_peak:g}%)")
-            else:
-                parts.append(f"CPU {node['cpu_percent']}%")
-        if node.get("memory_percent") is not None:
-            ram_peak = node.get("memory_peak")
-            if ram_peak is not None:
-                parts.append(f"RAM {node['memory_percent']}% (пик {ram_peak:g}%)")
-            else:
-                parts.append(f"RAM {node['memory_percent']}%")
-        if node.get("disk_percent") is not None:
-            disk_peak = node.get("disk_peak")
-            if disk_peak is not None:
-                parts.append(f"Диск {node['disk_percent']}% (пик {disk_peak:g}%)")
-            else:
-                parts.append(f"Диск {node['disk_percent']}%")
-        if multi_node:
-            node_period = human_bytes(node.get("period_traffic_bytes"))
-            if node_period:
-                parts.append(f"{node_period}/{traffic_window}")
-        lines.append(
-            f"{status_icon} <b>{html.escape(str(node.get('name')))}</b>, {average_label} · {' · '.join(parts)}"
-        )
-
+        if node.get("is_relay"):
+            continue
+        icon = "🟢" if node.get("status") == NodeStatus.online.value else "🔴"
+        head = [f"{icon} <b>{_short_node_name(str(node.get('name')))}</b>"]
+        if volume := human_bytes(node.get("period_traffic_bytes")):
+            head.append(volume)
+        if resources := _resource_line(node, avg_suffix="percent"):
+            head.append(resources)
+        lines.append(" · ".join(head))
+        lines.append(f"    {_session_line(node, summary)}")
+    if relays := [node for node in nodes if node.get("is_relay")]:
+        lines += ["", *_relay_lines(relays)]
     return "\n".join(lines)
 
 

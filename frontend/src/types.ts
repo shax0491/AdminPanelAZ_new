@@ -1058,6 +1058,8 @@ export interface AdminNotifySettings {
   events: AdminNotifyEventItem[]
   groups?: AdminNotifyGroupInfo[]
   node_offline_grace_seconds: number
+  /** Пороги сторожей узлов: relay_loss_max (%), disk_max (%), cert_days (дни). */
+  node_watch_limits?: Record<string, number>
 }
 
 /** GET /users/telegram-linked — минимальная строка для страницы Telegram. */

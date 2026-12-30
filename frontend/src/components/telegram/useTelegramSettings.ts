@@ -63,6 +63,7 @@ export function useTelegramSettings() {
   const [acceptAccessRequests, setAcceptAccessRequests] = useState(false)
   const [pendingRequestCap, setPendingRequestCap] = useState(50)
   const [nodeOfflineGraceMinutes, setNodeOfflineGraceMinutes] = useState('3')
+  const [nodeWatchLimits, setNodeWatchLimits] = useState<Record<string, number>>({})
   const [saving, setSaving] = useState(false)
   const [savingInteractive, setSavingInteractive] = useState(false)
   const [savingAccessRequests, setSavingAccessRequests] = useState(false)
@@ -109,6 +110,7 @@ export function useTelegramSettings() {
     setNotifyRecipientIdsState(notify.recipient_user_ids ?? [])
     setEventToggles(Object.fromEntries(notify.events.map((e) => [e.key, e.enabled])))
     setNodeOfflineGraceMinutes(graceSecondsToMinutes(notify.node_offline_grace_seconds))
+    setNodeWatchLimits(notify.node_watch_limits ?? {})
   }, [])
 
   /** Только список администраторов: набранные настройки не трогаются. */
@@ -215,8 +217,11 @@ export function useTelegramSettings() {
     for (const [key, saved] of savedEvents) {
       if (Boolean(eventToggles[key]) !== saved) return true
     }
+    if (Object.entries(adminNotify.node_watch_limits ?? {}).some(([key, saved]) => nodeWatchLimits[key] !== saved)) {
+      return true
+    }
     return nodeOfflineGraceMinutes.trim() !== graceSecondsToMinutes(adminNotify.node_offline_grace_seconds)
-  }, [adminNotify, notifyRecipientsAll, notifyRecipientIds, eventToggles, nodeOfflineGraceMinutes])
+  }, [adminNotify, notifyRecipientsAll, notifyRecipientIds, eventToggles, nodeOfflineGraceMinutes, nodeWatchLimits])
   const hasUnsavedChanges = useMemo(() => {
     if (notifySettingsDirty || botToken || oidcClientSecret) return true
     if (!settings) return false
@@ -325,6 +330,7 @@ export function useTelegramSettings() {
           recipient_user_ids_all: notifyRecipientsAll,
           events: eventToggles,
           ...(graceChanged ? { node_offline_grace_seconds: graceMinutes * 60 } : {}),
+          ...(adminNotify?.node_watch_limits ? { node_watch_limits: nodeWatchLimits } : {}),
         }),
         tgChanged ? updateTelegramSettings(tgPatch) : Promise.resolve(settings),
       ])
@@ -537,6 +543,8 @@ export function useTelegramSettings() {
     setEventToggles,
     nodeOfflineGraceMinutes,
     setNodeOfflineGraceMinutes,
+    nodeWatchLimits,
+    setNodeWatchLimits,
     saving,
     savingInteractive,
     savingNotify,

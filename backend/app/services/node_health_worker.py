@@ -14,6 +14,7 @@ from app.services.node_key_rotation import complete_pending_key_rotation
 from app.services.node_manager import check_node_health, update_node_from_health
 from app.services.dual_stack_panel import audit_node_network, probe_relay_link
 from app.services.background_gate import run_background_step
+from app.services.node_watch import collect_node_watch, collect_panel_host_watch
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ async def run_node_health_loop():
                 logger.debug("node_health skipped — NODE_HEALTH_SYNC_ENABLED disabled")
             else:
                 await run_background_step(_poll_all_nodes)
+                await run_background_step(collect_panel_host_watch)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -105,6 +107,7 @@ def _poll_node(node_id: int):
         if health.get("status") == "online":
             audit_node_network(db, node)
             probe_relay_link(db, node)
+            collect_node_watch(db, node)
     except NodeHttpBusy:
         _busy_skips[node_id] = _busy_skips.get(node_id, 0) + 1
         logger.debug("Node health skipped for %s: agent slot busy", name)

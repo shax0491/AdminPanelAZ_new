@@ -248,6 +248,7 @@ export async function updateAdminNotifySettings(data: {
   recipient_user_ids_all?: boolean
   events?: Record<string, boolean>
   node_offline_grace_seconds?: number
+  node_watch_limits?: Record<string, number>
 }) {
   return apiFetch<AdminNotifySettings>('/settings/admin-notify', {
     method: 'PATCH',

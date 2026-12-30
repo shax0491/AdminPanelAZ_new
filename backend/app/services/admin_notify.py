@@ -91,6 +91,11 @@ TG_NOTIFY_EVENT_LABELS: list[tuple[str, str]] = [
     ("high_ram", "Высокая нагрузка RAM"),
     ("node_offline", "Узел offline / восстановление"),
     ("node_sync_drift", "HA: расхождение основного узла и реплики"),
+    ("node_relay_loss", "Потери через реле"),
+    ("node_disk", "Место на диске узла"),
+    ("node_cert", "Срок сертификатов узла"),
+    ("node_service", "Службы узла (kresd и др.)"),
+    ("node_tunnel", "Туннели Proton/WARP"),
     ("cidr_deploy_failed", "Ошибка развёртывания CIDR"),
     ("cidr_ingest_partial", "Частичное обновление CIDR БД"),
     ("cidr_rollback_failed", "Ошибка отката CIDR"),
@@ -140,6 +145,12 @@ TG_NOTIFY_EVENT_GROUPS: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("settings", "Настройки", "⚙️", ("settings_change",)),
     ("load", "Нагрузка", "📊", ("high_cpu", "high_ram")),
     ("nodes_ha", "Узлы и HA", "🖥️", ("node_offline", "node_sync_drift")),
+    (
+        "node_watch",
+        "Сторожа узлов",
+        "🛰️",
+        ("node_relay_loss", "node_disk", "node_cert", "node_service", "node_tunnel"),
+    ),
     ("cidr", "CIDR", "🌐", ("cidr_deploy_failed", "cidr_ingest_partial", "cidr_rollback_failed")),
     (
         "reports",
@@ -388,6 +399,41 @@ def _format_notify_card(
     return text
 
 
+_ALERT_ICONS = {"crit": "🔴", "warn": "🟡", "ok": "🟢"}
+_NODE_WATCH_TITLES = {
+    "node_relay_loss": ("Потери через реле", "Реле снова в норме"),
+    "node_disk": ("Место на диске", "Место на диске в норме"),
+    "node_cert": ("Срок сертификата", "Сертификат продлён"),
+    "node_service": ("Служба узла", "Служба снова работает"),
+    "node_tunnel": ("Туннель Proton/WARP", "Туннель снова работает"),
+}
+
+
+def _alert_where(node_name: str | None) -> str:
+    """«de1.example.com» → «DE1»: в карточке важен узел, а не домен. IP и простые имена - как есть."""
+    name = _clip_text(node_name or "") or "Панель"
+    head, dot, _tail = name.partition(".")
+    return head.upper() if dot and not head.isdigit() else name
+
+
+def _format_alert_card(level: str, title: str, when: str, *, what: str, where: str, value: str, hint: str = "") -> str:
+    """Единая карточка всех тревог: Что / Где / Значение / Время."""
+    return _format_notify_card(
+        f"{_ALERT_ICONS.get(level, '🟡')} <b>{html.escape(title)}</b>",
+        f"<b>Время:</b> {when.removeprefix('🕐 ')}",
+        detail_lines=[
+            f"<b>{label}:</b> {html.escape(_clip_text(text, limit))}"
+            for label, text, limit in (
+                ("Что", what, 512),
+                ("Где", where, _NOTIFY_VALUE_MAX),
+                ("Значение", value, _NOTIFY_DETAILS_MAX),
+                ("Что сделать", hint, 512),
+            )
+            if text
+        ],
+    )
+
+
 def _line_code(icon: str, label: str, value: str | None) -> str:
     return f"{icon} {label} : {_fmt_code(value)}"
 
@@ -587,19 +633,17 @@ def _build_node_sync_drift_message(details: str | None, when: str) -> str:
         item = {}
     if not isinstance(item, dict):
         item = {}
-    detail_lines: list[str] = []
     name = str(item.get("name") or item.get("group_id") or "").strip()
-    if name:
-        detail_lines.append(_line_text("🧩", "Группа", name))
     domain = str(item.get("shared_domain") or "").strip()
-    if domain:
-        detail_lines.append(_line_code("🌐", "Домен", domain))
-    summary = str(item.get("summary") or "").strip()
-    detail_lines.append(_line_text("📋", "Расхождения", summary or "основной узел и реплика различаются"))
-    hint = str(item.get("hint") or "").strip()
-    if hint:
-        detail_lines.append(_line_text("💡", "Что сделать", hint))
-    return _format_notify_card("🟠 <b>HA: расхождение</b>", when, detail_lines=detail_lines)
+    return _format_alert_card(
+        "warn",
+        "HA: расхождение",
+        when,
+        what=str(item.get("summary") or "").strip() or "основной узел и реплика различаются",
+        where=" · ".join(part for part in (name and f"группа {name}", domain) if part),
+        value="",
+        hint=str(item.get("hint") or "").strip(),
+    )
 
 
 _UNLINKED_STATE_KEY = "tg_unlinked_login_notify_state"
@@ -1607,65 +1651,79 @@ class AdminNotifyService:
             )
 
         if event_type == "high_cpu":
-            detail_lines = [_line_code("📊", "Показатель", details or "-")]
-            _append_node_detail(detail_lines, node_id=node_id, node_name=node_name)
-            return _format_notify_card(
-                "🔥 <b>Высокая нагрузка процессора</b>",
+            return _format_alert_card(
+                "warn",
+                "Высокая нагрузка процессора",
                 when,
-                detail_lines=detail_lines,
+                what="загрузка CPU",
+                where=_alert_where(node_name),
+                value=details or "-",
             )
 
         if event_type == "high_ram":
-            detail_lines = [_line_code("📊", "Показатель", details or "-")]
-            _append_node_detail(detail_lines, node_id=node_id, node_name=node_name)
-            return _format_notify_card(
-                "💾 <b>Высокая нагрузка памяти</b>",
+            return _format_alert_card(
+                "warn",
+                "Высокая нагрузка памяти",
                 when,
-                detail_lines=detail_lines,
+                what="занятая память",
+                where=_alert_where(node_name),
+                value=details or "-",
+            )
+
+        if event_type in _NODE_WATCH_TITLES:
+            # target_type - уровень, target_name - что, subject_name - время события на узле
+            from app.services.node_watch import event_time
+
+            return _format_alert_card(
+                target_type or "warn",
+                _NODE_WATCH_TITLES[event_type][target_type == "ok"],
+                format_notify_when(client_timezone, event_time(subject_name)),
+                what=target_name or "",
+                where=_alert_where(node_name),
+                value=details or "",
             )
 
         if event_type == "node_offline":
-            detail_lines = [_line_text("📋", "Детали", details or "Узел не отвечает на health-check")]
-            _append_node_detail(detail_lines, node_id=node_id, node_name=node_name)
-            return _format_notify_card(
-                "🔴 <b>Узел недоступен</b>",
+            return _format_alert_card(
+                "crit",
+                "Узел недоступен",
                 when,
-                detail_lines=detail_lines,
+                what="узел не отвечает панели",
+                where=_alert_where(node_name),
+                value=details or "",
             )
 
         if event_type == "node_sync_drift":
             return _build_node_sync_drift_message(details, when)
 
         if event_type == "node_online":
-            detail_lines = [_line_text("📋", "Детали", details or "Узел снова online")]
-            _append_node_detail(detail_lines, node_id=node_id, node_name=node_name)
-            return _format_notify_card(
-                "🟢 <b>Узел восстановлен</b>",
+            return _format_alert_card(
+                "ok",
+                "Узел восстановлен",
                 when,
-                detail_lines=detail_lines,
+                what="узел снова отвечает панели",
+                where=_alert_where(node_name),
+                value=details or "",
             )
 
         if event_type == "alert_rule":
-            detail_lines = [
-                _line_code("📋", "Правило", target_name),
-                _line_text("📊", "Условие", details or "-"),
-            ]
-            _append_node_detail(detail_lines, node_id=node_id, node_name=node_name)
-            return _format_notify_card(
-                "🚨 <b>Alert rule</b>",
+            return _format_alert_card(
+                "warn",
+                "Сработало правило",
                 when,
-                detail_lines=detail_lines,
+                what=target_name or "-",
+                where=_alert_where(node_name) if node_name else "все узлы",
+                value=details or "-",
             )
 
         if event_type == "openvpn_buffer_guard":
-            detail_lines = _client_detail_lines(target_type, target_name)
-            if details:
-                detail_lines.append(_line_text("📋", "Детали", details))
-            _append_node_detail(detail_lines, node_id=node_id, node_name=node_name)
-            return _format_notify_card(
-                "🧱 <b>OpenVPN Buffer Guard</b>",
+            return _format_alert_card(
+                "warn",
+                "OpenVPN: перегрузка буфера",
                 when,
-                detail_lines=detail_lines,
+                what=" · ".join(part for part in (_fmt_protocol(target_type), target_name) if part),
+                where=_alert_where(node_name),
+                value=details or "",
             )
 
         if event_type == "bulk_user_nodes":
@@ -1682,30 +1740,33 @@ class AdminNotifyService:
             )
 
         if event_type == "cidr_deploy_failed":
-            detail_lines = [_line_text("📋", "Детали", details or "Развёртывание CIDR завершилось с ошибкой")]
-            return _format_notify_card(
-                "❌ <b>Ошибка развёртывания CIDR</b>",
+            return _format_alert_card(
+                "crit",
+                "Ошибка развёртывания CIDR",
                 when,
-                actor_line=_fmt_actor(actor_username, as_admin=True) if actor_username else None,
-                detail_lines=detail_lines,
+                what="списки CIDR не применены",
+                where=_alert_where(node_name),
+                value=details or "",
             )
 
         if event_type == "cidr_ingest_partial":
-            detail_lines = [_line_text("📋", "Детали", details or "Обновление CIDR БД завершилось частично")]
-            return _format_notify_card(
-                "⚠️ <b>Частичное обновление CIDR БД</b>",
+            return _format_alert_card(
+                "warn",
+                "Частичное обновление CIDR",
                 when,
-                actor_line=_fmt_actor(actor_username, as_admin=True) if actor_username else None,
-                detail_lines=detail_lines,
+                what="часть источников CIDR не загрузилась",
+                where=_alert_where(node_name),
+                value=details or "",
             )
 
         if event_type == "cidr_rollback_failed":
-            detail_lines = [_line_text("📋", "Детали", details or "Откат CIDR завершился с ошибкой")]
-            return _format_notify_card(
-                "❌ <b>Ошибка отката CIDR</b>",
+            return _format_alert_card(
+                "crit",
+                "Ошибка отката CIDR",
                 when,
-                actor_line=_fmt_actor(actor_username, as_admin=True) if actor_username else None,
-                detail_lines=detail_lines,
+                what="откат списков CIDR не выполнен",
+                where=_alert_where(node_name),
+                value=details or "",
             )
 
         if event_type in (
@@ -1916,17 +1977,52 @@ def _preview_event_build_kwargs(event_key: str, *, actor_username: str) -> dict 
         },
         "high_cpu": {
             "event_type": "high_cpu",
-            "details": "92.4% (порог 85%, sustained 180s)",
+            "details": "92.4% (порог 85%, держится 180 с)",
             **node_ctx,
         },
         "high_ram": {
             "event_type": "high_ram",
-            "details": "88.1% (порог 85%, sustained 180s)",
+            "details": "88.1% (порог 85%, держится 180 с)",
             **node_ctx,
         },
         "node_offline": {
             "event_type": "node_offline",
             "details": "Connection refused",
+            **node_ctx,
+        },
+        "node_relay_loss": {
+            "event_type": "node_relay_loss",
+            "target_type": "crit",
+            "target_name": "реле ru3, канал AWG3",
+            "details": "34% (порог 20%)",
+            **node_ctx,
+        },
+        "node_disk": {
+            "event_type": "node_disk",
+            "target_type": "warn",
+            "target_name": "корневой раздел",
+            "details": "занято 91% (порог 85%)",
+            **node_ctx,
+        },
+        "node_cert": {
+            "event_type": "node_cert",
+            "target_type": "warn",
+            "target_name": "сертификат vpn.example.com",
+            "details": "осталось 6 дн. (порог 14 дн.)",
+            **node_ctx,
+        },
+        "node_service": {
+            "event_type": "node_service",
+            "target_type": "crit",
+            "target_name": "kresd@1 (DNS)",
+            "details": "не отвечает, служба: failed",
+            **node_ctx,
+        },
+        "node_tunnel": {
+            "event_type": "node_tunnel",
+            "target_type": "crit",
+            "target_name": "warp-antizapret",
+            "details": "не работает: handshake 420 с, http 000 (порог 240 с)",
             **node_ctx,
         },
         "node_sync_drift": {

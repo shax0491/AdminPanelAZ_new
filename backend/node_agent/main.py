@@ -58,6 +58,7 @@ from app.services.native_awg2_runtime import (
     unblock_client_runtime as awg2_unblock_client_runtime,
 )
 from app.services.warper import WarperService, is_update_pending, run_warper_action
+from app.services.node_watch import read_node_watch
 from app.services.warp_dns import dns_diagnostics
 from app.services.warp_geo import (
     ProtonConfigError,
@@ -874,6 +875,16 @@ def warp_geo_status(_: None = Depends(verify_api_key)):
 @app.get("/warp-geo/dns")
 def warp_geo_dns(_: None = Depends(verify_api_key)):
     return dns_diagnostics(ANTIZAPRET_PATH)
+
+
+class NodeWatchRequest(BaseModel):
+    after: int = 0
+    limits: dict[str, int] = Field(default_factory=dict)
+
+
+@app.post("/node-watch")
+def node_watch(payload: NodeWatchRequest, _: None = Depends(verify_api_key)):
+    return read_node_watch(payload.after, payload.limits)
 
 
 @app.get("/mtproxy/status")

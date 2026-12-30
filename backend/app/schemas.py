@@ -1778,6 +1778,7 @@ class AdminNotifySettingsResponse(BaseModel):
     events: list[AdminNotifyEventItem]
     groups: list[AdminNotifyGroupInfo] = Field(default_factory=list)
     node_offline_grace_seconds: int = 180
+    node_watch_limits: dict[str, int] = Field(default_factory=dict)
 
 
 class AdminNotifySettingsUpdate(BaseModel):
@@ -1786,6 +1787,7 @@ class AdminNotifySettingsUpdate(BaseModel):
     recipient_user_ids_all: bool | None = None
     events: dict[str, bool] | None = None
     node_offline_grace_seconds: int | None = None
+    node_watch_limits: dict[str, int] | None = None
 
 
 class NocReportPreviewRequest(BaseModel):

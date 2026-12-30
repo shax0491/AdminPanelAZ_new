@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, Copy, LogIn, Send, Smartphone, Bot, Bell, BarChart3, ImageIcon, Users, BellRing, Settings2, Cpu, Network, Database, Route } from 'lucide-react'
+import { Check, ChevronDown, Copy, LogIn, Send, Smartphone, Bot, Bell, BarChart3, ImageIcon, Users, BellRing, Settings2, Cpu, Network, Database, Route, Radar } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import TelegramBotAuthGuide from '@/components/telegram/TelegramBotAuthGuide'
@@ -127,6 +127,7 @@ const GROUP_ICONS: Record<string, typeof LogIn> = {
   settings: Settings2,
   load: Cpu,
   nodes_ha: Network,
+  node_watch: Radar,
   cidr: Database,
   reports: BarChart3,
 }
@@ -202,6 +203,34 @@ function NodeOfflineGraceBlock({ tg }: { tg: TelegramSettingsHook }) {
           </Button>
         ))}
       </div>
+    </div>
+  )
+}
+
+const NODE_WATCH_LIMITS = [
+  { key: 'relay_loss_max', label: 'Потери через реле, от %', min: 1, max: 100 },
+  { key: 'disk_max', label: 'Диск занят больше, %', min: 10, max: 99 },
+  { key: 'cert_days', label: 'До конца сертификата меньше, дн.', min: 1, max: 60 },
+]
+
+function NodeWatchLimitsBlock({ tg }: { tg: TelegramSettingsHook }) {
+  return (
+    <div className="grid gap-3 border-t border-dashed pt-3 sm:grid-cols-3">
+      {NODE_WATCH_LIMITS.map(({ key, label, min, max }) => (
+        <div key={key} className="flex flex-col gap-1.5">
+          <Label htmlFor={`nodeWatch-${key}`}>{label}</Label>
+          <Input
+            id={`nodeWatch-${key}`}
+            type="number"
+            min={min}
+            max={max}
+            required
+            className="w-24"
+            value={tg.nodeWatchLimits[key] || ''}
+            onChange={(e) => tg.setNodeWatchLimits((prev) => ({ ...prev, [key]: Number(e.target.value) }))}
+          />
+        </div>
+      ))}
     </div>
   )
 }
@@ -298,6 +327,11 @@ function NotifyGroupsAccordion({ tg }: { tg: TelegramSettingsHook }) {
             {group.group === 'nodes_ha' && (tg.eventToggles.node_offline ?? false) && (
               <div className="pb-2 pl-6">
                 <NodeOfflineGraceBlock tg={tg} />
+              </div>
+            )}
+            {group.group === 'node_watch' && on > 0 && tg.adminNotify?.node_watch_limits && (
+              <div className="pb-2 pl-6">
+                <NodeWatchLimitsBlock tg={tg} />
               </div>
             )}
           </div>
