@@ -65,6 +65,7 @@ import { useProgress } from '@/context/ProgressContext'
 import HaReplicaBanner from '@/components/dashboard/HaReplicaBanner'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
 import { useHaReplicaReadonly } from '@/hooks/useHaReplicaReadonly'
+import { useNodeIpv6Summary } from '@/hooks/useNodeIpv6'
 import {
   buildLightDiff,
   countDiffOps,
@@ -80,6 +81,12 @@ type FileGroup = 'hosts' | 'ips' | 'adblock' | 'warp' | 'dns'
 
 /** custom.lua / custom2.lua / custom3.lua: сохранение перезапускает kresd, doall.sh не нужен. */
 const KRESD_CUSTOM_KEYS = new Set(['kresd_custom', 'kresd_custom2', 'kresd_custom3'])
+
+/** Нужны только при включённом Dual-Stack узла. */
+const IPV6_KEYS = new Set(['include_ips6', 'exclude_ips6', 'ipv6_profile'])
+
+/** Есть на узле, но в нашей схеме не используются: в списке не показываем. */
+const HIDDEN_KEYS = new Set(['deny3_rpz', 'warp_rpz', 'kresd_custom3'])
 
 type FileMeta = {
   description: string
@@ -326,14 +333,24 @@ export default function EditFilesPage() {
   const activeIsKresd = activeKey != null && KRESD_CUSTOM_KEYS.has(activeKey)
   const ActiveIcon = activeMeta?.icon ?? FileEdit
 
+  const ipv6Enabled = useNodeIpv6Summary(activeNodeId)?.enabled === true
+  // Уже открытый файл не прячем: в редакторе может быть черновик
+  const visibleFiles = useMemo(
+    () =>
+      files.filter(
+        (f) => f.key === activeKey || (!HIDDEN_KEYS.has(f.key) && (ipv6Enabled || !IPV6_KEYS.has(f.key))),
+      ),
+    [files, ipv6Enabled, activeKey],
+  )
+
   const groupedFiles = useMemo(() => {
     const groups: Record<FileGroup, EditFileEntry[]> = { hosts: [], ips: [], adblock: [], warp: [], dns: [] }
-    for (const file of files) {
+    for (const file of visibleFiles) {
       const group = getFileMeta(file.key).group
       groups[group].push(file)
     }
     return groups
-  }, [files])
+  }, [visibleFiles])
 
   const stats = useMemo(() => {
     const bytes = new TextEncoder().encode(content).length
@@ -1131,7 +1148,7 @@ export default function EditFilesPage() {
         onOpenChange={setTransferOpen}
         sourceNode={activeNode}
         nodes={nodes}
-        files={files}
+        files={visibleFiles}
         activeFileKey={activeKey}
         editorContent={content}
         hasUnsavedChanges={hasUnsavedChanges && editorInSync}

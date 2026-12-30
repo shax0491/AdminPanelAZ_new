@@ -261,7 +261,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           )
         })}
 
-        <div className="mt-auto border-t border-border/40 pt-1">
+        <div className="mt-1 border-t border-border/40 pt-1">
           <SidebarNavLink item={footerItem} onNavigate={onNavigate} />
         </div>
       </nav>

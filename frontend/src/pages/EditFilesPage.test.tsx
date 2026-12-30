@@ -42,6 +42,9 @@ const progress = vi.hoisted(() => ({
 vi.mock('@/context/ProgressContext', () => ({ useProgress: () => progress }))
 vi.mock('@/hooks/useHaReplicaReadonly', () => ({ useHaReplicaReadonly: () => false }))
 
+const ipv6 = vi.hoisted(() => ({ summary: null as { enabled: boolean } | null }))
+vi.mock('@/hooks/useNodeIpv6', () => ({ useNodeIpv6Summary: () => ipv6.summary }))
+
 import EditFilesPage from '@/pages/EditFilesPage'
 
 const FILES = [{ key: 'include_ips', title: 'Включить IP/CIDR', filename: 'include-ips.txt' }]
@@ -72,6 +75,39 @@ function editor(container: HTMLElement): HTMLTextAreaElement {
   if (!el) throw new Error('editor not found')
   return el
 }
+
+describe('EditFilesPage файлы IPv6', () => {
+  it.each([
+    [false, 0],
+    [true, 1],
+  ])('Dual-Stack узла %s', async (enabled, count) => {
+    ipv6.summary = { enabled }
+    api.getEditFiles.mockResolvedValue([
+      ...FILES,
+      { key: 'ipv6_profile', title: 'IPv6 — профили клиентов', filename: 'ipv6-profile.txt' },
+    ])
+    const { container } = renderPage()
+    await waitFor(() => expect(editor(container).value).toBe('10.0.0.0/8\n'))
+    expect(screen.queryAllByText('IPv6 — профили клиентов').length).toBe(count)
+  })
+})
+
+describe('EditFilesPage неиспользуемые файлы DNS', () => {
+  it('скрывает deny3-rpz, warp-rpz и custom3.lua, остальные показывает', async () => {
+    api.getEditFiles.mockResolvedValue([
+      ...FILES,
+      { key: 'deny2_rpz', title: 'Файл deny2', filename: 'deny2-rpz.txt' },
+      { key: 'deny3_rpz', title: 'Файл deny3', filename: 'deny3-rpz.txt' },
+      { key: 'warp_rpz', title: 'Файл warp', filename: 'warp-rpz.txt' },
+      { key: 'kresd_custom2', title: 'Файл custom2', filename: 'custom2.lua' },
+      { key: 'kresd_custom3', title: 'Файл custom3', filename: 'custom3.lua' },
+    ])
+    const { container } = renderPage()
+    await waitFor(() => expect(editor(container).value).toBe('10.0.0.0/8\n'))
+    for (const title of ['Файл deny3', 'Файл warp', 'Файл custom3']) expect(screen.queryAllByText(title)).toHaveLength(0)
+    for (const title of ['Файл deny2', 'Файл custom2']) expect(screen.queryAllByText(title).length).toBeGreaterThan(0)
+  })
+})
 
 describe('EditFilesPage черновик при смене узла', () => {
   it('не стирает несохранённые правки при переключении узла', async () => {
