@@ -18,7 +18,7 @@ def _adapter(health, monitoring):
 
 
 def _payload(adapter, node=None):
-    node = node or SimpleNamespace(id=3, name="nl1", host="185.193.51.13")
+    node = node or SimpleNamespace(id=3, name="nl1", label="nl1", host="185.193.51.13")
     with (
         patch.object(tg_mini_status, "get_active_node", return_value=node),
         patch.object(tg_mini_status, "get_active_adapter", return_value=adapter),

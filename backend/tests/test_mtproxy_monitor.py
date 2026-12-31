@@ -51,7 +51,7 @@ def fake_nodes(monkeypatch):
         4: None,  # агент недоступен или старый
         5: {"installed": True, "running": False, "status": "unknown", "availability": None},
     }
-    nodes = [SimpleNamespace(id=i, name=f"n{i}") for i in statuses]
+    nodes = [SimpleNamespace(id=i, name=f"n{i}", label=f"n{i}") for i in statuses]
     monkeypatch.setattr(mtproxy_monitor, "_monitored_nodes", lambda db, node_id: [n for n in nodes if node_id in (None, n.id)])
     monkeypatch.setattr(mtproxy_monitor, "node_mtproxy_status", lambda node, **kw: statuses[node.id])
     monkeypatch.setattr(mtproxy_monitor, "panel_mtproxy_status", lambda db, **kw: None)
@@ -80,7 +80,7 @@ def test_availability_needs_two_bad_checks_in_a_row(monkeypatch):
         return {"installed": True, "running": True, "availability": recent[-1], "availability_recent": recent}
 
     statuses = {1: st(100, 95, 0), 2: st(100, 0, 0), 3: st(100, 100, 95)}
-    nodes = [SimpleNamespace(id=i, name=f"DE{i}") for i in statuses]
+    nodes = [SimpleNamespace(id=i, name=f"DE{i}", label=f"DE{i}") for i in statuses]
     monkeypatch.setattr(mtproxy_monitor, "_monitored_nodes", lambda db, node_id: [n for n in nodes if node_id in (None, n.id)])
     monkeypatch.setattr(mtproxy_monitor, "node_mtproxy_status", lambda node, **kw: statuses[node.id])
     assert mtproxy_monitor.mtproxy_availability_value(None, 1) == 95.0      # разовый провал - не тревога

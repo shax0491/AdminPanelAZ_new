@@ -197,6 +197,7 @@ def test_scheduled_send_skips_group_without_password(monkeypatch, tmp_path, sess
         "backup_auto_enabled": "true",
         "backup_telegram_enabled": "true",
         "backup_awg2_enabled": "false",
+        "backup_awg3_enabled": "false",
         "backup_az_enabled": "false",
         "telegram_bot_token": "tok",
     }.items():
@@ -209,7 +210,7 @@ def test_scheduled_send_skips_group_without_password(monkeypatch, tmp_path, sess
     monkeypatch.setattr(backup_scheduler, "collect_backup_config_contents", lambda _db, _failures: None)
     monkeypatch.setattr(backup_scheduler, "get_setting_chat_ids", lambda _get: ["101", "-100555"])
     monkeypatch.setattr(backup_scheduler, "_is_backups_enabled", lambda: True)
-    monkeypatch.setattr("app.services.feature_guards.get_feature_service", lambda: _Features())
+    monkeypatch.setattr(backup_scheduler, "get_feature_service", lambda: _Features())
     monkeypatch.setattr(
         backup_scheduler,
         "send_tg_document",
