@@ -7,6 +7,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.config import get_settings
@@ -24,6 +25,7 @@ from app.middleware.http_security import (
 )
 from app.middleware.active_session import ActiveSessionMiddleware
 from app.services.expected_node import EXPECTED_NODE_HEADER, ExpectedNodeMiddleware
+from app.services.warper import WarperNotInstalledError
 from app.services.security_bootstrap import (
     restrict_backup_dir_permissions,
     restrict_sensitive_file_permissions,
@@ -438,6 +440,13 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+
+@app.exception_handler(WarperNotInstalledError)
+async def _warper_not_installed(_request: Request, exc: WarperNotInstalledError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 app.add_middleware(ExpectedNodeMiddleware)
 app.add_middleware(ActiveSessionMiddleware)
 app.add_middleware(HttpSecurityMiddleware)
@@ -597,7 +606,7 @@ async def ip_restriction_middleware(request, call_next):
     if exempt and not tg_mini_hard_deny_only:
         return await call_next(request)
 
-    from fastapi.responses import JSONResponse, RedirectResponse
+    from fastapi.responses import RedirectResponse
     from starlette.concurrency import run_in_threadpool
 
     client_ip = ip_restriction_service.get_client_ip(request)
@@ -663,7 +672,6 @@ app.add_middleware(ApiRateLimitMiddleware)
 def _register_openapi_docs_routes() -> None:
     from fastapi import Request
     from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
-    from fastapi.responses import JSONResponse
 
     from app.services.openapi_docs_gate import assert_openapi_docs_access
 

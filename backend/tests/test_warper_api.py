@@ -174,3 +174,14 @@ def test_singbox_rejects_actions_outside_the_allow_list(client, adapter, action)
 
 def test_singbox_without_action_is_404(client):
     assert client.post("/api/warper/singbox/").status_code == 404
+
+
+def test_missing_warper_is_reported_as_503_not_500():
+    import asyncio
+
+    from app.main import app
+    from app.services.warper import WarperNotInstalledError
+
+    handler = app.exception_handlers[WarperNotInstalledError]
+    response = asyncio.run(handler(None, WarperNotInstalledError("WARPER не установлен")))
+    assert response.status_code == 503

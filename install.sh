@@ -1030,6 +1030,13 @@ env_set() {
   env_file_set "$ENV_FILE" "$1" "$2"
 }
 
+# AntiZapret на этом сервере уже поставил AmneziaWG 3: раздел включаем сами, выбор администратора не трогаем.
+enable_awg3_module_if_installed() {
+  [[ -f "${AWG3_SERVER_CONF:-/etc/amnezia/amneziawg3/awg1.conf}" ]] || return 0
+  [[ -z "$(env_get FEATURE_AWG3_ENABLED || true)" ]] || return 0
+  env_set FEATURE_AWG3_ENABLED "true"
+}
+
 node_env_set() {
   env_file_set "$NODE_ENV_FILE" "$1" "$2"
 }
@@ -1332,6 +1339,7 @@ apply_wiz_env_settings() {
       fi
     fi
   fi
+  enable_awg3_module_if_installed
   if [[ "$WIZARD_RAN" == true && -n "${WIZ_TELEGRAM_ENABLED:-}" ]] \
     || _wiz_should_apply WIZ_TELEGRAM_ENABLED; then
     env_set FEATURE_TELEGRAM_ENABLED "$WIZ_TELEGRAM_ENABLED"
@@ -2296,14 +2304,15 @@ print_post_install() {
   ui_bold "Следующий шаг"
   echo
   if [[ "$WITH_SYSTEMD" == true ]]; then
+    # Службы к этому моменту уже запущены установщиком
     if install_controller_selected; then
-      print_info "systemctl start adminpanelaz"
+      print_info "Откройте панель, войдите и смените пароль. Дальше: Настройки → Адрес сайта и HTTPS"
     fi
     if install_node_selected; then
-      print_info "systemctl start adminpanelaz-node"
+      print_info "Добавьте этот сервер в панели: Узлы → Добавить узел (состояние: systemctl status adminpanelaz-node)"
     fi
     if install_proxy_selected; then
-      print_info "systemctl start adminpanelaz-proxy"
+      print_info "Добавьте этот сервер в панели: Узлы → Прокси (состояние: systemctl status adminpanelaz-proxy)"
     fi
   else
     local -a next_steps=("cd $ROOT_DIR")

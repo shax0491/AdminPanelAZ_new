@@ -45,6 +45,27 @@ ENV_FILE="$TMP_DIR/backend/.env" ROOT_DIR="$TMP_DIR" BACKEND_DIR="$TMP_DIR/backe
 grep -qx "SCENARIO_PRESET=panel_only" "$TMP_DIR/backend/.env" || fail "panel_only not applied"
 echo "  OK"
 
+echo "[test] AmneziaWG 3 на сервере включает раздел, выбор администратора сохраняется"
+write_stub_tree
+FN="$(extract "$ROOT_DIR/install.sh" env_get env_set enable_awg3_module_if_installed)"
+awg3_env() {
+  ENV_FILE="$TMP_DIR/backend/.env" AWG3_SERVER_CONF="$1" bash -c '
+    set -euo pipefail
+    source "$2/scripts/env-file.sh"
+    eval "$1"
+    enable_awg3_module_if_installed
+  ' bash "$FN" "$ROOT_DIR"
+}
+awg3_env "$TMP_DIR/нет.conf"
+grep -q FEATURE_AWG3 "$TMP_DIR/backend/.env" && fail "раздел включён без AmneziaWG 3"
+: >"$TMP_DIR/awg1.conf"
+awg3_env "$TMP_DIR/awg1.conf"
+grep -qx "FEATURE_AWG3_ENABLED=true" "$TMP_DIR/backend/.env" || fail "раздел не включён"
+echo "FEATURE_AWG3_ENABLED=false" >"$TMP_DIR/backend/.env"
+awg3_env "$TMP_DIR/awg1.conf"
+grep -qx "FEATURE_AWG3_ENABLED=false" "$TMP_DIR/backend/.env" || fail "выбор администратора затёрт"
+echo "  OK"
+
 echo "[test] wizard asks home/commercial; -y ставит домашний сценарий"
 WIZ="$(extract "$ROOT_DIR/scripts/install-wizard.sh" wiz_prompt_choice wizard_ask_scenario_preset)"
 run_scenario() {
