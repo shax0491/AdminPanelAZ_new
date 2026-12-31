@@ -37,6 +37,7 @@
 | SSH-транспорт узлов | [node-ssh-transport.md](node-ssh-transport.md) | Только админ (модуль `node_ssh_transport`) |
 | proxy_agent (установка на RU) | [proxy-agent.md](proxy-agent.md) | Только админ |
 | Подписка | [podpiska.md](podpiska.md) | Только админ: срок на пользователе, портал (`c_`/`u_`), unlock (модули `client_portal` / `unlock_codes`) |
+| Подписки (AZ Client) | [nastrojki/podpiski-az-client.md](nastrojki/podpiski-az-client.md) | Только админ: ссылка `/sub/…` с профилями разных узлов (модуль `subscriptions`) |
 | Настройки | [nastrojki/README.md](nastrojki/README.md) | Все (часть — только админ) |
 
 ---
