@@ -168,7 +168,7 @@ function LinkDialog({ subscription, onClose }: { subscription: Subscription; onC
       open
       onOpenChange={(open) => !open && onClose()}
       title={subscription.name}
-      description="В AZ Client: «Добавить» → «Подписка по ссылке» → вставьте ссылку или наведите камеру"
+      description="В AZ Client: «Добавить» → «Подписка по ссылке», на телефоне можно «Подписка по QR-коду»"
       icon={QrCode}
       footer={<Button onClick={onClose}>Закрыть</Button>}
     >
