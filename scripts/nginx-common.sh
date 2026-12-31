@@ -844,11 +844,50 @@ nginx_setup_sub_route() {
   systemctl reload nginx || nginx_die "Не удалось перезагрузить nginx"
 }
 
+# Отдельный адрес только для подписок: свой сертификат, наружу открыт один /sub/, остальное — 404.
+nginx_setup_sub_site() {
+  local domain="$1" backend_port http_port https_port cert key conf
+  nginx_is_valid_domain "$domain" || nginx_die "Для отдельного адреса подписок нужен домен: ${domain}"
+  nginx_assert_domain_not_az_vpn_host "$domain"
+  backend_port="$(nginx_env_get BACKEND_PORT)"
+  backend_port="${backend_port:-8000}"
+  http_port="$(nginx_env_get HTTP_ACME_PORT)"
+  http_port="${http_port:-80}"
+  https_port="$(nginx_env_get HTTPS_PUBLIC_PORT)"
+  https_port="${https_port:-443}"
+  nginx_validate_port "$backend_port" BACKEND_PORT
+  nginx_validate_port "$http_port" HTTP_ACME_PORT
+  nginx_validate_port "$https_port" HTTPS_PUBLIC_PORT
+  cert="${SSL_CERT:-$(nginx_env_get SSL_CERT)}"
+  key="${SSL_KEY:-$(nginx_env_get SSL_KEY)}"
+  # Свой сертификат владельца (например, wildcard) подходит, если покрывает этот адрес.
+  if [[ ! -f "$cert" || ! -f "$key" ]] || ! nginx_cert_covers_host "$cert" "$domain" || ! nginx_cert_valid_for "$cert" 0; then
+    nginx_obtain_letsencrypt_cert_hosts "${EMAIL:-}" "$domain"
+    cert="$(nginx_letsencrypt_dir)/live/${domain}/fullchain.pem"
+    key="$(nginx_letsencrypt_dir)/live/${domain}/privkey.pem"
+  fi
+  nginx_check_render_inputs "$domain" "$cert" "$key" || nginx_die "Не удалось сформировать сайт подписок"
+  nginx_ensure_cloudflare_realip_snippet
+  nginx_ensure_sub_snippet "$backend_port"
+  conf="$(sed -e "s|__DOMAIN__|${domain}|g" -e "s|__HTTP_PORT__|${http_port}|g" -e "s|__HTTPS_PORT__|${https_port}|g" \
+    -e "s|__SSL_CERT__|${cert}|g" -e "s|__SSL_KEY__|${key}|g" "${NGINX_TEMPLATE_DIR}/adminpanelaz-sub-site.conf.template")"
+  nginx_install_site "$conf" "$domain" true
+}
+
 nginx_remove_sub_route() {
-  local target snippet
+  local target snippet base path
   snippet="$(nginx_snippets_dir)/adminpanelaz-sub.conf"
   while IFS= read -r target; do
     [[ -n "$target" && -f "$target" ]] || continue
+    if grep -qF 'AdminPanelAZ — Subscriptions site' "$target"; then
+      base="$(basename "$target")"
+      for path in "$(nginx_sites_enabled_dir)/${base}" "$(nginx_sites_available_dir)/${base}"; do
+        nginx_install_txn_remember "$path"
+        rm -f "$path"
+      done
+      nginx_log "Отдельный сайт подписок удалён: ${base}. Сертификат, если больше не нужен: certbot delete --cert-name ${base//_/.}"
+      continue
+    fi
     nginx_install_txn_remember_contents "$target"
     sed -i --follow-symlinks '\|include snippets/adminpanelaz-sub\.conf;|d' "$target"
     nginx_log "Маршрут /sub/ убран из ${target}"

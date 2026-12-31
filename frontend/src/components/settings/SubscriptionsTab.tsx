@@ -29,7 +29,7 @@ import { useNotifications } from '@/context/NotificationContext'
 import { formatDateTime } from '@/lib/datetime'
 
 const HOURS = [1, 3, 6, 12, 24, 72, 168]
-/** Причины, которые исправляет команда на сервере; остальные — DNS, сертификат, правила сайта. */
+/** Причины, которые исправляет команда на сервере: для них инструкция сразу раскрыта. */
 const FIXED_BY_COMMAND = ['no_route', 'auth']
 
 const hoursLabel = (hours: number) => (hours % 24 === 0 ? `Раз в ${hours / 24} сут.` : `Раз в ${hours} ч`)
@@ -156,15 +156,27 @@ export default function SubscriptionsTab() {
                   {check.message}
                 </SettingsAlert>
               )}
-              {check && FIXED_BY_COMMAND.includes(check.state) && (
-                <div>
-                  <InstallCommand command={settings.install_command} where="на сервере панели (SSH, root)" />
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    Команда добавит в сайт Nginx одну строку и сама вернёт всё назад, если проверка конфигурации не
-                    пройдёт. После неё нажмите «Проверить».
+              <details
+                key={check?.state ?? 'none'}
+                open={!!check && FIXED_BY_COMMAND.includes(check.state)}
+                className="rounded-md border px-3 py-2"
+              >
+                <summary className="cursor-pointer text-sm font-medium">Команда и настройка Nginx</summary>
+                <InstallCommand command={settings.install_command} where="на сервере панели (SSH, root)" />
+                <div className="mt-3 space-y-2 text-xs text-muted-foreground">
+                  <p>
+                    На домене панели или портала команда добавит в сайт одну строку. Повторять её безопасно: если
+                    проверка Nginx не пройдёт, всё вернётся как было.
                   </p>
+                  <p className="font-medium text-foreground">Отдельный поддомен, чтобы не показывать адрес панели:</p>
+                  <ol className="list-decimal space-y-1 pl-4">
+                    <li>Создайте DNS-запись A, например sub.example.com, на IP этого сервера. Порт 80 должен быть открыт.</li>
+                    <li>Выполните команду выше, указав в конце этот поддомен. Сертификат она получит сама.</li>
+                    <li>Впишите https://sub.example.com в поле «Публичный адрес» ниже и нажмите «Проверить».</li>
+                  </ol>
+                  <p>На таком адресе открывается только /sub/, на остальные пути сервер отвечает 404.</p>
                 </div>
-              )}
+              </details>
               <div className="flex flex-wrap items-center gap-3">
                 <Button
                   type="button"

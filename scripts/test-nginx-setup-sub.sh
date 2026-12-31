@@ -93,5 +93,21 @@ check "панель в подпути" '[[ "$(nginx_panel_location_blocks /panel
 check "портал" '[[ "$(nginx_portal_location_blocks 8000)" == *"$INCLUDE"* ]]'
 check "snippet для чужого сайта не дублирует маршрут" '[[ "$(nginx_render_subpath_template /panel 8000)" != *"$INCLUDE"* ]]'
 
+echo "[test] отдельный поддомен: открыт только /sub/, панели нет"
+export LETSENCRYPT_DIR="$TMP/le"
+SUBSITE="$NGINX_SITES_AVAILABLE_DIR/sub_example_com"
+STUB='nginx_obtain_letsencrypt_cert_hosts() { echo "$2" >"$TMP/issued"; }; nginx_install_default_deny() { :; }'
+: >"$TMP/fail"
+if (eval "$STUB"; nginx_setup_sub_site sub.example.com) >"$TMP/out" 2>&1; then rc=0; else rc=$?; fi
+check "nginx -t не прошёл: сайта и snippet нет" '[[ "$rc" -ne 0 && ! -e "$SUBSITE" && ! -L "$NGINX_SITES_ENABLED_DIR/sub_example_com" && ! -e "$SNIPPET" ]]'
+rm "$TMP/fail"
+(eval "$STUB"; nginx_setup_sub_site sub.example.com) >"$TMP/out" 2>&1
+check "сертификат выпущен на поддомен" '[[ "$(cat "$TMP/issued")" == sub.example.com ]] && grep -qF "$TMP/le/live/sub.example.com/fullchain.pem" "$SUBSITE"'
+check "в панель ведёт только snippet /sub/" '[[ "$(grep -cF "$INCLUDE" "$SUBSITE")" -eq 1 ]] && ! grep -q "proxy_pass" "$SUBSITE" && [[ "$(grep -c "return 404;" "$SUBSITE")" -eq 2 ]]'
+check "без плейсхолдеров и журналов, сайт включён" '! grep -q "__" "$SUBSITE" && [[ "$(grep -c "access_log off;" "$SUBSITE")" -eq 2 && -e "$NGINX_SITES_ENABLED_DIR/sub_example_com" ]]'
+(nginx_remove_sub_route) >/dev/null 2>&1
+nginx_install_txn_commit
+check "--remove удаляет сайт поддомена, сайт панели на месте" '[[ ! -e "$SUBSITE" && ! -L "$NGINX_SITES_ENABLED_DIR/sub_example_com" && -f "$SITE" ]]'
+
 echo "Passed: $pass  Failed: $fail"
 [[ "$fail" -eq 0 ]]

@@ -135,18 +135,18 @@ describe('SubscriptionsTab', () => {
     page(<SubscriptionsTab />)
     expect(screen.queryByText(/nginx-setup-sub/)).toBeNull()
     fireEvent.click(await screen.findByRole('switch', { name: 'Включить подписки' }))
-    expect(await screen.findByText(SETTINGS.install_command)).toBeTruthy()
+    expect((await screen.findByText(SETTINGS.install_command)).closest('details')?.open).toBe(true)
     expect(toggles.updateFeatureToggles).toHaveBeenCalledWith({ subscriptions: true })
     expect(toggles.refresh).toHaveBeenCalled()
   })
 
-  it('не предлагает команду, когда дело в DNS', async () => {
+  it('держит команду под рукой, но не раскрывает её, когда дело в DNS', async () => {
     api.getSubscriptionSettings.mockResolvedValue({
       ...SETTINGS,
       check: { state: 'unreachable', ok: false, message: 'нет ответа', base_url: '', checked_at: '2026-12-31T00:00:00Z', count: 3 },
     })
     page(<SubscriptionsTab />)
     expect(await screen.findByText('нет ответа')).toBeTruthy()
-    expect(screen.queryByText(SETTINGS.install_command)).toBeNull()
+    expect(screen.getByText(SETTINGS.install_command).closest('details')?.open).toBe(false)
   })
 })

@@ -1,0 +1,36 @@
+# AdminPanelAZ — Subscriptions site (шаблон): отдельный адрес только для /sub/. Панель здесь не открывается.
+# Ставит scripts/nginx-setup-sub.sh, если для адреса ещё нет сайта.
+
+server {
+    listen __HTTP_PORT__;
+    server_name __DOMAIN__;
+    server_tokens off;
+    access_log off;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    # Без перенаправления на HTTPS: токен не должен уходить открытым текстом даже по ошибке.
+    location / {
+        return 404;
+    }
+}
+
+server {
+    listen __HTTPS_PORT__ ssl http2;
+    server_name __DOMAIN__;
+    server_tokens off;
+    access_log off;
+
+    ssl_certificate __SSL_CERT__;
+    ssl_certificate_key __SSL_KEY__;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+
+    include snippets/adminpanelaz-sub.conf;
+
+    location / {
+        return 404;
+    }
+}
