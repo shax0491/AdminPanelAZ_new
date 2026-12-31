@@ -1,0 +1,119 @@
+import { useMemo, useState } from 'react'
+import { ChevronDown, Search } from 'lucide-react'
+import type { SubscriptionCandidate, SubscriptionItem } from '@/api/subscriptions'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { cn } from '@/lib/utils'
+
+const keyOf = (item: SubscriptionItem) => `${item.config_id}|${item.kind}`
+
+type Props = {
+  candidates: SubscriptionCandidate[]
+  value: SubscriptionItem[]
+  onChange: (items: SubscriptionItem[]) => void
+}
+
+/** Клиент → узлы → виды профилей. Клиенты свёрнуты, раскрыты только уже выбранные. */
+export default function ProfilePicker({ candidates, value, onChange }: Props) {
+  const [query, setQuery] = useState('')
+  const [toggled, setToggled] = useState<Record<string, boolean>>({})
+  // При открытии: раскрыто то, что уже выбрано; дальше решает пользователь
+  const [initial] = useState(() => new Set(value.map((item) => item.config_id)))
+  const selected = useMemo(() => new Set(value.map(keyOf)), [value])
+
+  const clients = useMemo(() => {
+    const groups = new Map<string, Map<string, SubscriptionCandidate[]>>()
+    const needle = query.trim().toLowerCase()
+    for (const row of candidates) {
+      if (needle && !`${row.client_name} ${row.node}`.toLowerCase().includes(needle)) continue
+      const nodes = groups.get(row.client_name) ?? new Map<string, SubscriptionCandidate[]>()
+      nodes.set(row.node, [...(nodes.get(row.node) ?? []), row])
+      groups.set(row.client_name, nodes)
+    }
+    return [...groups].sort(([a], [b]) => a.localeCompare(b))
+  }, [candidates, query])
+
+  const setMany = (items: SubscriptionItem[], on: boolean) => {
+    const keys = new Set(items.map(keyOf))
+    onChange(on ? [...value, ...items.filter((item) => !selected.has(keyOf(item)))] : value.filter((item) => !keys.has(keyOf(item))))
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="relative">
+        <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden />
+        <Input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Клиент или узел"
+          aria-label="Поиск клиента или узла"
+          className="pl-8"
+        />
+      </div>
+      {clients.length === 0 && <p className="py-4 text-center text-sm text-muted-foreground">Ничего не найдено</p>}
+      {clients.map(([client, nodes]) => {
+        const rows = [...nodes.values()].flat()
+        const all = rows.flatMap((row) => row.kinds.map(({ kind }) => ({ config_id: row.config_id, kind })))
+        const count = all.filter((item) => selected.has(keyOf(item))).length
+        const open = toggled[client] ?? (query.trim() !== '' || rows.some((row) => initial.has(row.config_id)))
+        return (
+          <div key={client} className="rounded-lg border">
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => setToggled((prev) => ({ ...prev, [client]: !open }))}
+              className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm"
+            >
+              <ChevronDown size={14} className={cn('shrink-0 transition-transform', !open && '-rotate-90')} aria-hidden />
+              <span className="min-w-0 flex-1 truncate font-medium">{client}</span>
+              <span className="text-xs text-muted-foreground">
+                {count ? `выбрано ${count} из ${all.length}` : `узлов: ${nodes.size}`}
+              </span>
+            </button>
+            {open && (
+              <div className="space-y-3 border-t px-3 py-3">
+                {[...nodes].map(([node, configs]) => (
+                  <div key={node} className="space-y-1.5">
+                    <p className="text-xs font-medium text-muted-foreground">{node}</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {configs.flatMap((row) =>
+                        row.kinds.map(({ kind, label }) => {
+                          const item = { config_id: row.config_id, kind }
+                          const on = selected.has(keyOf(item))
+                          return (
+                            <button
+                              key={keyOf(item)}
+                              type="button"
+                              aria-pressed={on}
+                              onClick={() => setMany([item], !on)}
+                              className={cn(
+                                'rounded-md border px-2.5 py-1.5 text-xs transition-colors',
+                                on ? 'border-primary bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-muted',
+                              )}
+                            >
+                              {label}
+                            </button>
+                          )
+                        }),
+                      )}
+                    </div>
+                  </div>
+                ))}
+                <div className="flex gap-2">
+                  <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setMany(all, true)}>
+                    Выбрать все
+                  </Button>
+                  {count > 0 && (
+                    <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setMany(all, false)}>
+                      Снять
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}

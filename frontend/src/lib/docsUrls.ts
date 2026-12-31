@@ -29,6 +29,7 @@ export const DOCS = {
   failover: docsUrl('failover.md'),
   geoIp: docsUrl('GeoIP.md'),
   subscription: docsUrl('podpiska.md'),
+  clientSubscriptions: docsUrl('nastrojki/podpiski-az-client.md'),
   settings: docsUrl('nastrojki/README.md'),
   profile: docsUrl('nastrojki/profil.md'),
   users: docsUrl('nastrojki/polzovateli.md'),

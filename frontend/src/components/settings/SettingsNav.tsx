@@ -9,6 +9,7 @@ import {
   Puzzle,
   RefreshCw,
   Router,
+  Rss,
   Server,
   Shield,
   User,
@@ -22,6 +23,7 @@ export type SettingsSection =
   | 'users'
   | 'security'
   | 'config_delivery'
+  | 'subscriptions'
   | 'maintenance'
   | 'backup'
   | 'monitoring'
@@ -98,6 +100,7 @@ const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
     icon: Router,
     items: [
       navItem('config_delivery', Router),
+      navItem('subscriptions', Rss),
       navItem('maintenance', Wrench, { settingsTab: 'maintenance' }),
     ],
   },

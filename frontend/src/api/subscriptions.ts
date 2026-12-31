@@ -1,0 +1,62 @@
+import { apiFetch, apiFetchResponse } from './http'
+
+export interface SubscriptionItem {
+  config_id: number
+  kind: string
+}
+
+export interface Subscription {
+  id: number
+  name: string
+  enabled: boolean
+  state: 'active' | 'disabled' | 'expired'
+  expires_at: string | null
+  created_at: string | null
+  last_access_at: string | null
+  last_client: string | null
+  /** null: не задан публичный адрес или ссылку нечем расшифровать. */
+  url: string | null
+  items: SubscriptionItem[]
+}
+
+export interface SubscriptionCandidate {
+  config_id: number
+  node: string
+  client_name: string
+  kinds: { kind: string; label: string }[]
+}
+
+export interface SubscriptionPreview {
+  profiles: { id: string; name: string; country: string | null; route: 'split' | 'full'; spare: number }[]
+  unavailable: number
+}
+
+export interface SubscriptionSettings {
+  enabled: boolean
+  base_url: string
+  effective_base_url: string
+  update_hours: number
+  install_command: string
+  check: { state: string; ok: boolean; message: string; base_url: string; checked_at: string; count: number } | null
+}
+
+export type SubscriptionInput = Partial<Pick<Subscription, 'name' | 'enabled' | 'expires_at' | 'items'>>
+
+export const getSubscriptions = () => apiFetch<Subscription[]>('/subscriptions')
+export const getSubscriptionCandidates = () => apiFetch<SubscriptionCandidate[]>('/subscriptions/candidates')
+export const getSubscriptionPreview = (id: number) => apiFetch<SubscriptionPreview>(`/subscriptions/${id}/preview`)
+export const createSubscription = (data: SubscriptionInput) =>
+  apiFetch<Subscription>('/subscriptions', { method: 'POST', body: JSON.stringify(data) })
+export const updateSubscription = (id: number, data: SubscriptionInput) =>
+  apiFetch<Subscription>(`/subscriptions/${id}`, { method: 'PATCH', body: JSON.stringify(data) })
+export const deleteSubscription = (id: number) => apiFetch<void>(`/subscriptions/${id}`, { method: 'DELETE' })
+export const rotateSubscription = (id: number) =>
+  apiFetch<Subscription>(`/subscriptions/${id}/rotate`, { method: 'POST' })
+export const getSubscriptionQr = async (id: number) =>
+  (await apiFetchResponse(`/subscriptions/${id}/qr`)).blob()
+
+export const getSubscriptionSettings = () => apiFetch<SubscriptionSettings>('/settings/subscriptions')
+export const updateSubscriptionSettings = (data: { base_url?: string; update_hours?: number }) =>
+  apiFetch<SubscriptionSettings>('/settings/subscriptions', { method: 'PUT', body: JSON.stringify(data) })
+export const checkSubscriptionRoute = () =>
+  apiFetch<SubscriptionSettings>('/settings/subscriptions/check', { method: 'POST' })

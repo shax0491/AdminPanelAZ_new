@@ -1,0 +1,374 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Copy, Pencil, Plus, QrCode, RefreshCw, Rss, Trash2 } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import {
+  createSubscription,
+  deleteSubscription,
+  getSubscriptionCandidates,
+  getSubscriptionPreview,
+  getSubscriptionQr,
+  getSubscriptions,
+  rotateSubscription,
+  updateSubscription,
+  type Subscription,
+  type SubscriptionCandidate,
+  type SubscriptionItem,
+  type SubscriptionPreview,
+} from '@/api/subscriptions'
+import SettingsAlert from '@/components/settings/SettingsAlert'
+import AppDialog from '@/components/shared/AppDialog'
+import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
+import ProfilePicker from '@/components/subscriptions/ProfilePicker'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import DatePickerField from '@/components/ui/DatePickerField'
+import EmptyState from '@/components/ui/EmptyState'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import Spinner from '@/components/ui/Spinner'
+import { Switch } from '@/components/ui/switch'
+import { useNotifications } from '@/context/NotificationContext'
+import { useConfirmDialog } from '@/hooks/useConfirmDialog'
+import { copyText } from '@/lib/clipboard'
+import { formatDateTime } from '@/lib/datetime'
+import { formatLocalDate, parseLocalDate } from '@/lib/trafficPeriod'
+
+const STATE = {
+  active: { label: 'Работает', variant: 'success' },
+  disabled: { label: 'Отключена', variant: 'secondary' },
+  expired: { label: 'Срок истёк', variant: 'warning' },
+} as const
+
+const messageOf = (err: unknown) => (err instanceof Error ? err.message : 'Не удалось выполнить действие')
+const profilesLabel = (n: number) => {
+  const form = new Intl.PluralRules('ru').select(n)
+  return `${n} ${form === 'one' ? 'профиль' : form === 'few' ? 'профиля' : 'профилей'}`
+}
+/** Выбранный день включительно: подписка живёт до его конца. */
+const endOfDay = (day: string) => {
+  const date = parseLocalDate(day)
+  date?.setHours(23, 59, 59, 0)
+  return date ? date.toISOString() : null
+}
+
+function EditDialog({
+  subscription,
+  onClose,
+  onSaved,
+}: {
+  subscription: Subscription | null
+  onClose: () => void
+  onSaved: (saved: Subscription) => void
+}) {
+  const { error: notifyError } = useNotifications()
+  const [name, setName] = useState(subscription?.name ?? '')
+  const [day, setDay] = useState(subscription?.expires_at ? formatLocalDate(new Date(subscription.expires_at)) : '')
+  const [items, setItems] = useState<SubscriptionItem[]>(subscription?.items ?? [])
+  const [candidates, setCandidates] = useState<SubscriptionCandidate[] | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    getSubscriptionCandidates()
+      .then(setCandidates)
+      .catch((err) => {
+        setCandidates([])
+        notifyError(messageOf(err))
+      })
+  }, [notifyError])
+
+  const save = async () => {
+    setSaving(true)
+    try {
+      const data = { name, items, expires_at: day ? endOfDay(day) : null }
+      onSaved(subscription ? await updateSubscription(subscription.id, data) : await createSubscription(data))
+    } catch (err) {
+      notifyError(messageOf(err))
+      setSaving(false)
+    }
+  }
+
+  return (
+    <AppDialog
+      open
+      onOpenChange={(open) => !open && !saving && onClose()}
+      title={subscription ? 'Изменить подписку' : 'Новая подписка'}
+      description="Одна подписка — одно устройство: так её проще отозвать отдельно от остальных"
+      icon={Rss}
+      footer={
+        <>
+          <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
+            Отмена
+          </Button>
+          <Button type="button" disabled={saving || !name.trim() || items.length === 0} onClick={() => void save()}>
+            {subscription ? 'Сохранить' : 'Создать'}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <div className="space-y-1.5">
+          <Label htmlFor="subscription-name">Название</Label>
+          <Input
+            id="subscription-name"
+            value={name}
+            maxLength={80}
+            placeholder="Андрей — Fold"
+            onChange={(event) => setName(event.target.value)}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="subscription-expires">Действует до (необязательно)</Label>
+          <DatePickerField id="subscription-expires" value={day} onChange={setDay} fromDate={new Date()} />
+        </div>
+        <div className="space-y-1.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <p className="text-sm font-medium">Профили</p>
+            <span className="text-xs text-muted-foreground">выбрано: {items.length}</span>
+          </div>
+          {candidates ? (
+            <ProfilePicker candidates={candidates} value={items} onChange={setItems} />
+          ) : (
+            <Spinner label="Загрузка профилей..." className="py-6" />
+          )}
+        </div>
+      </div>
+    </AppDialog>
+  )
+}
+
+function LinkDialog({ subscription, onClose }: { subscription: Subscription; onClose: () => void }) {
+  const [qr, setQr] = useState<string | null>(null)
+  const [preview, setPreview] = useState<SubscriptionPreview | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const { id, url } = subscription
+
+  useEffect(() => {
+    let cancelled = false
+    let objectUrl: string | null = null
+    if (url) {
+      getSubscriptionQr(id)
+        .then((blob) => {
+          if (cancelled) return
+          objectUrl = URL.createObjectURL(blob)
+          setQr(objectUrl)
+        })
+        .catch((err) => !cancelled && setError(messageOf(err)))
+    }
+    getSubscriptionPreview(id)
+      .then((data) => !cancelled && setPreview(data))
+      .catch((err) => !cancelled && setError(messageOf(err)))
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [id, url])
+
+  return (
+    <AppDialog
+      open
+      onOpenChange={(open) => !open && onClose()}
+      title={subscription.name}
+      description="В AZ Client: «Добавить» → «Подписка по ссылке» → вставьте ссылку или наведите камеру"
+      icon={QrCode}
+      footer={<Button onClick={onClose}>Закрыть</Button>}
+    >
+      <div className="space-y-4">
+        {error && <SettingsAlert variant="danger">{error}</SettingsAlert>}
+        {!url && (
+          <SettingsAlert variant="warning" title="Ссылку нечем показать">
+            Задайте публичный адрес в <Link className="underline" to="/settings/subscriptions">настройках</Link>. Если
+            адрес задан, перевыпустите ссылку.
+          </SettingsAlert>
+        )}
+        {url && (
+          <div className="mx-auto flex h-56 w-56 items-center justify-center rounded-xl bg-white p-3">
+            {qr ? <img src={qr} alt="QR-код ссылки подписки" className="h-full w-full" /> : <Spinner />}
+          </div>
+        )}
+        <div>
+          <p className="mb-2 text-sm font-medium">Что получит приложение сейчас</p>
+          {!preview && !error && <Spinner label="Опрашиваю узлы..." className="py-4" />}
+          {preview && preview.profiles.length === 0 && preview.unavailable === 0 && (
+            <p className="text-sm text-muted-foreground">В подписке нет профилей</p>
+          )}
+          <ul className="space-y-1.5">
+            {preview?.profiles.map((profile) => (
+              <li key={profile.id} className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm">
+                <Badge variant="outline">{profile.country ?? '—'}</Badge>
+                <span className="min-w-0 flex-1 truncate">{profile.name}</span>
+                <span className="text-xs text-muted-foreground">
+                  {profile.spare ? `запасных адресов: ${profile.spare}` : 'один адрес'}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {preview !== null && preview.unavailable > 0 && (
+            <SettingsAlert variant="warning" className="mt-2">
+              Сейчас не ответили узлы: {profilesLabel(preview.unavailable)}. Приложение оставит у себя прежние.
+            </SettingsAlert>
+          )}
+        </div>
+      </div>
+    </AppDialog>
+  )
+}
+
+export default function SubscriptionsPage() {
+  const { success, error: notifyError } = useNotifications()
+  const { confirm, dialogProps } = useConfirmDialog()
+  const [list, setList] = useState<Subscription[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [editing, setEditing] = useState<Subscription | 'new' | null>(null)
+  const [shown, setShown] = useState<Subscription | null>(null)
+
+  const load = useCallback(() => {
+    setLoadError(null)
+    getSubscriptions()
+      .then(setList)
+      .catch((err) => setLoadError(messageOf(err)))
+  }, [])
+  useEffect(load, [load])
+
+  const put = (saved: Subscription) =>
+    setList((prev) =>
+      prev?.some((row) => row.id === saved.id)
+        ? prev.map((row) => (row.id === saved.id ? saved : row))
+        : [...(prev ?? []), saved],
+    )
+
+  const act = async (action: () => Promise<void>) => {
+    try {
+      await action()
+    } catch (err) {
+      notifyError(messageOf(err))
+    }
+  }
+
+  const copy = async (url: string) => {
+    if (await copyText(url)) success('Ссылка скопирована. В ней доступ к VPN: отправляйте её только владельцу')
+    else notifyError('Браузер не дал скопировать ссылку')
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-2xl text-sm text-muted-foreground">
+          Ссылка с профилями выбранных узлов для AZ Client. Добавили или заменили профиль здесь — приложение заберёт его
+          само.
+        </p>
+        <Button onClick={() => setEditing('new')}>
+          <Plus size={16} aria-hidden /> Создать подписку
+        </Button>
+      </div>
+
+      {loadError && (
+        <SettingsAlert variant="danger" title="Не удалось загрузить подписки">
+          {loadError}{' '}
+          <button type="button" className="underline" onClick={load}>
+            Повторить
+          </button>
+        </SettingsAlert>
+      )}
+      {!list && !loadError && <Spinner label="Загрузка подписок..." className="py-12" />}
+      {list?.length === 0 && (
+        <EmptyState
+          icon={Rss}
+          title="Подписок пока нет"
+          description="Создайте подписку, выберите профили и отправьте ссылку или QR-код на устройство"
+        />
+      )}
+
+      <div className="grid gap-3 lg:grid-cols-2">
+        {list?.map((sub) => (
+          <section key={sub.id} aria-label={sub.name} className="space-y-3 rounded-xl border bg-card p-4">
+            <div className="flex items-start gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <h2 className="truncate font-semibold">{sub.name}</h2>
+                <p className="text-xs text-muted-foreground">
+                  {profilesLabel(sub.items.length)}
+                  {' · '}
+                  {sub.expires_at ? `до ${formatDateTime(sub.expires_at)}` : 'бессрочно'}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {sub.last_access_at
+                    ? `Обновлялась ${formatDateTime(sub.last_access_at)}${sub.last_client ? ` · ${sub.last_client}` : ''}`
+                    : 'Приложение ещё не подключалось'}
+                </p>
+              </div>
+              <Badge variant={STATE[sub.state].variant}>{STATE[sub.state].label}</Badge>
+              <Switch
+                checked={sub.enabled}
+                aria-label={`Подписка «${sub.name}» включена`}
+                onCheckedChange={(enabled) => void act(async () => put(await updateSubscription(sub.id, { enabled })))}
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" disabled={!sub.url} onClick={() => sub.url && void copy(sub.url)}>
+                <Copy size={14} aria-hidden /> Копировать ссылку
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setShown(sub)}>
+                <QrCode size={14} aria-hidden /> QR и состав
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setEditing(sub)}>
+                <Pencil size={14} aria-hidden /> Изменить
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  confirm({
+                    title: 'Перевыпустить ссылку?',
+                    description: `Старая ссылка «${sub.name}» сразу перестанет работать. Профили в приложении останутся, но обновляться будут только по новой ссылке.`,
+                    confirmLabel: 'Перевыпустить',
+                    onConfirm: () =>
+                      act(async () => {
+                        put(await rotateSubscription(sub.id))
+                        success('Ссылка перевыпущена')
+                      }),
+                  })
+                }
+              >
+                <RefreshCw size={14} aria-hidden /> Перевыпустить ссылку
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-destructive"
+                aria-label={`Удалить «${sub.name}»`}
+                onClick={() =>
+                  confirm({
+                    title: 'Удалить подписку?',
+                    description: `Ссылка «${sub.name}» перестанет работать. Сами VPN-профили на узлах останутся.`,
+                    confirmLabel: 'Удалить',
+                    destructive: true,
+                    onConfirm: () =>
+                      act(async () => {
+                        await deleteSubscription(sub.id)
+                        setList((prev) => prev?.filter((row) => row.id !== sub.id) ?? null)
+                      }),
+                  })
+                }
+              >
+                <Trash2 size={14} aria-hidden />
+              </Button>
+            </div>
+          </section>
+        ))}
+      </div>
+
+      {editing && (
+        <EditDialog
+          subscription={editing === 'new' ? null : editing}
+          onClose={() => setEditing(null)}
+          onSaved={(saved) => {
+            put(saved)
+            if (editing === 'new') setShown(saved)
+            setEditing(null)
+          }}
+        />
+      )}
+      {shown && <LinkDialog subscription={shown} onClose={() => setShown(null)} />}
+      <ConfirmDialogHost dialogProps={dialogProps} />
+    </div>
+  )
+}

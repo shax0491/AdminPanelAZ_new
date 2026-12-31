@@ -41,6 +41,13 @@ export const SECTION_META: Record<SettingsSection, SectionMeta> = {
     saveModeHint: 'Переключатель сохраняется сразу; ссылки на приложения — по кнопке «Сохранить»',
     docsHref: DOCS.configDelivery,
   },
+  subscriptions: {
+    title: 'Подписки (AZ Client)',
+    description: 'Одна ссылка с профилями разных узлов, приложение обновляет их само',
+    hint: 'Адрес ссылок, проверка маршрута на сервере и частота обновления. Сами подписки — в меню слева.',
+    saveModeHint: 'Переключатель и интервал сохраняются сразу; адрес — по кнопке «Сохранить»',
+    docsHref: DOCS.clientSubscriptions,
+  },
   maintenance: {
     title: 'Обслуживание VPN',
     description: 'Обновление профилей клиентов, очистка старых данных и перезапуск служб',

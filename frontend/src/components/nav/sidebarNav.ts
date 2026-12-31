@@ -10,6 +10,7 @@ import {
   MessageSquare,
   Network,
   RefreshCw,
+  Rss,
   Satellite,
   Send,
   Server,
@@ -55,6 +56,7 @@ const PINNED: SidebarNavItem[] = [
     adminOnly: true,
     featureKey: 'user_provisioning',
   },
+  { to: '/subscriptions', label: 'Подписки', icon: Rss, end: false, adminOnly: true, featureKey: 'subscriptions' },
   {
     to: '/messages',
     label: 'Сообщения',

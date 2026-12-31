@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import {
-  Copy,
   Gauge,
   Layers,
   Leaf,
@@ -23,6 +22,7 @@ import {
   previewScenarioPreset,
   updateFeatureToggles,
 } from '@/api/client'
+import InstallCommand from '@/components/settings/InstallCommand'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import PanelRestartCard from '@/components/settings/PanelRestartCard'
 import {
@@ -120,32 +120,6 @@ function matchesQuery(item: FeatureToggleItem, query: string): boolean {
     .join(' ')
     .toLowerCase()
   return haystack.includes(q)
-}
-
-/** Команда установки раздела на сервере (если без неё раздел не работает) с копированием. */
-function InstallCommand({ command, where }: { command: string; where?: string | null }) {
-  const [copied, setCopied] = useState(false)
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(command)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      setCopied(false)
-    }
-  }
-  return (
-    <div className="mt-2 rounded-md border bg-muted/40 px-2.5 py-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-muted-foreground">Установка{where ? ` ${where}` : ''}:</span>
-        <Button type="button" variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={() => void copy()}>
-          <Copy size={12} aria-hidden />
-          {copied ? 'Скопировано' : 'Скопировать'}
-        </Button>
-      </div>
-      <code className="mt-1 block break-all font-mono text-xs">{command}</code>
-    </div>
-  )
 }
 
 const SCENARIO_BADGE: Record<string, { label: string; icon: string }> = {

@@ -16,6 +16,7 @@ import BackupTab from '@/components/settings/BackupTab'
 import Ipv6ModeCard from '@/components/settings/Ipv6ModeCard'
 import BellNotifyMatrix from '@/components/settings/BellNotifyMatrix'
 import ConfigDeliveryTab from '@/components/settings/ConfigDeliveryTab'
+import SubscriptionsTab from '@/components/settings/SubscriptionsTab'
 import FeatureTogglesTab from '@/components/settings/FeatureTogglesTab'
 import MaintenanceTab from '@/components/settings/MaintenanceTab'
 import MonitoringTab from '@/components/settings/MonitoringTab'
@@ -292,6 +293,8 @@ export default function SettingsPage() {
         return <SecurityTab />
       case 'config_delivery':
         return <ConfigDeliveryTab />
+      case 'subscriptions':
+        return <SubscriptionsTab />
       case 'maintenance':
         return <MaintenanceTab settings={settings} />
       case 'backup':

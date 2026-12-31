@@ -31,6 +31,7 @@ const SettingsPage = lazyWithRetry(() => import('./pages/SettingsPage'))
 const EditFilesPage = lazyWithRetry(() => import('./pages/EditFilesPage'))
 const UsersPage = lazyWithRetry(() => import('./pages/UsersPage'))
 const MessagesPage = lazyWithRetry(() => import('./pages/MessagesPage'))
+const SubscriptionsPage = lazyWithRetry(() => import('./pages/SubscriptionsPage'))
 
 /**
  * «Портал и коды» теперь вкладка «Абонентов». Если модуль абонентов выключен,
@@ -123,6 +124,7 @@ export default function AppShell() {
                         </LazyPage>
                       }
                     />
+                    <Route path="subscriptions" element={<LazyPage><FeatureGuardRoute feature="subscriptions"><SubscriptionsPage /></FeatureGuardRoute></LazyPage>} />
                     <Route path="edit-files" element={<LazyPage><FeatureGuardRoute feature="edit_files"><EditFilesPage /></FeatureGuardRoute></LazyPage>} />
                     <Route path="logs" element={<RouteRedirect to="/monitoring" tab="logs" paramMap={{ tab: 'log' }} />} />
                     <Route path="server-monitor" element={<RouteRedirect to="/monitoring?scope=host" tab="resources" />} />
