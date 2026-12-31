@@ -215,7 +215,7 @@ def test_auto_backup_notifies_when_awg2_layer_is_skipped(monkeypatch, tmp_path):
     monkeypatch.setattr(backup_scheduler, "_is_backups_enabled", lambda: True)
     adapter = MagicMock()
     adapter.create_antizapret_backup.side_effect = RuntimeError("client.sh failed")
-    monkeypatch.setattr(backup_scheduler, "get_active_adapter", lambda _db: adapter)
+    monkeypatch.setattr(backup_scheduler, "get_adapter_for_node", lambda _node: adapter)
     monkeypatch.setattr(admin_notify_service, "send_settings_change", lambda _db, **kw: notices.append(kw))
 
     backup_scheduler._run_auto_backup_once(
@@ -232,5 +232,43 @@ def test_auto_backup_notifies_when_awg2_layer_is_skipped(monkeypatch, tmp_path):
     assert "client.sh failed" in notices[0]["details"]
     db = factory()
     assert backup_scheduler._should_run("backup_auto_last_run", 7, db) is False
+    db.close()
+    engine.dispose()
+
+
+def test_auto_backup_archives_every_vpn_node_and_survives_a_silent_one(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.models import Node
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    for name, kind in (("one", "vpn"), ("relay", "proxy"), ("two", "vpn"), ("three", "vpn")):
+        db.add(Node(name=name, host="127.0.0.1", node_kind=kind))
+    db.commit()
+    done: list[str] = []
+
+    def adapter_for(node):
+        adapter = MagicMock()
+
+        def create():
+            if node.name == "two":
+                raise RuntimeError("node down")
+            done.append(node.name)
+            return {"archive_path": "/x/backup-1.tar.gz"}
+
+        adapter.create_antizapret_backup.side_effect = create
+        return adapter
+
+    monkeypatch.setattr(backup_scheduler, "get_adapter_for_node", adapter_for)
+    failures: list[str] = []
+    backup_scheduler._backup_antizapret_nodes(db, failures, [])
+
+    assert done == ["one", "three"]
+    assert len(failures) == 1 and "two" in failures[0] and "node down" in failures[0]
     db.close()
     engine.dispose()

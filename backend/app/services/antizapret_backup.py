@@ -19,6 +19,8 @@ from app.services.node_sync.fingerprints import collect_antizapret_fingerprints,
 _HA_EASYRSA3_ROOT = Path("/etc/openvpn/easyrsa3")
 _HA_WIREGUARD_DIR = Path("/etc/wireguard")
 _KNOT_RESOLVER_DIR = Path("/etc/knot-resolver")
+_AWG2_DIR = Path("/etc/amneziawg")
+_AWG3_DIR = Path("/etc/amnezia/amneziawg3")
 _HA_OVPN_PROFILE_DIR = "openvpn"
 _HA_WG_PROFILE_DIRS = ("wireguard", "amneziawg")
 
@@ -111,10 +113,12 @@ class AntizapretBackupService:
         extract_root = self._extract_archive(archive)
         try:
             self._copy_extracted_payload(extract_root)
+            self._copy_files(extract_root / "amneziawg", _AWG2_DIR)
+            self._copy_files(extract_root / "amneziawg3", _AWG3_DIR)
         finally:
             self._cleanup_extract_artifacts(extract_root, archive.name)
 
-        apply_detail = self._run_client_sh_7()
+        apply_detail = self._run_recreate_profiles()
         apply_detail = self._run_doall_sh() or apply_detail
         self._restart_legacy_services()
 
@@ -175,10 +179,10 @@ class AntizapretBackupService:
                 if item.is_file():
                     shutil.copy2(item, self.install_dir / item.name)
 
-    def _run_client_sh_7(self) -> str:
+    def _run_recreate_profiles(self) -> str:
         client_sh = self.install_dir / "client.sh"
         recreate = subprocess.run(
-            [str(client_sh), "7"],
+            [str(client_sh), "4"],
             cwd=str(self.install_dir),
             capture_output=True,
             text=True,
@@ -187,7 +191,7 @@ class AntizapretBackupService:
         )
         if recreate.returncode != 0:
             detail = (recreate.stderr or recreate.stdout or "").strip()
-            raise RuntimeError(f"client.sh 7 после restore завершился с ошибкой: {detail}")
+            raise RuntimeError(f"client.sh 4 после restore завершился с ошибкой: {detail}")
         return (recreate.stdout or recreate.stderr or "").strip()
 
     def _run_doall_sh(self) -> str:
@@ -208,7 +212,7 @@ class AntizapretBackupService:
         return apply_detail
 
     def _restart_legacy_services(self) -> None:
-        for service in ("openvpn", "wg-quick@wg0"):
+        for service in ("openvpn", "wg-quick@wg0", "amneziawg@antizapret2", "amneziawg@vpn2", "awg3@awg1"):
             subprocess.run(
                 ["systemctl", "restart", service],
                 capture_output=True,

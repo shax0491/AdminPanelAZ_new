@@ -55,7 +55,7 @@ def test_restore_backup_for_ha_replica_skips_client_sh_7(tmp_path, monkeypatch):
         "app.services.wg_runtime.WG_CONFIG_FILES",
         {"antizapret": tmp_path / "dst_wg" / "antizapret.conf"},
     )
-    monkeypatch.setattr(service, "_run_client_sh_7", MagicMock(side_effect=AssertionError("sh7 must not run")))
+    monkeypatch.setattr(service, "_run_recreate_profiles", MagicMock(side_effect=AssertionError("client.sh 4 must not run")))
     monkeypatch.setattr(service, "_restart_legacy_services", MagicMock())
     monkeypatch.setattr(service, "_run_doall_sh", lambda: "")
 
@@ -168,3 +168,34 @@ def test_create_backup_uses_current_client_sh_backup_option(tmp_path, monkeypatc
 
     assert run.call_args.args[0] == [str(client_sh), "5"]
     assert result["archive_name"] == "backup.tar.gz"
+
+
+def test_plain_restore_brings_back_awg_layers_and_recreates_profiles(tmp_path: Path, monkeypatch):
+    import tarfile
+
+    from app.services import antizapret_backup as mod
+
+    src = tmp_path / "src"
+    for name in ("amneziawg/key", "amneziawg3/clients.json", "amneziawg3/server.key"):
+        (src / name).parent.mkdir(parents=True, exist_ok=True)
+        (src / name).write_text(name, encoding="utf-8")
+    archive = tmp_path / "backup-1.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for name in ("amneziawg", "amneziawg3"):
+            tar.add(src / name, arcname=name)
+    install_dir = tmp_path / "az"
+    install_dir.mkdir()
+    (install_dir / "client.sh").write_text("", encoding="utf-8")
+    monkeypatch.setattr(mod, "_AWG2_DIR", tmp_path / "awg2")
+    monkeypatch.setattr(mod, "_AWG3_DIR", tmp_path / "awg3")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        mod.subprocess, "run", lambda cmd, **_kw: calls.append(cmd) or MagicMock(returncode=0, stdout="", stderr="")
+    )
+
+    AntizapretBackupService(install_dir=install_dir).restore_backup(archive)
+
+    assert (tmp_path / "awg2" / "key").is_file()
+    assert (tmp_path / "awg3" / "clients.json").is_file() and (tmp_path / "awg3" / "server.key").is_file()
+    assert calls[0][1] == "4"  # 7 в client.sh — удаление клиента OpenVPN, а не пересборка профилей
+    assert ["systemctl", "restart", "awg3@awg1"] in calls

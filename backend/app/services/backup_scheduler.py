@@ -14,7 +14,7 @@ from app.services.backup_telegram_privacy import TelegramBackupTooLarge, telegra
 from app.services.cidr.pipeline.file_pipeline import _prune_runtime_backups
 from app.services.feature_guards import get_feature_service
 from app.services.feature_toggles import FeatureToggleService
-from app.services.node_manager import get_active_adapter
+from app.services.node_manager import get_active_adapter, get_adapter_for_node, is_vpn_node
 from app.services.telegram import send_tg_document
 from app.services.telegram_recipients import get_setting_chat_ids
 from app.services.background_gate import run_long_background_step
@@ -159,6 +159,37 @@ def collect_awg3_backup_archive(db, failures: list[str] | None = None) -> bytes 
         return None
 
 
+def _backup_antizapret_nodes(db, failures: list[str], telegram_errors: list[str]) -> None:
+    """Archive every VPN node, not only the one selected in the panel; one silent node does not stop the rest."""
+    token, chat_ids = "", []
+    if _get_setting(db, "backup_telegram_enabled", "false") == "true" and get_feature_service().is_enabled("telegram"):
+        token = _get_setting(db, "telegram_bot_token")
+        chat_ids = get_setting_chat_ids(lambda key, default="": _get_setting(db, key, default))
+    for node in db.query(Node).order_by(Node.id).all():
+        if not is_vpn_node(node):
+            continue
+        try:
+            adapter = get_adapter_for_node(node)
+            az_result = adapter.create_antizapret_backup()
+            if not (token and chat_ids and az_result.get("archive_path")):
+                continue
+            archive_name = az_result.get("archive_name") or Path(az_result["archive_path"]).name
+            with adapter.antizapret_backup_file(az_result) as local_archive:
+                error = _send_archive_to_telegram(
+                    db,
+                    token,
+                    chat_ids,
+                    Path(local_archive),
+                    display_name=archive_name,
+                    caption=f"Авто-бэкап AntiZapret, {node.name}: {archive_name}",
+                )
+            if error:
+                telegram_errors.append(error)
+        except Exception as exc:
+            logger.warning("Auto AntiZapret backup of node %s failed: %s", node.name, exc)
+            failures.append(layer_failure(f"бэкап AntiZapret, {node.name}", exc))
+
+
 def _run_auto_backup_once(
     *,
     app_root: Path,
@@ -228,34 +259,7 @@ def _run_auto_backup_once(
                     if error:
                         telegram_errors.append(error)
         if _get_setting(db, "backup_az_enabled", "true") == "true":
-            try:
-                adapter = get_active_adapter(db)
-                az_result = adapter.create_antizapret_backup()
-                if _get_setting(db, "backup_telegram_enabled", "false") == "true":
-                    from app.services.feature_guards import get_feature_service
-
-                    if get_feature_service().is_enabled("telegram"):
-                        token = _get_setting(db, "telegram_bot_token")
-                        chat_ids = get_setting_chat_ids(
-                            lambda key, default="": _get_setting(db, key, default)
-                        )
-                        if token and chat_ids and az_result.get("archive_path"):
-                            archive_name = az_result.get("archive_name") or Path(az_result["archive_path"]).name
-                            with adapter.antizapret_backup_file(az_result) as local_archive:
-                                error = _send_archive_to_telegram(
-                                    db,
-                                    token,
-                                    chat_ids,
-                                    Path(local_archive),
-                                    display_name=archive_name,
-                                    caption=f"Авто-бэкап AntiZapret: {archive_name}",
-                                )
-                            if error:
-                                telegram_errors.append(error)
-            except Exception as exc:
-                logger.warning("Auto AntiZapret backup (client.sh 8) failed: %s", exc)
-                if _has_nodes(db):
-                    layer_failures.append(layer_failure("бэкап AntiZapret", exc))
+            _backup_antizapret_nodes(db, layer_failures, telegram_errors)
         if layer_failures:
             _record_auto_backup_error(
                 db,

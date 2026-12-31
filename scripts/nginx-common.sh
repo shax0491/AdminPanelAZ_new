@@ -2074,6 +2074,11 @@ nginx_install_default_deny() {
   fi
 
   plan="$(nginx_default_deny_plan)"
+  # Уже стоит: чужой сайт по IP и сейчас не отвечает, снятие заглушки открыло бы его вместе с сертификатом.
+  if [[ -e "$enabled_link" && "$plan" == *foreign_first* && "$plan" != *existing_default_server* && "$plan" != *ip_server_name* ]]; then
+    nginx_log "Сервер по умолчанию уже установлен — оставлен без изменений (${base})"
+    return 0
+  fi
   while read -r port kind action rest; do
     [[ "$action" == skip ]] || continue
     case "$rest" in

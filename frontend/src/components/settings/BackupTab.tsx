@@ -1131,7 +1131,7 @@ export default function BackupTab() {
             <ToggleRow
               id="backup-az"
               label="Плюс полный архив AntiZapret"
-              description="Дополнительно client.sh 8 на VPN-сервере — отдельный файл, не в списке панели"
+              description="Отдельный файл на каждом VPN-узле (сертификаты, WireGuard, AWG 2.0 и 3.1, списки); в список панели не входит"
               checked={settingsDraft.backup_az_enabled}
               onCheckedChange={(checked) => patchDraft({ backup_az_enabled: checked })}
             />
