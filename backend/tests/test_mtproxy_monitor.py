@@ -187,7 +187,7 @@ def test_quota_metric_and_users(monkeypatch):
         2: {"installed": True, "users": [{"label": "c", "quota_pct": 101.5}]},
         3: None,
     }
-    nodes = [SimpleNamespace(id=i, name=f"n{i}") for i in statuses]
+    nodes = [SimpleNamespace(id=i, name=f"n{i}", label=f"n{i}") for i in statuses]
     monkeypatch.setattr(mtproxy_monitor, "_monitored_nodes", lambda db, node_id: [n for n in nodes if node_id in (None, n.id)])
     monkeypatch.setattr(mtproxy_monitor, "node_mtproxy_status", lambda node, **kw: statuses[node.id])
     assert mtproxy_monitor.mtproxy_quota_max_value(None, None) == 101.5
