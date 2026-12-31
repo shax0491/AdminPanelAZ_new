@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Маршрут /sub/ (подписки): одна строка в работающем сайте, повтор, откат, удаление, шаблоны панели и портала.
+# shellcheck disable=SC2034  # переменные читает eval в check()
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
