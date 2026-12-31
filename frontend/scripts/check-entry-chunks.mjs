@@ -146,13 +146,22 @@ export function publicGateProblems(distDir) {
 // the gate. Screens that name protocols ship as lazy chunks, served only after sign-in
 // (backend/app/routers/tg_mini/static.py, FE-46).
 
+// Vite names assets by an 8-character hash only: its letters are random ("x_eOVpni.js") and reveal nothing.
+const HASH_NAME_RE = /(^|["'`/])(?:tg-mini-)?(?=[\w-]*[A-Z])[\w-]{8}(?=\.(?:js|css|woff2?|png|svg|webp)\b)/g
+
+function withoutHashes(text) {
+  return text.replace(HASH_NAME_RE, '$1')
+}
+
 function firstStopWord(text) {
-  return STOP_WORDS.find(([, re]) => re.test(text))?.[0]
+  const visible = withoutHashes(text)
+  return STOP_WORDS.find(([, re]) => re.test(visible))?.[0]
 }
 
 // Every stop word present, not just the first: an allowlisted word must not hide a second one.
 function stopWordsIn(text) {
-  return STOP_WORDS.filter(([, re]) => re.test(text)).map(([word]) => word)
+  const visible = withoutHashes(text)
+  return STOP_WORDS.filter(([, re]) => re.test(visible)).map(([word]) => word)
 }
 
 function assetFileNames(distDir) {

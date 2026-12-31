@@ -184,6 +184,16 @@ describe('Mini App public entry', () => {
     }
   })
 
+  it('ignores letters inside random hash names', () => {
+    const files = {
+      'index.html': '<script type="module" src="./assets/CogxAC_L.js"></script>',
+      'assets/CogxAC_L.js': 'import("./x_eOVpni.js")',
+      'assets/x_eOVpni.js': '',
+    }
+    expect(publicWordLeaks(fixture(files))).toEqual([])
+    expect(publicWordLeaks(fixture({ ...files, 'assets/VpnPage-x_eOVpni.js': '' }))).toHaveLength(1)
+  })
+
   it('always checks the page text and entry file names', () => {
     const dir = fixture({
       'index.html': '<title>OpenVPN</title><script type="module" src="./assets/tunnel-1.js"></script>',
