@@ -27,6 +27,7 @@ from app.models import (
     Node,
     NodeResourceSample,
     NodeStatus,
+    Subscription,
     OpenVpnAccessPolicy,
     OpenVpnBufferGuardEvent,
     OpenVpnBufferGuardSettings,
@@ -412,6 +413,12 @@ def purge_node_related(db: Session, node_id: int) -> None:
         {Node.linked_vpn_node_id: None},
         synchronize_session=False,
     )
+
+    # SQLite отдаёт номер удалённого узла новому: без очистки новый узел оказался бы исключён из подписок
+    for sub in db.query(Subscription).filter((Subscription.excluded_nodes != "") | (Subscription.node_order != "")):
+        for column in ("excluded_nodes", "node_order"):
+            kept = [part for part in getattr(sub, column).split(",") if part and part != str(node_id)]
+            setattr(sub, column, ",".join(kept))
 
     # The pool itself survives losing its front node — same as linked_vpn_node_id above.
     db.query(FailoverPool).filter(FailoverPool.front_node_id == node_id).update(

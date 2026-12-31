@@ -236,6 +236,7 @@ const ACTION_LOG_LABELS: Record<string, string> = {
   subscription_rotate: 'Перевыпуск ссылки подписки',
   subscription_delete: 'Удаление подписки',
   subscription_settings: 'Настройки подписок',
+  tg_mini_sections: 'Разделы Telegram Mini App',
   portal_publish: 'Публикация портала',
   portal_app_links_update: 'Изменение ссылок приложений портала',
   server_config_queued: 'Конфигурация сервера в очереди',

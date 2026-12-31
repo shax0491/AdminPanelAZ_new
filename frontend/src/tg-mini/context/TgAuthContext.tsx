@@ -27,6 +27,8 @@ interface TgAuthContextValue {
   featuresReady: boolean
   isAdmin: boolean
   retryAuth: () => Promise<void>
+  /** Перечитать настройки после их правки в самом Mini App. */
+  refreshSettings: () => Promise<unknown>
 }
 
 const TgAuthContext = createContext<TgAuthContextValue | null>(null)
@@ -162,8 +164,9 @@ export function TgAuthProvider({ children }: { children: ReactNode }) {
       featuresReady,
       isAdmin: settings?.role === 'admin',
       retryAuth: authenticate,
+      refreshSettings: loadSettings,
     }),
-    [authenticate, error, features, featuresReady, settings, status],
+    [authenticate, error, features, featuresReady, loadSettings, settings, status],
   )
 
   return <TgAuthContext.Provider value={value}>{children}</TgAuthContext.Provider>

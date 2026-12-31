@@ -1162,6 +1162,8 @@ export interface TgMiniSettings {
   timezone?: string | null
   visible_vpn_profiles?: VisibleVpnProfilesPolicy
   can_manage_configs?: boolean
+  /** Разделы, скрытые администратором: адреса без косой черты. */
+  hidden_sections?: string[]
 }
 
 export interface TgMiniNode {

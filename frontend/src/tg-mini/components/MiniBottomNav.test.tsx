@@ -107,3 +107,19 @@ describe('MiniBottomNav counters', () => {
     expect(api.getTgMessagesUnreadTotal).not.toHaveBeenCalled()
   })
 })
+
+describe('MiniBottomNav sections', () => {
+  it('скрывает выключенные разделы и не опрашивает их счётчики', async () => {
+    const features = { user_messaging: true, unlock_codes: true, subscriptions: true }
+    render(
+      <MemoryRouter>
+        <MiniBottomNav isAdmin features={features} hidden={['clients', 'requests', 'unlock-codes', 'cidr', 'messages']} />
+      </MemoryRouter>,
+    )
+    await flush()
+    const names = screen.getAllByRole('link').map((link) => link.getAttribute('aria-label'))
+    expect(names).toEqual(['Дашборд', 'Конфиги', 'Подписки', 'Узлы', 'Настройки'])
+    expect(api.getRequestsCount).not.toHaveBeenCalled()
+    expect(api.getTgMessagesUnreadTotal).not.toHaveBeenCalled()
+  })
+})

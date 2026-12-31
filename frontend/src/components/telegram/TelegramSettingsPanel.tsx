@@ -1,6 +1,7 @@
 import { useState, type KeyboardEvent } from 'react'
 import { Check, ChevronDown, Copy, LogIn, Send, Smartphone, Bot, Bell, BarChart3, ImageIcon, Users, BellRing, Settings2, Cpu, Network, Database, Route, Radar } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import MiniSectionsCard from '@/components/telegram/MiniSectionsCard'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import TelegramBotAuthGuide from '@/components/telegram/TelegramBotAuthGuide'
 import TelegramLinkedAccountsPanel from '@/components/telegram/TelegramLinkedAccountsPanel'
@@ -640,6 +641,8 @@ export default function TelegramSettingsPanel({ tg, activeTab, onNavigate }: Tel
           </CardContent>
         </Card>
       )}
+
+      {activeTab === 'miniapp' && <MiniSectionsCard />}
 
       {activeTab === 'miniapp' && (
         <Card>

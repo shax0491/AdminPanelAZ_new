@@ -33,6 +33,7 @@ import {
   LABEL_TELEGRAM_ID,
 } from '@/lib/uiLabels'
 import { cn } from '@/lib/utils'
+import MiniSectionsCard from '@/components/telegram/MiniSectionsCard'
 import MiniLimitsForm from '@/tg-mini/components/MiniLimitsForm'
 import MiniPageHeader from '@/tg-mini/components/MiniPageHeader'
 import MiniSettingToggle from '@/tg-mini/components/MiniSettingToggle'
@@ -217,7 +218,7 @@ function MiniNotifyGroupsAccordion({
 }
 
 export default function Settings() {
-  const { settings, isAdmin } = useTgAuth()
+  const { settings, isAdmin, refreshSettings } = useTgAuth()
   const [notify, setNotify] = useState<AdminNotifySettings | null>(null)
   const [telegram, setTelegram] = useState<TelegramSettings | null>(null)
   const [eventToggles, setEventToggles] = useState<Record<string, boolean>>({})
@@ -414,6 +415,8 @@ export default function Settings() {
           </div>
         </CardContent>
       </Card>
+
+      {isAdmin && <MiniSectionsCard onSaved={() => void refreshSettings()} />}
 
       {isAdmin ? (
         <div className="tg-mini-cards">

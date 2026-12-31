@@ -19,6 +19,9 @@ from app.database import Base, get_db
 from app.main import app
 from app.models import Node, NodeStatus, Subscription, SubscriptionItem, User, UserRole, VpnConfig, VpnType
 from app.services import subscriptions as service
+from app.services.node_manager import purge_node_related
+from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client
+from app.services.profile_delivery import address_kind, order_hosts
 
 AWG = "[Interface]\nPrivateKey = K{0}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = P\nAllowedIPs = 10.0.0.0/8\nEndpoint = node{0}.example:{1}\n"
 
@@ -121,7 +124,7 @@ def _path(sub: dict) -> str:
 
 
 def test_manifest_has_own_relay_ports_for_every_node(world):
-    response = world.http.get(_path(_create(world)))
+    response = world.http.get(_path(_create(world, address_order="relay")))
     assert response.status_code == 200
     data = response.json()
     assert (data["format"], data["version"], data["title"]) == ("az-subscription", 1, "Мой Fold")
@@ -150,7 +153,7 @@ def _addresses(world, path: str, index: int = 0) -> list[str]:
 
 
 def test_relays_follow_the_panel_settings(world):
-    path = _path(_create(world))
+    path = _path(_create(world, address_order="relay"))
     before = world.http.get(path)
     with world.make() as db:  # одно реле ru2 обслуживает оба узла, ru1 своих портов не сообщает
         db.add_all([_relay(11, "ru2.example", 1, 6100), _relay(12, "ru3.example", 1, 6100), _relay(21, "ru2.example", 2, 6400)])
@@ -182,7 +185,7 @@ def test_relays_follow_the_panel_settings(world):
 
 
 def test_moved_relay_takes_the_place_of_the_old_one(world):
-    path = _path(_create(world))
+    path = _path(_create(world, address_order="relay"))
     with world.make() as db:
         db.get(Node, 1).openvpn_remote_hosts = json.dumps(["ru2.example:6101", "node1.example"])
         db.add_all([_relay(11, "ru5.example", 1, 6500), _relay(21, "ru2.example", 2, 6400)])
@@ -215,6 +218,79 @@ def test_auto_adds_new_nodes_and_keeps_manual_items(world):
     assert ids() == ["20-amneziawg-vpn"]
     for bad in ({"client_name": "ivan", "kinds": []}, {"client_name": "ivan", "kinds": ["x:y"]}, {"client_name": "", "kinds": ["openvpn:vpn"]}):
         assert world.http.patch(url, json={"auto": bad}).status_code == 422
+
+
+def _direct_and_relays(world):
+    """Узел 1: прямой домен, прямой IP, своё реле ru3; ru2 привязано только к узлу 2."""
+    with world.make() as db:
+        db.get(Node, 1).openvpn_remote_hosts = json.dumps(["ru2.example:6101", "ru3.example:6101", "node1.example", "198.51.100.1"])
+        db.add_all([_relay(11, "ru3.example", 1, 6100), _relay(21, "ru2.example", 2, 6400)])
+        db.commit()
+
+
+DOMAIN, IP, RELAY = "node1.example:51905", "198.51.100.1:51905", "ru3.example:6106"
+
+
+def test_address_order_default_setting_and_own_order(world):
+    _direct_and_relays(world)
+    sub = _create(world)
+    path, url = _path(sub), f"/api/subscriptions/{sub['id']}"
+    assert sub["address_order"] == "" and _addresses(world, path) == [DOMAIN, IP, RELAY]  # чужого ru2 нет
+    assert world.http.put("/api/settings/subscriptions", json={"address_order": "ip"}).json()["address_order"] == "ip"
+    assert _addresses(world, path) == [IP, DOMAIN, RELAY]
+    world.http.patch(url, json={"address_order": "relay"})
+    assert _addresses(world, path) == [RELAY, DOMAIN, IP]
+    assert world.http.patch(url, json={"address_order": "x"}).status_code == 422
+    assert world.http.put("/api/settings/subscriptions", json={"address_order": "x"}).status_code == 422
+    world.http.patch(url, json={"address_order": ""})  # снова как в настройках
+    preview = world.http.get(f"{url}/preview").json()["profiles"][0]
+    assert preview["addresses"] == [
+        {"address": IP, "kind": "ip"}, {"address": DOMAIN, "kind": "domain"}, {"address": RELAY, "kind": "relay"},
+    ]
+
+
+def test_address_order_applies_to_openvpn_remotes():
+    config = "client\nremote old.example 50443 udp4\n"
+    ordered = order_hosts(["ru3.example:6101", "198.51.100.1", "node1.example"], "domain", {"ru3.example"})
+    profile = {"config": apply_openvpn_remote_hosts(config, ordered), "spare": []}
+    kinds = [item["kind"] for item in service.profile_addresses(profile, {"ru3.example"})]
+    assert kinds == ["domain", "ip", "relay"]
+    assert address_kind("[2001:db8::1]:51905", set()) == "ip" and address_kind("[2001:db8::2]:6106", set()) == "relay"
+
+
+def test_own_entry_address_of_a_client_stays_first():
+    hosts = HostsList(["ru3.example:6101", "node1.example"], override={"ivan": "ru3.example:6101"})
+    assert hosts_for_client(order_hosts(hosts, "domain", {"ru3.example"}), "ivan") == ["ru3.example:6101", "node1.example"]
+
+
+def test_excluded_node_leaves_and_new_nodes_still_come(world):
+    auto = {"client_name": "ivan", "kinds": ["amneziawg3:antizapret", "amneziawg:vpn"]}
+    sub = _create(world, items=[], auto=auto, excluded_nodes=[2])
+    path, url = _path(sub), f"/api/subscriptions/{sub['id']}"
+    ids = lambda: [p["id"] for p in world.http.get(path).json()["profiles"]]  # noqa: E731
+    assert sub["excluded_nodes"] == [2] and sub["profile_count"] == 1
+    # «недоступен» велел бы приложению оставить профиль, поэтому исключённого узла нет и там
+    assert ids() == ["10-amneziawg3-antizapret"] and world.http.get(path).json()["unavailable"] == []
+    with world.make() as db:
+        db.add(Node(id=3, name="FI1", host="127.0.0.1", status=NodeStatus.online))
+        db.flush()
+        db.add(VpnConfig(id=30, node_id=3, client_name="ivan", vpn_type=VpnType.amneziawg3, owner_id=1))
+        db.commit()
+    service._manifest_cache.clear()
+    assert ids() == ["10-amneziawg3-antizapret", "30-amneziawg3-antizapret"]
+    world.http.patch(url, json={"excluded_nodes": [], "node_order": [3, 2]})
+    assert ids() == ["30-amneziawg3-antizapret", "20-amneziawg-vpn", "10-amneziawg3-antizapret"]
+    world.http.patch(url, json={"excluded_nodes": [2]})
+    with world.make() as db:  # номер удалённого узла SQLite отдаст новому
+        purge_node_related(db, 2)
+        db.commit()
+    row = world.http.get("/api/subscriptions").json()[0]
+    assert (row["excluded_nodes"], row["node_order"]) == ([], [3])
+
+
+def test_manual_choice_is_never_hidden_by_exclusion(world):
+    sub = _create(world, excluded_nodes=[1])
+    assert sub["excluded_nodes"] == [] and sub["profile_count"] == 2
 
 
 def test_headers_etag_and_privacy(world):
@@ -372,4 +448,12 @@ def test_old_database_gets_the_tables_and_keeps_clients(tmp_path, monkeypatch):
         tables = {row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"subscriptions", "subscription_items"} <= tables
         assert raw.execute("SELECT client_name FROM vpn_configs").fetchall() == [("ivan",)]
+        # база 0.16: подписка есть, новых столбцов ещё нет
+        for name in ("excluded_nodes", "node_order", "address_order"):
+            raw.execute(f"ALTER TABLE subscriptions DROP COLUMN {name}")
+        raw.execute("INSERT INTO subscriptions (id, name, token_hash, token_encrypted, enabled, created_at, updated_at, auto_kinds) VALUES (1, 'a', 'h', 't', 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00', '')")
+    database.run_db_migrations()
+    with sessionmaker(bind=engine)() as db:
+        old = db.get(Subscription, 1)
+        assert (old.excluded_nodes, old.node_order, old.address_order) == ("", "", "")
     engine.dispose()

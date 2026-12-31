@@ -7,6 +7,29 @@ import { cn } from '@/lib/utils'
 
 const keyOf = (item: SubscriptionItem) => `${item.config_id}|${item.kind}`
 
+/** Имя узла с выбором всех его профилей в одно нажатие. */
+function NodeToggle({
+  node,
+  items,
+  selected,
+  onToggle,
+}: {
+  node: string
+  items: SubscriptionItem[]
+  selected: Set<string>
+  onToggle: (items: SubscriptionItem[], on: boolean) => void
+}) {
+  const any = items.some((item) => selected.has(keyOf(item)))
+  return (
+    <div className="flex items-center justify-between gap-2 text-xs">
+      <p className="font-medium text-muted-foreground">{node}</p>
+      <button type="button" className="text-primary hover:underline" aria-label={`${any ? 'Снять' : 'Выбрать'} узел ${node}`} onClick={() => onToggle(items, !any)}>
+        {any ? 'Снять узел' : 'Весь узел'}
+      </button>
+    </div>
+  )
+}
+
 type Props = {
   candidates: SubscriptionCandidate[]
   value: SubscriptionItem[]
@@ -72,9 +95,40 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
             </button>
             {open && (
               <div className="space-y-3 border-t px-3 py-3">
+                {nodes.size > 1 && (
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-medium text-muted-foreground">Сразу на всех узлах</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[...new Map(rows.flatMap((row) => row.kinds.map((k) => [k.kind, k.label])))].map(([kind, label]) => {
+                        const same = all.filter((item) => item.kind === kind)
+                        const on = same.every((item) => selected.has(keyOf(item)))
+                        return (
+                          <button
+                            key={kind}
+                            type="button"
+                            aria-pressed={on}
+                            aria-label={`${label} на всех узлах`}
+                            onClick={() => setMany(same, !on)}
+                            className={cn(
+                              'rounded-md border border-dashed px-2.5 py-1.5 text-xs transition-colors',
+                              on ? 'border-primary bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-muted',
+                            )}
+                          >
+                            {label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
                 {[...nodes].map(([node, configs]) => (
                   <div key={node} className="space-y-1.5">
-                    <p className="text-xs font-medium text-muted-foreground">{node}</p>
+                    <NodeToggle
+                      node={node}
+                      items={configs.flatMap((row) => row.kinds.map(({ kind }) => ({ config_id: row.config_id, kind })))}
+                      selected={selected}
+                      onToggle={setMany}
+                    />
                     <div className="flex flex-wrap gap-1.5">
                       {configs.flatMap((row) =>
                         row.kinds.map(({ kind, label }) => {

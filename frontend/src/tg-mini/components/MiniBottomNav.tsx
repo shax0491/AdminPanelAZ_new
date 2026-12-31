@@ -9,6 +9,7 @@ import {
   Send,
   Server,
   MessagesSquare,
+  Rss,
   Settings,
   Shield,
   Users,
@@ -52,6 +53,7 @@ function adminTabs(pendingRequests: number, unreadMessages: number): MiniTabItem
   return [
     { to: '/', label: 'Дашборд', shortLabel: 'Сводка', icon: LayoutDashboard, end: true },
     { to: '/configs', label: 'Конфиги', icon: FileKey },
+    { to: '/subscriptions', label: 'Подписки', icon: Rss, featureKey: 'subscriptions' },
     { to: '/clients', label: 'Клиенты', icon: Users },
     {
       to: '/requests',
@@ -86,6 +88,8 @@ function hapticSelect() {
 interface MiniBottomNavProps {
   isAdmin: boolean
   features?: Record<string, boolean>
+  /** Разделы, скрытые в настройках: адреса без косой черты. */
+  hidden?: string[]
 }
 
 function miniTabsForRole(
@@ -93,22 +97,24 @@ function miniTabsForRole(
   pendingRequests: number,
   unreadMessages: number,
   features?: Record<string, boolean>,
+  hidden: string[] = [],
 ): MiniTabItem[] {
   const tabs = isAdmin
     ? adminTabs(pendingRequests, unreadMessages)
     : userTabs(unreadMessages)
   return tabs.filter((tab) => {
+    if (hidden.includes(tab.to.slice(1))) return false
     if (tab.anyFeatureKeys) return tab.anyFeatureKeys.some((key) => Boolean(features?.[key]))
     if (!tab.featureKey) return true
     return Boolean(features?.[tab.featureKey])
   })
 }
 
-export default function MiniBottomNav({ isAdmin, features }: MiniBottomNavProps) {
+export default function MiniBottomNav({ isAdmin, features, hidden = [] }: MiniBottomNavProps) {
   const [pendingRequests, setPendingRequests] = useState(0)
   const [unreadMessages, setUnreadMessages] = useState(0)
   const { pathname } = useLocation()
-  const chatEnabled = Boolean(features?.user_messaging)
+  const chatEnabled = Boolean(features?.user_messaging) && !hidden.includes('messages')
 
   // restartKey: после одобрения заявки счётчик не должен ждать следующего
   // опроса — смена экрана обновляет бейдж сразу (Fider #46).
@@ -118,7 +124,7 @@ export default function MiniBottomNav({ isAdmin, features }: MiniBottomNavProps)
       .catch(() => {})
   }
   useIntervalWhenVisible(loadPending, 60_000, {
-    enabled: isAdmin,
+    enabled: isAdmin && !hidden.includes('requests'),
     runOnMount: true,
     onBecomeVisible: loadPending,
     restartKey: pathname,
@@ -141,7 +147,7 @@ export default function MiniBottomNav({ isAdmin, features }: MiniBottomNavProps)
     restartKey: pathname,
   })
 
-  const tabs = miniTabsForRole(isAdmin, pendingRequests, unreadMessages, features)
+  const tabs = miniTabsForRole(isAdmin, pendingRequests, unreadMessages, features, hidden)
   const compact = tabs.length > 3
 
   return (

@@ -11,6 +11,10 @@ export interface SubscriptionAuto {
   kinds: string[]
 }
 
+/** Что идёт первым; остальные виды следом. */
+export type AddressOrder = 'domain' | 'ip' | 'relay'
+export type AddressKind = AddressOrder
+
 export interface Subscription {
   id: number
   name: string
@@ -24,19 +28,33 @@ export interface Subscription {
   url: string | null
   items: SubscriptionItem[]
   auto: SubscriptionAuto | null
+  /** Узлы, которые автоподбор не берёт. */
+  excluded_nodes: number[]
+  /** Порядок узлов в списке; не названные здесь идут следом. */
+  node_order: number[]
+  /** Пусто: как в настройках подписок. */
+  address_order: AddressOrder | ''
   /** Вручную выбранные и подобранные вместе. */
   profile_count: number
 }
 
 export interface SubscriptionCandidate {
   config_id: number
+  node_id: number
   node: string
   client_name: string
   kinds: { kind: string; label: string }[]
 }
 
 export interface SubscriptionPreview {
-  profiles: { id: string; name: string; country: string | null; route: 'split' | 'full'; spare: number }[]
+  profiles: {
+    id: string
+    name: string
+    country: string | null
+    route: 'split' | 'full'
+    /** В порядке попыток приложения. */
+    addresses: { address: string; kind: AddressKind }[]
+  }[]
   unavailable: number
 }
 
@@ -45,11 +63,14 @@ export interface SubscriptionSettings {
   base_url: string
   effective_base_url: string
   update_hours: number
+  address_order: AddressOrder
   install_command: string
   check: { state: string; ok: boolean; message: string; base_url: string; checked_at: string; count: number } | null
 }
 
-export type SubscriptionInput = Partial<Pick<Subscription, 'name' | 'enabled' | 'expires_at' | 'items' | 'auto'>>
+export type SubscriptionInput = Partial<
+  Pick<Subscription, 'name' | 'enabled' | 'expires_at' | 'items' | 'auto' | 'excluded_nodes' | 'node_order' | 'address_order'>
+>
 
 export const getSubscriptions = () => apiFetch<Subscription[]>('/subscriptions')
 export const getSubscriptionCandidates = () => apiFetch<SubscriptionCandidate[]>('/subscriptions/candidates')
@@ -65,7 +86,11 @@ export const getSubscriptionQr = async (id: number) =>
   (await apiFetchResponse(`/subscriptions/${id}/qr`)).blob()
 
 export const getSubscriptionSettings = () => apiFetch<SubscriptionSettings>('/settings/subscriptions')
-export const updateSubscriptionSettings = (data: { base_url?: string; update_hours?: number }) =>
+export const updateSubscriptionSettings = (data: {
+  base_url?: string
+  update_hours?: number
+  address_order?: AddressOrder
+}) =>
   apiFetch<SubscriptionSettings>('/settings/subscriptions', { method: 'PUT', body: JSON.stringify(data) })
 export const checkSubscriptionRoute = () =>
   apiFetch<SubscriptionSettings>('/settings/subscriptions/check', { method: 'POST' })

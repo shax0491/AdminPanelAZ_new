@@ -6,12 +6,13 @@ import base64
 import hashlib
 import json
 from datetime import datetime, timezone
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from app.auth import require_admin
+from app.auth import require_admin, tg_mini_token_allowed
 from app.config import get_settings
 from app.database import get_db
 from app.models import Subscription, User
@@ -19,11 +20,16 @@ from app.services import subscriptions as service
 from app.services.action_log import log_action
 from app.services.feature_guards import get_feature_service
 from app.services.ip_restriction import ip_restriction_service
+from app.services.profile_delivery import relay_addresses
 from app.services.qr_generator import generate_qr_png
 
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
 settings_router = APIRouter(prefix="/settings/subscriptions", tags=["subscriptions"])
 public_router = APIRouter(prefix="/sub", tags=["subscriptions"], include_in_schema=False)
+
+
+AddressOrder = Literal["domain", "ip", "relay"]
+NodeIds = Annotated[list[Annotated[int, Field(ge=1)]], Field(max_length=200)]
 
 
 class SubscriptionItemIn(BaseModel):
@@ -49,6 +55,9 @@ class SubscriptionPatch(BaseModel):
     expires_at: datetime | None = None
     items: list[SubscriptionItemIn] | None = Field(default=None, max_length=200)
     auto: SubscriptionAuto | None = None
+    excluded_nodes: NodeIds | None = None
+    node_order: NodeIds | None = None
+    address_order: AddressOrder | Literal[""] | None = None
 
     @field_validator("name")
     @classmethod
@@ -71,6 +80,7 @@ class SubscriptionCreate(SubscriptionPatch):
 class SubscriptionSettingsPatch(BaseModel):
     base_url: str | None = Field(default=None, max_length=255)
     update_hours: int | None = Field(default=None, ge=1, le=service.MAX_UPDATE_HOURS)
+    address_order: AddressOrder | None = None
 
 
 def _audit(db: Session, request: Request, admin: User, action: str, details: str) -> None:
@@ -103,8 +113,9 @@ def write_settings(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    result = service.save_settings(db, base_url=payload.base_url, update_hours=payload.update_hours)
-    _audit(db, request, admin, "subscription_settings", f"update_hours={result['update_hours']}")
+    result = service.save_settings(db, **payload.model_dump())
+    details = f"update_hours={result['update_hours']} address_order={result['address_order']}"
+    _audit(db, request, admin, "subscription_settings", details)
     return result
 
 
@@ -114,16 +125,19 @@ def check_settings(_: User = Depends(require_admin), db: Session = Depends(get_d
 
 
 @router.get("")
+@tg_mini_token_allowed
 def list_subscriptions(_: User = Depends(require_admin), db: Session = Depends(get_db)):
     return [service.subscription_payload(db, sub) for sub in db.query(Subscription).order_by(Subscription.id).all()]
 
 
 @router.get("/candidates")
+@tg_mini_token_allowed
 def list_candidates(_: User = Depends(require_admin), db: Session = Depends(get_db)):
     return service.candidates(db)
 
 
 @router.post("", status_code=201)
+@tg_mini_token_allowed
 def create_subscription(
     payload: SubscriptionCreate,
     request: Request,
@@ -136,6 +150,7 @@ def create_subscription(
 
 
 @router.patch("/{subscription_id}")
+@tg_mini_token_allowed
 def update_subscription(
     subscription_id: int,
     payload: SubscriptionPatch,
@@ -149,6 +164,7 @@ def update_subscription(
 
 
 @router.delete("/{subscription_id}", status_code=204)
+@tg_mini_token_allowed
 def delete_subscription(
     subscription_id: int,
     request: Request,
@@ -163,6 +179,7 @@ def delete_subscription(
 
 
 @router.post("/{subscription_id}/rotate")
+@tg_mini_token_allowed
 def rotate_subscription(
     subscription_id: int,
     request: Request,
@@ -175,6 +192,7 @@ def rotate_subscription(
 
 
 @router.get("/{subscription_id}/qr")
+@tg_mini_token_allowed
 def subscription_qr(subscription_id: int, _: User = Depends(require_admin), db: Session = Depends(get_db)):
     url = service.subscription_url(db, service.get_subscription(db, subscription_id))
     if not url:
@@ -183,12 +201,15 @@ def subscription_qr(subscription_id: int, _: User = Depends(require_admin), db: 
 
 
 @router.get("/{subscription_id}/preview")
+@tg_mini_token_allowed
 def preview_subscription(subscription_id: int, _: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Что получит приложение прямо сейчас, без ключей."""
     manifest = service.build_manifest(db, service.get_subscription(db, subscription_id))
+    relays = relay_addresses(db)
     return {
         "profiles": [
-            {"id": p["id"], "name": p["name"], "country": p["country"], "route": p["route"], "spare": len(p["spare"])}
+            {key: p[key] for key in ("id", "name", "country", "route")}
+            | {"addresses": service.profile_addresses(p, relays)}
             for p in manifest["profiles"]
         ],
         "unavailable": len(manifest["unavailable"]),

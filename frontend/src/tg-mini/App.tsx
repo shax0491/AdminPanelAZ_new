@@ -20,6 +20,7 @@ const Nodes = lazyWithRetry(() => import('@/tg-mini/pages/Nodes'))
 const Clients = lazyWithRetry(() => import('@/tg-mini/pages/Clients'))
 const Messages = lazyWithRetry(() => import('@/tg-mini/pages/Messages'))
 const Settings = lazyWithRetry(() => import('@/tg-mini/pages/Settings'))
+const Subscriptions = lazyWithRetry(() => import('@/tg-mini/pages/Subscriptions'))
 const UnlockCodes = lazyWithRetry(() => import('@/tg-mini/pages/UnlockCodes'))
 
 function HomeRoute() {
@@ -102,6 +103,18 @@ export default function TgMiniApp() {
                   <AdminGate>
                     <LazyPage>
                       <UnlockCodes />
+                    </LazyPage>
+                  </AdminGate>
+                </FeatureGate>
+              }
+            />
+            <Route
+              path="subscriptions"
+              element={
+                <FeatureGate featureKey="subscriptions">
+                  <AdminGate>
+                    <LazyPage>
+                      <Subscriptions />
                     </LazyPage>
                   </AdminGate>
                 </FeatureGate>

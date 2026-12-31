@@ -36,6 +36,7 @@ from app.services.admin_notify import (
     TG_NOTIFY_EVENT_GROUPS,
     TG_NOTIFY_EVENT_LABELS,
 )
+from app.services import tg_mini_sections
 from app.services.node_manager import get_active_adapter
 from app.services.notify_time import effective_user_timezone
 from app.services.vpn_profile_visibility import resolve_effective_visible_vpn_profiles
@@ -99,6 +100,7 @@ def mini_settings(db: Session = Depends(get_db), current_user: User = Depends(ge
         "theme": current_user.theme,
         "timezone": effective_user_timezone(current_user),
         "visible_vpn_profiles": policy,
+        "hidden_sections": tg_mini_sections.hidden_sections(db) if is_admin else [],
         "can_manage_configs": (
             True
             if current_user.role == UserRole.admin

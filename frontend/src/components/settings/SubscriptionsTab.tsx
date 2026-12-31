@@ -5,6 +5,7 @@ import {
   checkSubscriptionRoute,
   getSubscriptionSettings,
   updateSubscriptionSettings,
+  type AddressOrder,
   type SubscriptionSettings,
 } from '@/api/subscriptions'
 import { updateFeatureToggles } from '@/api/client'
@@ -18,6 +19,7 @@ import {
   SettingsCardTitle,
 } from '@/components/settings/SettingsCard'
 import ToggleRow from '@/components/settings/ToggleRow'
+import { ADDRESS_ORDERS } from '@/components/subscriptions/addressOrder'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -252,6 +254,34 @@ export default function SubscriptionsTab() {
                 </Select>
                 <p className="text-xs text-muted-foreground">
                   Ещё приложение проверяет подписку при каждом запуске.
+                </p>
+              </div>
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label htmlFor="subscription-address-order">Порядок адресов</Label>
+                <Select
+                  value={settings.address_order}
+                  disabled={busy !== null}
+                  onValueChange={(value) =>
+                    void run('save', async () => {
+                      setSettings(await updateSubscriptionSettings({ address_order: value as AddressOrder }))
+                      success('Порядок адресов сохранён')
+                    })
+                  }
+                >
+                  <SelectTrigger id="subscription-address-order">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {ADDRESS_ORDERS.map(({ value, label }) => (
+                      <SelectItem key={value} value={value}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  Первый адрес основной, остальные запасные. У отдельной подписки может быть свой порядок. Скачиваемые
+                  файлы берут порядок из карточки «Адреса подключения» узла.
                 </p>
               </div>
             </SettingsCardContent>

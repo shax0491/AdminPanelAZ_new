@@ -761,6 +761,11 @@ class Subscription(Base):
     # Автоподбор: профили этих видов («amneziawg3:antizapret,…») у клиента с этим именем на всех узлах, и на будущих
     auto_client: Mapped[str | None] = mapped_column(String(32), nullable=True)
     auto_kinds: Mapped[str] = mapped_column(String(255), default="")
+    # Номера узлов через запятую: кого автоподбор не берёт и в каком порядке узлы идут в списке (остальные после них)
+    excluded_nodes: Mapped[str] = mapped_column(Text, default="")
+    node_order: Mapped[str] = mapped_column(Text, default="")
+    # Что идёт первым: domain | ip | relay; пусто = как в настройках подписок
+    address_order: Mapped[str] = mapped_column(String(16), default="")
 
     items: Mapped[list["SubscriptionItem"]] = relationship(
         cascade="all, delete-orphan", order_by="SubscriptionItem.position"

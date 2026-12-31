@@ -10,7 +10,7 @@ type Props = {
   onChange: (auto: SubscriptionAuto) => void
 }
 
-/** Правило автоподбора: клиент и виды профилей. Узлы не выбираются: подходят все, и будущие тоже. */
+/** Правило автоподбора: клиент и виды профилей. Подходят все узлы, и будущие тоже; лишние исключаются в списке узлов. */
 export default function AutoPicker({ candidates, value, onChange }: Props) {
   const clients = useMemo(
     () => [...new Set([...candidates.map((row) => row.client_name), value.client_name])].filter(Boolean).sort((a, b) => a.localeCompare(b)),
@@ -18,11 +18,6 @@ export default function AutoPicker({ candidates, value, onChange }: Props) {
   )
   // Виды со всех узлов, а не только этого клиента: на новом сервере у него может появиться другой протокол
   const kinds = useMemo(() => [...new Map(candidates.flatMap((row) => row.kinds.map((k) => [k.kind, k.label])))], [candidates])
-  const nodes = new Set(
-    candidates
-      .filter((row) => row.client_name === value.client_name && row.kinds.some(({ kind }) => value.kinds.includes(kind)))
-      .map((row) => row.node),
-  )
 
   return (
     <div className="space-y-3 rounded-lg border px-3 py-3">
@@ -61,7 +56,6 @@ export default function AutoPicker({ candidates, value, onChange }: Props) {
         })}
       </div>
       <p className="text-xs text-muted-foreground">
-        {nodes.size > 0 && `Сейчас подходят узлы: ${[...nodes].join(', ')}. `}
         На новом сервере создайте клиента с тем же именем, и профиль придёт в приложение сам.
       </p>
     </div>

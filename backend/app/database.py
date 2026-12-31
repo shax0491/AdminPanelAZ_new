@@ -994,6 +994,21 @@ def _migrate_vpn_configs_entry_host() -> None:
     logger.info("DB migration: added vpn_configs.entry_host")
 
 
+def _migrate_subscriptions_node_columns() -> None:
+    inspector = inspect(engine)
+    if "subscriptions" not in inspector.get_table_names():
+        return
+    existing = {c["name"] for c in inspector.get_columns("subscriptions")}
+    wanted = {"excluded_nodes": "TEXT", "node_order": "TEXT", "address_order": "VARCHAR(16)"}
+    missing = {name: kind for name, kind in wanted.items() if name not in existing}
+    if not missing:
+        return
+    with _migration_transaction() as conn:
+        for name, kind in missing.items():
+            conn.execute(text(f"ALTER TABLE subscriptions ADD COLUMN {name} {kind} NOT NULL DEFAULT ''"))
+    logger.info("DB migration: added subscriptions columns: %s", ", ".join(missing))
+
+
 def _migrate_connection_count_samples_awg3_column() -> None:
     inspector = inspect(engine)
     if "connection_count_samples" not in inspector.get_table_names():
@@ -2069,6 +2084,7 @@ def _run_db_migrations() -> None:
     _migrate_connection_count_samples_awg2_column()
     _migrate_connection_count_samples_awg3_column()
     _migrate_vpn_configs_entry_host()
+    _migrate_subscriptions_node_columns()
     _migrate_connection_count_samples_deduped_columns()
     _migrate_panel_resource_sample_table()
     _migrate_active_web_session_table()

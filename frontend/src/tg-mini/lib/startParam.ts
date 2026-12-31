@@ -10,6 +10,7 @@ const START_PARAM_ROUTES: Record<string, string> = {
   clients: '/clients',
   requests: '/requests',
   settings: '/settings',
+  subscriptions: '/subscriptions',
   'unlock-codes': '/unlock-codes',
 }
 

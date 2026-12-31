@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
@@ -10,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.models import Node, VpnType
 from app.services.openvpn_pki import batched_profile_files
 from app.services.profile_files import extract_client_from_profile_filename, profile_files_batch_key
-from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, ovpn_ipv4_only, parse_hosts_json, plain_hosts, split_alt, split_host_port
+from app.services.openvpn_remote_hosts import HostsList, _is_relay_port, apply_openvpn_remote_hosts, hosts_for_client, ovpn_ipv4_only, parse_hosts_json, plain_hosts, split_alt, split_host_port
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host, relay_endpoint
 
@@ -94,6 +95,40 @@ def with_live_relays(db: Session, node_id: int, hosts: list[str]) -> list[str]:
         return out
     override = {name: fresh for name, address in hosts.override.items() if (fresh := live(address))}
     return HostsList(out, hosts.assign, override)
+
+
+ADDRESS_ORDERS = {
+    "domain": ("domain", "ip", "relay"),
+    "ip": ("ip", "domain", "relay"),
+    "relay": ("relay", "domain", "ip"),
+}
+
+
+def relay_addresses(db: Session) -> set[str]:
+    """Домены и IP всех прокси-узлов панели."""
+    rows = db.query(Node.host, Node.ipv4_address, Node.ipv6_address).filter(Node.node_kind == "proxy").all()
+    return {address.lower() for row in rows for address in row if address}
+
+
+def address_kind(address: str, relays: set[str]) -> str:
+    """domain | ip | relay для «адрес», «адрес:порт» и «[IPv6]:порт»."""
+    host, port = split_host_port(address)
+    if address.startswith("["):
+        host, _, port = address[1:].partition("]:")
+    if host.lower() in relays or (port and _is_relay_port(port)):
+        return "relay"
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return "domain"
+    return "ip"
+
+
+def order_hosts(hosts: list[str], first: str, relays: set[str]) -> list[str]:
+    """Адреса по видам, внутри вида порядок карточки узла; свой «Адрес входа» клиента остаётся первым."""
+    rank = {kind: index for index, kind in enumerate(ADDRESS_ORDERS[first])}
+    out = sorted(hosts, key=lambda item: rank[address_kind(split_alt(item)[1], relays)])
+    return HostsList(out, hosts.assign, hosts.override) if isinstance(hosts, HostsList) else out
 
 
 def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:

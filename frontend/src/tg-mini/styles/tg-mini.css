@@ -1,5 +1,8 @@
 :root {
-  --tg-mini-safe-top: env(safe-area-inset-top, 0px);
+  /* Полноэкранный Mini App: под строкой телефона ещё кнопки Telegram, их высоту сообщает он сам */
+  --tg-mini-safe-top: calc(
+    max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px)) + var(--tg-content-safe-area-inset-top, 0px)
+  );
   --tg-mini-safe-right: env(safe-area-inset-right, 0px);
   --tg-mini-safe-bottom: env(safe-area-inset-bottom, 0px);
   --tg-mini-safe-left: env(safe-area-inset-left, 0px);
@@ -31,6 +34,25 @@ body.tg-mini-app {
   margin-bottom: 1rem;
 }
 
+.tg-mini-toast {
+  position: fixed;
+  z-index: 100;
+  left: 0.75rem;
+  right: 0.75rem;
+  top: calc(0.75rem + var(--tg-mini-safe-top));
+  pointer-events: none;
+}
+
+.tg-mini-toast.tg-mini-feedback {
+  background: hsl(var(--card));
+  box-shadow: 0 8px 24px hsl(0 0% 0% / 0.35);
+}
+
+/* окно по центру не должно заходить под кнопки Telegram */
+body.tg-mini-app [role='dialog'] {
+  max-height: min(90dvh, calc(100dvh - 2 * var(--tg-mini-safe-top) - 1rem));
+}
+
 .tg-mini-kicker {
   margin: 0;
   font-size: 0.75rem;
@@ -42,6 +64,7 @@ body.tg-mini-app {
 .tg-mini-brand {
   margin: 0.25rem 0;
   font-size: 1.25rem;
+  line-height: 1.4;
   font-weight: 700;
 }
 

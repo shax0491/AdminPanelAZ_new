@@ -31,8 +31,12 @@ from app.services.node_adapter import node_request_timeout_cap
 from app.services.node_manager import get_adapter_for_node
 from app.services.openvpn_pki import batched_profile_files
 from app.services.profile_delivery import (
+    ADDRESS_ORDERS,
+    address_kind,
     load_node_remote_hosts,
+    order_hosts,
     read_profile_with_spares,
+    relay_addresses,
     wireguard_host_from_adapter,
     with_live_relays,
 )
@@ -50,6 +54,7 @@ PING_PATH = "ping"
 ROUTE_HEADER = "X-AZ-Sub-Route"
 
 DEFAULT_UPDATE_HOURS = 12
+DEFAULT_ADDRESS_ORDER = "domain"
 MAX_UPDATE_HOURS = 168
 NODE_TIMEOUT_SECONDS = 10.0
 MANIFEST_TTL_SECONDS = 30.0
@@ -149,6 +154,11 @@ def get_update_hours(db: Session) -> int:
     return normalize_update_hours(_get_setting(db, "subscription_update_hours", str(DEFAULT_UPDATE_HOURS)))
 
 
+def get_address_order(db: Session, sub: Subscription | None = None) -> str:
+    value = (sub.address_order if sub else "") or _get_setting(db, "subscription_address_order") or ""
+    return value if value in ADDRESS_ORDERS else DEFAULT_ADDRESS_ORDER
+
+
 def _install_command(base: str) -> str:
     host = urlsplit(base).hostname if base else ""
     return f"{SUB_ROUTE_INSTALL_CMD} {host}" if host else SUB_ROUTE_INSTALL_CMD
@@ -167,16 +177,22 @@ def settings_payload(db: Session) -> dict:
         "base_url": _get_setting(db, "subscription_base_url") or "",
         "effective_base_url": base,
         "update_hours": get_update_hours(db),
+        "address_order": get_address_order(db),
         "install_command": _install_command(base),
         "check": check,
     }
 
 
-def save_settings(db: Session, *, base_url: str | None, update_hours: int | None) -> dict:
+def save_settings(
+    db: Session, *, base_url: str | None = None, update_hours: int | None = None, address_order: str | None = None
+) -> dict:
     if base_url is not None:
         _set_setting(db, "subscription_base_url", normalize_base_url(base_url))
     if update_hours is not None:
         _set_setting(db, "subscription_update_hours", str(normalize_update_hours(update_hours)))
+        _manifest_cache.clear()
+    if address_order is not None:
+        _set_setting(db, "subscription_address_order", address_order)
         _manifest_cache.clear()
     db.commit()
     return settings_payload(db)
@@ -287,7 +303,7 @@ def kind_label(kind: str) -> str:
 
 def candidates(db: Session) -> list[dict]:
     rows = (
-        db.query(VpnConfig, Node.name)
+        db.query(VpnConfig, Node)
         .join(Node, Node.id == VpnConfig.node_id)
         .filter(VpnConfig.ha_primary_config_id.is_(None))
         .order_by(Node.name, VpnConfig.client_name, VpnConfig.id)
@@ -296,11 +312,12 @@ def candidates(db: Session) -> list[dict]:
     return [
         {
             "config_id": config.id,
-            "node": node_name,
+            "node_id": node.id,
+            "node": node_label(node),
             "client_name": config.client_name,
             "kinds": [{"kind": kind, "label": kind_label(kind)} for kind in kinds_for(config)],
         }
-        for config, node_name in rows
+        for config, node in rows
     ]
 
 
@@ -314,6 +331,10 @@ def _state(sub: Subscription) -> str:
 
 def _utc_iso(value: datetime | None) -> str | None:
     return value.replace(tzinfo=timezone.utc).isoformat() if value else None
+
+
+def _ids(value: str | None) -> list[int]:
+    return [int(part) for part in (value or "").split(",") if part]
 
 
 def selected_profiles(db: Session, sub: Subscription) -> list[tuple[str, VpnConfig, Node]]:
@@ -343,7 +364,10 @@ def selected_profiles(db: Session, sub: Subscription) -> list[tuple[str, VpnConf
             for config, node in found
             if kind in _possible_kinds(config.vpn_type) and (config.id, kind) not in seen
         ]
-    return rows
+    excluded = set(_ids(sub.excluded_nodes))
+    rank = {node_id: index for index, node_id in enumerate(_ids(sub.node_order))}
+    rows = [row for row in rows if row[2].id not in excluded]
+    return sorted(rows, key=lambda row: rank.get(row[2].id, len(rank)))
 
 
 def subscription_payload(db: Session, sub: Subscription) -> dict:
@@ -359,6 +383,9 @@ def subscription_payload(db: Session, sub: Subscription) -> dict:
         "url": subscription_url(db, sub),
         "items": [{"config_id": item.config_id, "kind": item.kind} for item in sub.items],
         "auto": {"client_name": sub.auto_client, "kinds": sub.auto_kinds.split(",")} if sub.auto_client else None,
+        "excluded_nodes": _ids(sub.excluded_nodes),
+        "node_order": _ids(sub.node_order),
+        "address_order": sub.address_order or "",
         "profile_count": len(selected_profiles(db, sub)),
     }
 
@@ -376,13 +403,18 @@ def save_subscription(db: Session, sub: Subscription | None, values: dict) -> Su
         sub = Subscription()
         _set_new_token(sub)
         db.add(sub)
-    for key in ("name", "enabled", "expires_at"):
+    for key in ("name", "enabled", "expires_at", "address_order"):
         if key in values:
             setattr(sub, key, values[key])
     if "auto" in values:
         auto = values["auto"]
         sub.auto_client = auto["client_name"] if auto else None
         sub.auto_kinds = ",".join(dict.fromkeys(auto["kinds"])) if auto else ""
+    for key in ("excluded_nodes", "node_order"):
+        if key in values:
+            setattr(sub, key, ",".join(map(str, dict.fromkeys(values[key]))))
+    if not sub.auto_client:
+        sub.excluded_nodes = ""  # исключение относится к автоподбору: выбранное вручную не должно молча пропадать
     if "items" in values:
         wanted = list(dict.fromkeys((int(item["config_id"]), str(item["kind"])) for item in values["items"]))
         configs = {row.id: row for row in db.query(VpnConfig).filter(VpnConfig.id.in_({c for c, _ in wanted})).all()}
@@ -507,6 +539,7 @@ def _collect(db: Session, sub: Subscription) -> dict:
         by_node.setdefault(node.id, (node, []))[1].append((config, kind))
 
     ready: dict[tuple[int, str], tuple] = {}
+    first, relays = get_address_order(db, sub), relay_addresses(db)
     with ThreadPoolExecutor(max_workers=8) as pool, node_request_timeout_cap(NODE_TIMEOUT_SECONDS):
         jobs = []
         for node, wanted in by_node.values():
@@ -514,7 +547,7 @@ def _collect(db: Session, sub: Subscription) -> dict:
                 continue
             try:
                 adapter = get_adapter_for_node(node)
-                hosts = with_live_relays(db, node.id, load_node_remote_hosts(db, node.id))
+                hosts = order_hosts(with_live_relays(db, node.id, load_node_remote_hosts(db, node.id)), first, relays)
             except Exception as exc:  # noqa: BLE001 - узел без ключа или с повреждёнными настройками
                 logger.warning("subscription: node_id=%s skipped (%s)", node.id, type(exc).__name__)
                 continue
@@ -567,6 +600,18 @@ def build_manifest(db: Session, sub: Subscription) -> dict:
         if not manifest["unavailable"]:
             _manifest_cache[sub.id] = (stamp, time.monotonic(), manifest)
         return manifest
+
+
+def profile_addresses(profile: dict, relays: set[str]) -> list[dict]:
+    """Адреса профиля в том порядке, в котором их пробует приложение."""
+    config = profile["config"]
+    found = re.findall(r"(?mi)^[ \t]*Endpoint[ \t]*=[ \t]*(\S+)", config)
+    for host, port in re.findall(r"(?m)^[ \t]*remote[ \t]+(\S+)[ \t]+(\d+)", config):
+        found.append(f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+    return [
+        {"address": address, "kind": address_kind(address, relays)}
+        for address in dict.fromkeys([*found, *profile["spare"]])
+    ]
 
 
 def used_bytes(db: Session, sub: Subscription) -> int:

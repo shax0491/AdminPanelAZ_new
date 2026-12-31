@@ -38,6 +38,9 @@ const SUB: Subscription = {
   url: 'https://sub.example.com/sub/token-one',
   items: [{ config_id: 10, kind: 'amneziawg3:antizapret' }],
   auto: null,
+  excluded_nodes: [],
+  node_order: [],
+  address_order: '',
   profile_count: 1,
 }
 const SETTINGS: SubscriptionSettings = {
@@ -45,6 +48,7 @@ const SETTINGS: SubscriptionSettings = {
   base_url: '',
   effective_base_url: 'https://sub.example.com',
   update_hours: 12,
+  address_order: 'domain',
   install_command: 'sudo bash /opt/x/scripts/nginx-setup-sub.sh sub.example.com',
   check: null,
 }
@@ -54,8 +58,8 @@ beforeEach(() => {
   URL.revokeObjectURL = vi.fn()
   api.getSubscriptions.mockResolvedValue([SUB])
   api.getSubscriptionCandidates.mockResolvedValue([
-    { config_id: 10, node: 'DE1', client_name: 'ivan', kinds: [{ kind: 'amneziawg3:antizapret', label: 'AWG 3.1 AZ' }] },
-    { config_id: 20, node: 'LV1', client_name: 'ivan', kinds: [{ kind: 'openvpn:vpn', label: 'OpenVPN VPN' }] },
+    { config_id: 10, node_id: 1, node: 'DE1', client_name: 'ivan', kinds: [{ kind: 'amneziawg3:antizapret', label: 'AWG 3.1 AZ' }] },
+    { config_id: 20, node_id: 2, node: 'LV1', client_name: 'ivan', kinds: [{ kind: 'openvpn:vpn', label: 'OpenVPN VPN' }] },
   ])
   api.getSubscriptionPreview.mockResolvedValue({ profiles: [], unavailable: 1 })
   api.getSubscriptionQr.mockResolvedValue(new Blob())
@@ -84,6 +88,9 @@ describe('SubscriptionsPage', () => {
         items: [{ config_id: 20, kind: 'openvpn:vpn' }],
         auto: null,
         expires_at: null,
+        excluded_nodes: [],
+        node_order: [],
+        address_order: '',
       }),
     )
     expect(await screen.findByAltText('QR-код ссылки подписки')).toBeTruthy()
@@ -98,7 +105,7 @@ describe('SubscriptionsPage', () => {
     const toggle = within(dialog).getByRole('switch', { name: 'Добавлять новые узлы автоматически' }) as HTMLButtonElement
     await waitFor(() => expect(toggle.disabled).toBe(false))
     fireEvent.click(toggle)
-    expect(within(dialog).getByText(/Сейчас подходят узлы: DE1\./)).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: 'Исключить узел DE1' })).toBeTruthy()
     fireEvent.click(toggle)
     expect(within(dialog).getByText('выбрано: 1')).toBeTruthy()
     fireEvent.click(toggle)
@@ -109,9 +116,74 @@ describe('SubscriptionsPage', () => {
         items: [],
         auto: { client_name: 'ivan', kinds: ['amneziawg3:antizapret'] },
         expires_at: null,
+        excluded_nodes: [],
+        node_order: [],
+        address_order: '',
       }),
     )
     expect(await screen.findByText(/новые узлы сами/)).toBeTruthy()
+  })
+
+  it('исключает узел из автоподбора, меняет порядок узлов и адресов', async () => {
+    const auto = { client_name: 'ivan', kinds: ['amneziawg3:antizapret', 'openvpn:vpn'] }
+    const saved = { ...SUB, items: [], auto, node_order: [2, 1] }
+    api.getSubscriptions.mockResolvedValue([saved])
+    api.updateSubscription.mockResolvedValue({ ...saved, excluded_nodes: [1] })
+    page(<SubscriptionsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: /Изменить/ }))
+    const dialog = await screen.findByRole('dialog')
+    const order = () => within(dialog).getAllByRole('button', { name: /: выше$/ }).map((b) => b.getAttribute('aria-label'))
+    await waitFor(() => expect(order()).toEqual(['LV1: выше', 'DE1: выше']))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'DE1: выше' }))
+    expect(order()).toEqual(['DE1: выше', 'LV1: выше'])
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Исключить узел DE1' }))
+    expect(order()).toEqual(['LV1: выше'])
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Вернуть узел DE1' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Исключить узел DE1' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Сохранить' }))
+    await waitFor(() =>
+      expect(api.updateSubscription).toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({ auto, excluded_nodes: [1], node_order: [1, 2], address_order: '' }),
+      ),
+    )
+    expect(await screen.findByText(/исключено узлов: 1/)).toBeTruthy()
+  })
+
+  it('в ручном выборе снимает и ставит узел целиком', async () => {
+    page(<SubscriptionsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: /Изменить/ }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Снять узел DE1' }))
+    expect(within(dialog).getByText('выбрано: 0')).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Выбрать узел LV1' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'AWG 3.1 AZ на всех узлах' }))
+    expect(within(dialog).getByText('выбрано: 2')).toBeTruthy()
+  })
+
+  it('показывает адреса профиля по порядку и с пояснением', async () => {
+    api.getSubscriptionPreview.mockResolvedValue({
+      profiles: [
+        {
+          id: 'a',
+          name: 'DE1 AWG 3.1 AZ',
+          country: 'DE',
+          route: 'split',
+          addresses: [
+            { address: 'de1.example.com:51905', kind: 'domain' },
+            { address: 'ru3.example.com:6106', kind: 'relay' },
+          ],
+        },
+      ],
+      unavailable: 0,
+    })
+    page(<SubscriptionsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: /QR и состав/ }))
+    const list = await screen.findByRole('list', { name: 'Адреса DE1 AWG 3.1 AZ' })
+    expect(within(list).getAllByRole('listitem').map((row) => row.textContent)).toEqual([
+      'Доменde1.example.com:51905',
+      'RU-релеru3.example.com:6106',
+    ])
   })
 
   it('перевыпускает ссылку только после подтверждения', async () => {

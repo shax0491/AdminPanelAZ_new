@@ -136,10 +136,13 @@ function RemoteHostsListBody({
       <ul className="list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-muted-foreground">
         <li>Порядок сверху вниз — порядок попыток OpenVPN.</li>
         <li>
-          <span className="font-medium text-foreground">Первый адрес — слот входа.</span> Если есть
-          российский прокси (proxy.sh) — ставьте его первым: OpenVPN идёт сюда первым, при
-          сохранении адрес пишется в OPENVPN_HOST, кнопка allow-ips берёт только его. Остальные
-          строки — запасные remote только для OpenVPN.
+          <span className="font-medium text-foreground">Обычный порядок:</span> прямой домен узла, прямой IP,
+          затем российские реле. OpenVPN идёт на первый адрес первым. Если напрямую узел не открывается,
+          поставьте первым реле.
+        </li>
+        <li>
+          У подписок AZ Client свой порядок видов адресов: «Настройки → Подписки (AZ Client)». Внутри вида он
+          берётся отсюда.
         </li>
         <li>Адресов сколько нужно (до {MAX_REMOTE_HOSTS}); схема у каждого админа своя.</li>
         <li>

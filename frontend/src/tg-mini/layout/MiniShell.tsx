@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useState } from 'react'
-import { Outlet } from 'react-router-dom'
+import { Navigate, Outlet, useLocation } from 'react-router-dom'
 import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
 import { getTgMiniPublicConfig } from '@/tg-mini/api'
 import { openExternalLink } from '@/tg-mini/lib/shareDownloadLink'
@@ -12,6 +12,7 @@ const MiniBottomNav = lazyWithRetry(() => import('@/tg-mini/components/MiniBotto
 
 export default function MiniShell() {
   const { status, error, settings, features, isAdmin, retryAuth } = useTgAuth()
+  const { pathname } = useLocation()
   const [botUsername, setBotUsername] = useState<string | null>(null)
 
   useEffect(() => {
@@ -72,6 +73,8 @@ export default function MiniShell() {
     )
   }
 
+  const hidden = settings?.hidden_sections ?? []
+
   return (
     <div className="tg-mini-shell">
       <header className="tg-mini-header">
@@ -83,11 +86,12 @@ export default function MiniShell() {
       </header>
 
       <main className="tg-mini-main">
-        <Outlet />
+        {/* скрытый раздел не открывается и по старой ссылке из бота */}
+        {hidden.includes(pathname.split('/')[1]) ? <Navigate to="/" replace /> : <Outlet />}
       </main>
 
       <Suspense fallback={null}>
-        <MiniBottomNav isAdmin={isAdmin} features={features} />
+        <MiniBottomNav isAdmin={isAdmin} features={features} hidden={hidden} />
       </Suspense>
     </div>
   )

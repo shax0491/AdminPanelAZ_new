@@ -1,10 +1,11 @@
 import logging
 from urllib.parse import urlsplit
 
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.auth import require_admin
+from app.auth import require_admin, tg_mini_token_allowed
 from app.config import get_settings
 from app.database import get_db
 from app.models import DEFAULT_TG_NOTIFY_EVENTS, Node, User
@@ -42,7 +43,7 @@ from app.services.telegram_transport import (
     mark_relay_node_failed,
     relay_node_ineligible_reason,
 )
-from app.services import telegram_settings_service
+from app.services import telegram_settings_service, tg_mini_sections
 from app.services.admin_action_context import actor_from_request, audit_admin_action
 
 router = APIRouter(tags=["maintenance"])
@@ -102,6 +103,30 @@ def get_telegram_settings(
     _: User = Depends(require_admin),
 ):
     return _telegram_settings_response(db, request)
+
+
+class TgMiniSectionsUpdate(BaseModel):
+    hidden: list[str] = Field(max_length=50)
+
+
+@router.get("/settings/telegram/mini-sections")
+@tg_mini_token_allowed
+def get_tg_mini_sections(db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    return tg_mini_sections.payload(db)
+
+
+@router.put("/settings/telegram/mini-sections")
+@tg_mini_token_allowed
+def put_tg_mini_sections(
+    payload: TgMiniSectionsUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    result = tg_mini_sections.save_hidden(db, payload.hidden)
+    hidden = [item["key"] for item in result["sections"] if not item["visible"]]
+    audit_admin_action(db, actor_from_request(admin, request), "tg_mini_sections", f"hidden={','.join(hidden)}")
+    return result
 
 
 @router.patch("/settings/telegram", response_model=TelegramSettingsResponse)
