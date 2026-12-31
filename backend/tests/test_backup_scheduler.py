@@ -266,7 +266,7 @@ def test_auto_backup_archives_every_vpn_node_and_survives_a_silent_one(monkeypat
 
     monkeypatch.setattr(backup_scheduler, "get_adapter_for_node", adapter_for)
     failures: list[str] = []
-    backup_scheduler._backup_antizapret_nodes(db, failures, [])
+    backup_scheduler._backup_antizapret_nodes(db, failures, contextlib.ExitStack(), None)
 
     assert done == ["one", "three"]
     assert len(failures) == 1 and "two" in failures[0] and "node down" in failures[0]

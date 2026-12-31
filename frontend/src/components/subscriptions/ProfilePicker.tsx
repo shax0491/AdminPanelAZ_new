@@ -23,9 +23,11 @@ function NodeToggle({
   return (
     <div className="flex items-center justify-between gap-2 text-xs">
       <p className="font-medium text-muted-foreground">{node}</p>
-      <button type="button" className="text-primary hover:underline" aria-label={`${any ? 'Снять' : 'Выбрать'} узел ${node}`} onClick={() => onToggle(items, !any)}>
-        {any ? 'Снять узел' : 'Весь узел'}
-      </button>
+      {items.length > 0 && (
+        <button type="button" className="text-primary hover:underline" aria-label={`${any ? 'Снять' : 'Выбрать'} узел ${node}`} onClick={() => onToggle(items, !any)}>
+          {any ? 'Снять узел' : 'Весь узел'}
+        </button>
+      )}
     </div>
   )
 }
@@ -34,14 +36,24 @@ type Props = {
   candidates: SubscriptionCandidate[]
   value: SubscriptionItem[]
   onChange: (items: SubscriptionItem[]) => void
+  /** Профиль уже даёт автоподбор: виден как выбранный, снимается только в самом правиле. */
+  isAuto?: (client: string, kind: string) => boolean
 }
 
+const AUTO_HINT = 'Добавлено автоподбором. Меняется в блоке «Добавлять новые узлы автоматически»'
+
 /** Клиент → узлы → виды профилей. Клиенты свёрнуты, раскрыты только уже выбранные. */
-export default function ProfilePicker({ candidates, value, onChange }: Props) {
+export default function ProfilePicker({ candidates, value, onChange, isAuto = () => false }: Props) {
   const [query, setQuery] = useState('')
   const [toggled, setToggled] = useState<Record<string, boolean>>({})
   // При открытии: раскрыто то, что уже выбрано; дальше решает пользователь
-  const [initial] = useState(() => new Set(value.map((item) => item.config_id)))
+  const [initial] = useState(
+    () =>
+      new Set([
+        ...value.map((item) => item.config_id),
+        ...candidates.filter((row) => row.kinds.some(({ kind }) => isAuto(row.client_name, kind))).map((row) => row.config_id),
+      ]),
+  )
   const selected = useMemo(() => new Set(value.map(keyOf)), [value])
 
   const clients = useMemo(() => {
@@ -76,8 +88,10 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
       {clients.length === 0 && <p className="py-4 text-center text-sm text-muted-foreground">Ничего не найдено</p>}
       {clients.map(([client, nodes]) => {
         const rows = [...nodes.values()].flat()
-        const all = rows.flatMap((row) => row.kinds.map(({ kind }) => ({ config_id: row.config_id, kind })))
-        const count = all.filter((item) => selected.has(keyOf(item))).length
+        const every = rows.flatMap((row) => row.kinds.map(({ kind }) => ({ config_id: row.config_id, kind })))
+        const all = every.filter((item) => !isAuto(client, item.kind))
+        const picked = all.filter((item) => selected.has(keyOf(item))).length
+        const count = picked + every.length - all.length
         const open = toggled[client] ?? (query.trim() !== '' || rows.some((row) => initial.has(row.config_id)))
         return (
           <div key={client} className="rounded-lg border">
@@ -90,7 +104,7 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
               <ChevronDown size={14} className={cn('shrink-0 transition-transform', !open && '-rotate-90')} aria-hidden />
               <span className="min-w-0 flex-1 truncate font-medium">{client}</span>
               <span className="text-xs text-muted-foreground">
-                {count ? `выбрано ${count} из ${all.length}` : `узлов: ${nodes.size}`}
+                {count ? `выбрано ${count} из ${every.length}` : `узлов: ${nodes.size}`}
               </span>
             </button>
             {open && (
@@ -101,13 +115,16 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
                     <div className="flex flex-wrap gap-1.5">
                       {[...new Map(rows.flatMap((row) => row.kinds.map((k) => [k.kind, k.label])))].map(([kind, label]) => {
                         const same = all.filter((item) => item.kind === kind)
-                        const on = same.every((item) => selected.has(keyOf(item)))
+                        const auto = isAuto(client, kind)
+                        const on = auto || same.every((item) => selected.has(keyOf(item)))
                         return (
                           <button
                             key={kind}
                             type="button"
                             aria-pressed={on}
                             aria-label={`${label} на всех узлах`}
+                            disabled={auto}
+                            title={auto ? AUTO_HINT : undefined}
                             onClick={() => setMany(same, !on)}
                             className={cn(
                               'rounded-md border border-dashed px-2.5 py-1.5 text-xs transition-colors',
@@ -115,6 +132,7 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
                             )}
                           >
                             {label}
+                            {auto && ' · авто'}
                           </button>
                         )
                       })}
@@ -125,7 +143,7 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
                   <div key={node} className="space-y-1.5">
                     <NodeToggle
                       node={node}
-                      items={configs.flatMap((row) => row.kinds.map(({ kind }) => ({ config_id: row.config_id, kind })))}
+                      items={all.filter((item) => configs.some((row) => row.config_id === item.config_id))}
                       selected={selected}
                       onToggle={setMany}
                     />
@@ -133,12 +151,15 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
                       {configs.flatMap((row) =>
                         row.kinds.map(({ kind, label }) => {
                           const item = { config_id: row.config_id, kind }
-                          const on = selected.has(keyOf(item))
+                          const auto = isAuto(client, kind)
+                          const on = auto || selected.has(keyOf(item))
                           return (
                             <button
                               key={keyOf(item)}
                               type="button"
                               aria-pressed={on}
+                              disabled={auto}
+                              title={auto ? AUTO_HINT : undefined}
                               onClick={() => setMany([item], !on)}
                               className={cn(
                                 'rounded-md border px-2.5 py-1.5 text-xs transition-colors',
@@ -146,6 +167,7 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
                               )}
                             >
                               {label}
+                              {auto && ' · авто'}
                             </button>
                           )
                         }),
@@ -157,7 +179,7 @@ export default function ProfilePicker({ candidates, value, onChange }: Props) {
                   <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setMany(all, true)}>
                     Выбрать все
                   </Button>
-                  {count > 0 && (
+                  {picked > 0 && (
                     <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setMany(all, false)}>
                       Снять
                     </Button>

@@ -1,4 +1,5 @@
 import atexit
+import json
 import logging
 import os
 import queue
@@ -6,6 +7,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -230,6 +232,42 @@ def _send_document_sync(
             telegram_api.redact_bot_token(str(exc)),
             operation="отправить документ",
         )
+
+
+def send_tg_media_group(
+    bot_token: str,
+    chat_id: str,
+    documents: list[tuple[str, str]],
+    caption: str = "",
+    *,
+    timeout_seconds: int = 180,
+) -> bool:
+    """Отправить 2-10 файлов ``(путь, имя)`` одним сообщением; подпись Telegram показывает под последним."""
+    if not _outbound_enabled():
+        return False
+    media: list[dict] = [{"type": "document", "media": f"attach://file{i}"} for i in range(len(documents))]
+    if caption:
+        media[-1].update(caption=caption, parse_mode="HTML")
+    try:
+        with ExitStack() as stack:
+            files = {
+                f"file{i}": (name, stack.enter_context(open(path, "rb")), "application/octet-stream")
+                for i, (path, name) in enumerate(documents)
+            }
+            payload = telegram_transport.bot_api_post_sync(
+                bot_token,
+                "sendMediaGroup",
+                data={"chat_id": str(chat_id), "media": json.dumps(media, ensure_ascii=False)},
+                files=files,
+                timeout=httpx.Timeout(float(timeout_seconds), connect=5.0),
+            )
+        if payload.get("ok"):
+            return True
+        error = str(payload.get("description") or "sendMediaGroup failed")
+    except Exception as exc:  # noqa: BLE001 - ошибка доставки возвращается вызывающему как False
+        error = telegram_api.redact_bot_token(str(exc))
+    logger.warning("TG media group send failed chat_id=%s files=%d: %s", chat_id, len(documents), error)
+    return False
 
 
 def _send_photo_sync(

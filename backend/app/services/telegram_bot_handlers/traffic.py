@@ -139,7 +139,7 @@ def traffic_snapshot(
         {
             "title": title,
             "scope_hint": scope_hint,
-            "node": str(node.name or ""),
+            "node": node.label,
             "count": len(clients),
             "active": sum(1 for item in clients if item["is_active"]),
             "traffic_1d": human_bytes(sum(item["traffic_1d"] for item in clients)) or "0 B",

@@ -118,7 +118,7 @@ def me_configs(
         by_name[config.client_name or ""].append(
             {
                 "node_id": config.node_id,
-                "node_label": node.name if node else str(config.node_id),
+                "node_label": node.label if node else str(config.node_id),
                 "vpn_type": config.vpn_type.value,
                 "config_id": config.id,
             }

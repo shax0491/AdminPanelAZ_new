@@ -95,6 +95,12 @@ function EditDialog({
     (item) => !isAuto(auto, clientOf.get(item.config_id) ?? '', item.kind) && !skipped(nodeOf.get(item.config_id)),
   )
 
+  const covered = (candidates ?? []).flatMap((row) =>
+    row.kinds
+      .filter(({ kind }) => !skipped(row.node_id) && isAuto(auto, row.client_name, kind))
+      .map(({ kind }) => ({ config_id: row.config_id, kind })),
+  )
+
   const names = new Map<number, string>((candidates ?? []).map((row) => [row.node_id, row.node]))
   const option = (id: number): NodeOption => ({ id, name: names.get(id) ?? `Узел ${id}` })
   const used = new Set(manual.map((item) => nodeOf.get(item.config_id)))
@@ -111,10 +117,7 @@ function EditDialog({
       return
     }
     // Подобранное остаётся в подписке обычным выбором: выключение не должно удалить профили на устройстве
-    const picked = (candidates ?? []).flatMap((row) =>
-      row.kinds.filter(({ kind }) => !skipped(row.node_id) && isAuto(auto, row.client_name, kind)).map(({ kind }) => ({ config_id: row.config_id, kind })),
-    )
-    setItems([...manual, ...picked])
+    setItems([...manual, ...covered])
     setAuto(null)
     setExcluded([])
   }
@@ -185,15 +188,13 @@ function EditDialog({
         </div>
         <div className="space-y-1.5">
           <div className="flex items-baseline justify-between gap-2">
-            <p className="text-sm font-medium">{auto ? 'Ещё профили (необязательно)' : 'Профили'}</p>
-            <span className="text-xs text-muted-foreground">выбрано: {manual.length}</span>
+            <p className="text-sm font-medium">Профили</p>
+            <span className="text-xs text-muted-foreground">выбрано: {manual.length + covered.length}</span>
           </div>
           {candidates ? (
             <ProfilePicker
-              candidates={candidates
-                .filter((row) => !skipped(row.node_id))
-                .map((row) => ({ ...row, kinds: row.kinds.filter(({ kind }) => !isAuto(auto, row.client_name, kind)) }))
-                .filter((row) => row.kinds.length > 0)}
+              candidates={candidates.filter((row) => !skipped(row.node_id) && row.kinds.length > 0)}
+              isAuto={(client, kind) => isAuto(auto, client, kind)}
               value={manual}
               onChange={setItems}
             />

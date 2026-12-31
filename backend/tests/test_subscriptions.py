@@ -220,6 +220,20 @@ def test_auto_adds_new_nodes_and_keeps_manual_items(world):
         assert world.http.patch(url, json={"auto": bad}).status_code == 422
 
 
+def test_catalog_keeps_both_routes_when_auto_already_takes_one(world):
+    """Автоподбор берёт AWG 3.1 AZ: в каталоге он остаётся рядом с AWG 3.1 VPN, и вместе они доходят до приложения."""
+    with world.make() as db:
+        db.add(VpnConfig(id=21, node_id=2, client_name="ivan", vpn_type=VpnType.amneziawg3, owner_id=1))
+        db.commit()
+    auto = {"client_name": "ivan", "kinds": ["amneziawg3:antizapret"]}
+    sub = _create(world, items=[{"config_id": 21, "kind": "amneziawg3:vpn"}], auto=auto)
+    rows = {row["config_id"]: row for row in world.http.get("/api/subscriptions/candidates").json()}
+    for config_id in (10, 21):
+        assert [kind["label"] for kind in rows[config_id]["kinds"]] == ["AWG 3.1 AZ", "AWG 3.1 VPN"]
+    names = [profile["name"] for profile in world.http.get(_path(sub)).json()["profiles"]]
+    assert names == ["LV1 AWG 3.1 VPN", "DE1 AWG 3.1 AZ", "LV1 AWG 3.1 AZ"]
+
+
 def _direct_and_relays(world):
     """Узел 1: прямой домен, прямой IP, своё реле ru3; ru2 привязано только к узлу 2."""
     with world.make() as db:

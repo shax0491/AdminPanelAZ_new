@@ -124,6 +124,40 @@ describe('SubscriptionsPage', () => {
     expect(await screen.findByText(/новые узлы сами/)).toBeTruthy()
   })
 
+  it('не прячет профили, которые уже даёт автоподбор', async () => {
+    const kinds = [
+      { kind: 'amneziawg3:antizapret', label: 'AWG 3.1 AZ' },
+      { kind: 'amneziawg3:vpn', label: 'AWG 3.1 VPN' },
+    ]
+    api.getSubscriptionCandidates.mockResolvedValue(
+      ['DE1', 'DE2', 'DE4', 'LV1'].map((node, index) => ({ config_id: index + 1, node_id: index + 1, node, client_name: 'fold', kinds })),
+    )
+    const auto = { client_name: 'fold', kinds: ['amneziawg3:antizapret'] }
+    api.getSubscriptions.mockResolvedValue([{ ...SUB, items: [], auto }])
+    api.updateSubscription.mockResolvedValue({ ...SUB, auto })
+    page(<SubscriptionsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: /Изменить/ }))
+    const dialog = await screen.findByRole('dialog')
+    const covered = (await within(dialog).findAllByRole('button', { name: 'AWG 3.1 AZ · авто' })) as HTMLButtonElement[]
+    expect(covered.map((chip) => [chip.disabled, chip.getAttribute('aria-pressed')])).toEqual(Array(4).fill([true, 'true']))
+    expect(within(dialog).getAllByRole('button', { name: 'AWG 3.1 VPN', pressed: false })).toHaveLength(5) // 4 узла и вид в автоподборе
+    expect(within(dialog).getByText('выбрано 4 из 8')).toBeTruthy()
+    expect(within(dialog).getByText('выбрано: 4')).toBeTruthy()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Выбрать все' }))
+    expect(within(dialog).getByText('выбрано: 8')).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Снять' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Выбрать узел LV1' }))
+    expect(within(dialog).getByText('выбрано: 5')).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Сохранить' }))
+    await waitFor(() =>
+      expect(api.updateSubscription).toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({ auto, items: [{ config_id: 4, kind: 'amneziawg3:vpn' }] }), // автоподбор в ручной выбор не попадает
+      ),
+    )
+  })
+
   it('исключает узел из автоподбора, меняет порядок узлов и адресов', async () => {
     const auto = { client_name: 'ivan', kinds: ['amneziawg3:antizapret', 'openvpn:vpn'] }
     const saved = { ...SUB, items: [], auto, node_order: [2, 1] }

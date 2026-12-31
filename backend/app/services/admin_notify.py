@@ -21,7 +21,7 @@ import psutil
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import AdminPanelNotification, AdminPanelNotificationState, User, UserRole
+from app.models import AdminPanelNotification, AdminPanelNotificationState, Node, User, UserRole
 from app.services.admin_panel_notifications import (
     bell_title,
     category_for_event,
@@ -888,6 +888,9 @@ class AdminNotifyService:
         )
         notify_db = _short_session_for(db)
         try:
+            node = notify_db.get(Node, node_id) if node_id is not None else None
+            if node is not None:
+                node_name = node.label
             # Bell first — must run even when Telegram is off; never blocks Telegram delivery.
             # Own session: ни коммит, ни rollback колокольчика не трогают транзакцию вызывающего.
             try:

@@ -67,6 +67,7 @@ def _run_scheduler(monkeypatch, tmp_path, session_factory, archive, send, *, las
         "backup_auto_enabled": "true",
         "backup_telegram_enabled": "true",
         "backup_awg2_enabled": "false",
+        "backup_awg3_enabled": "false",
         "backup_az_enabled": "false",
         "telegram_bot_token": "tok",
         backup_scheduler._LAST_ERROR_KEY: last_error,
@@ -82,7 +83,7 @@ def _run_scheduler(monkeypatch, tmp_path, session_factory, archive, send, *, las
     monkeypatch.setattr(backup_scheduler, "collect_backup_config_contents", lambda _db, _failures: None)
     monkeypatch.setattr(backup_scheduler, "get_setting_chat_ids", lambda _get: ["101"])
     monkeypatch.setattr(backup_scheduler, "_is_backups_enabled", lambda: True)
-    monkeypatch.setattr("app.services.feature_guards.get_feature_service", lambda: _Features())
+    monkeypatch.setattr(backup_scheduler, "get_feature_service", lambda: _Features())
     monkeypatch.setattr(backup_scheduler, "send_tg_document", send)
     monkeypatch.setattr(admin_notify_service, "send_settings_change", lambda _db, **kw: notices.append(kw))
 

@@ -309,7 +309,7 @@ def mtproxy_availability_lines(db, node_id: int | None, threshold: float) -> lis
             target = ((status or {}).get("availability") or {}).get("target") or (status or {}).get("domain") or ""
             target = target.split(" (")[0]
             checks = " и ".join("%g%%" % v for v in tail)
-            lines.append(f"{node.name}{f' ({target})' if target else ''}: {checks} — {len(tail)} проверки подряд")
+            lines.append(f"{node.label}{f' ({target})' if target else ''}: {checks} — {len(tail)} проверки подряд")
     return lines
 
 
@@ -331,7 +331,7 @@ def mtproxy_quota_users(db, node_id: int | None, min_pct: float) -> list[str]:
         for user in (node_mtproxy_status(node) or {}).get("users") or []:
             pct = user.get("quota_pct")
             if pct is not None and pct >= min_pct:
-                lines.append(f"{node.name}: {user['label']} — {pct:g}% квоты")
+                lines.append(f"{node.label}: {user['label']} — {pct:g}% квоты")
     return lines
 
 

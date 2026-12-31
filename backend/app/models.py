@@ -1,5 +1,6 @@
 import enum
 import json
+import re
 from datetime import datetime
 
 from sqlalchemy import (
@@ -429,6 +430,13 @@ class Node(Base):
     api_key_rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    @property
+    def label(self) -> str:
+        """Подпись узла из панели, иначе имя; узел, названный доменом («de1.example.com»), — «DE1»."""
+        label = (self.portal_label or "").strip() or self.name or ""
+        host = re.fullmatch(r"([a-z]{2}\d+)\.[a-z0-9.-]+", label, re.IGNORECASE)
+        return host[1].upper() if host else label
 
 
 class ReverseTunnelLink(Base):

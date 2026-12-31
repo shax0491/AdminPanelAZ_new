@@ -313,7 +313,7 @@ def candidates(db: Session) -> list[dict]:
         {
             "config_id": config.id,
             "node_id": node.id,
-            "node": node_label(node),
+            "node": node.label,
             "client_name": config.client_name,
             "kinds": [{"kind": kind, "label": kind_label(kind)} for kind in kinds_for(config)],
         }
@@ -471,13 +471,6 @@ _manifest_cache: dict[int, tuple[tuple, float, dict]] = {}
 _manifest_locks: dict[int, threading.Lock] = {}
 
 
-def node_label(node: Node) -> str:
-    """Подпись узла для портала, иначе имя; узел, названный доменом («de1.example.com»), — «DE1»."""
-    label = (node.portal_label or "").strip() or node.name
-    host = re.fullmatch(r"([a-z]{2}\d+)\.[a-z0-9.-]+", label, re.IGNORECASE)
-    return host[1].upper() if host else label
-
-
 def country_code(label: str) -> str | None:
     """Страна узла из его имени: флаг-эмодзи или код («DE1», «LV»). RU последней: «LV через RU2» — это Латвия."""
     flags = [ord(ch) - 0x1F1E6 for ch in label if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
@@ -563,7 +556,7 @@ def _collect(db: Session, sub: Subscription) -> dict:
         if found is None or not found[0].strip():
             unavailable.append(profile_id)
             continue
-        label = node_label(node)
+        label = node.label
         protocol, _, route = kind.partition(":")
         profiles.append(
             {

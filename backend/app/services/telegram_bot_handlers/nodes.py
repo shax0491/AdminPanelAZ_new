@@ -86,7 +86,7 @@ def _format_node_card(node: Node, *, active_id: int | None) -> str:
     lines = [
         i18n.NODES_CARD.format(
             title=i18n.NODES_CARD_TITLE,
-            name=escape(node.name or ""),
+            name=escape(node.label),
             active_mark=active_mark,
             local_mark=local_mark,
             host=escape(node.host or ""),
@@ -109,7 +109,7 @@ def _list_keyboard(nodes: list[Node], page: int, *, active_id: int | None) -> di
         status = node.status
         icon = _STATUS_ICON.get(status, "🟡")
         prefix = "★ " if active_id == node.id else ""
-        label = f"{prefix}{icon} {node.name}"
+        label = f"{prefix}{icon} {node.label}"
         rows.append([inline_button(label, callback_data=f"nd:{node.id}")])
     nav: list[dict] = []
     if page > 0:

@@ -22,7 +22,7 @@ def build_dashboard_summary(db: Session, user: User) -> dict:
     node = get_active_node(db)
     query = db.query(VpnConfig).filter(VpnConfig.node_id == node.id)
     total_configs = len(list_accessible_configs(db, user, query))
-    node_name = node.name
+    node_name = node.label
     adapter = get_active_adapter(db)
     db.commit()  # статус читаем с узла без открытой read-транзакции SQLite
     ovpn = adapter.parse_openvpn_status()
@@ -48,7 +48,7 @@ def build_server_status_block(db: Session) -> str | None:
 
     adapter = get_active_adapter(db)
     node = get_active_node(db)
-    node_name = node.name or ""
+    node_name = node.label
     db.commit()  # метрики узла читаем без открытой read-транзакции SQLite
     try:
         metrics = adapter.get_server_metrics(accurate_cpu=True)
@@ -107,7 +107,7 @@ def node_labels(db: Session, node_ids: set[int]) -> dict[int, str]:
     if not node_ids:
         return {}
     rows = db.query(Node).filter(Node.id.in_(node_ids)).all()
-    return {node.id: (node.name or str(node.id)) for node in rows}
+    return {node.id: (node.label or str(node.id)) for node in rows}
 
 
 def config_node_label(db: Session, config: VpnConfig) -> str:

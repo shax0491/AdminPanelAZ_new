@@ -149,7 +149,7 @@ def _serialize_tg_node(node, *, active_id: int | None, db) -> dict:
         transport = "http"
     return {
         "id": node.id,
-        "name": node.name,
+        "name": node.label,
         "host": node.host,
         "port": node.port,
         "status": node.status.value,

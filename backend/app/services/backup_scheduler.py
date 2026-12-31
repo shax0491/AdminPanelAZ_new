@@ -1,23 +1,29 @@
 """Scheduled auto-backup and runtime backup cleanup workers."""
 
 import asyncio
+import html
 import logging
+import os
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.database import SessionLocal
-from app.models import Node
+from app.models import Node, User, UserRole
 from app.services.app_setting_store import _get_setting, _set_setting
 from app.services.admin_notify import admin_notify_service
+from app.services import backup_telegram_privacy as privacy
 from app.services.backup_manager import BackupManager
 from app.services.backup_telegram_privacy import TelegramBackupTooLarge, telegram_backup_payload
 from app.services.cidr.pipeline.file_pipeline import _prune_runtime_backups
 from app.services.feature_guards import get_feature_service
 from app.services.feature_toggles import FeatureToggleService
 from app.services.node_manager import get_active_adapter, get_adapter_for_node, is_vpn_node
-from app.services.telegram import send_tg_document
+from app.services.notify_time import format_notify_when, resolve_notify_timezone
+from app.services.telegram import send_tg_document, send_tg_media_group
 from app.services.telegram_recipients import get_setting_chat_ids
 from app.services.background_gate import run_long_background_step
+from app.services.traffic_limit import human_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -56,36 +62,83 @@ def _record_auto_backup_error(db, error: str, *, settings_key: str = "settings_b
         logger.warning("Auto-backup failure notify failed: %s", notify_exc)
 
 
-def _send_archive_to_telegram(
-    db,
-    token: str,
-    chat_ids: list[str],
-    archive_path: Path,
-    *,
-    display_name: str,
-    caption: str,
-) -> str | None:
-    """Send the archive to every allowed chat; return a Russian error text when it did not arrive."""
-    try:
-        with telegram_backup_payload(db, chat_ids, archive_path, original_filename=display_name) as (
-            recipients,
-            send_path,
-            send_name,
-        ):
-            failed = [
-                chat_id
-                for chat_id in recipients
-                if not send_tg_document(
-                    token, chat_id, str(send_path), caption=caption, run_async=False, filename=send_name
+MEDIA_GROUP_MAX_FILES = 10
+
+
+class AutoBackupMessage:
+    """Архивы одного запуска для одного сообщения в Telegram и сводка к ним."""
+
+    def __init__(self) -> None:
+        self.files: list[tuple[str, Path, str]] = []  # подпись, путь, имя файла
+        self.failed: list[tuple[str, str]] = []  # подпись, причина
+
+    def caption(self, sent: list[tuple[str, Path, str]], when: str) -> str:
+        head = f"<b>Авто-бэкап</b> · {when}"
+        done = [f"✅ {html.escape(label)}: {human_bytes(path.stat().st_size)}" for label, path, _ in sent]
+        failed = [f"⚠️ {html.escape(label)}: {reason}" for label, reason in self.failed]
+        lines = [head, *done, *failed]
+        if len("\n".join(lines)) > 1000:  # предел подписи в Telegram: 1024 знака
+            lines = [head, f"✅ Архивов: {len(sent)}", *([f"⚠️ Не собрано: {len(failed)}"] if failed else [])]
+        return "\n".join(lines)
+
+
+def _group_chunks(files: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
+    """До 10 файлов и не больше предела одного запроса: столько же пропускает и узел-ретранслятор."""
+    chunks: list[list[tuple[str, str]]] = []
+    total = 0
+    limit = privacy.TELEGRAM_UPLOAD_LIMIT_BYTES - 64 * 1024  # запас на границы и заголовки multipart
+    for path, name in files:
+        size = os.path.getsize(path)
+        if not chunks or len(chunks[-1]) == MEDIA_GROUP_MAX_FILES or total + size > limit:
+            chunks.append([])
+            total = 0
+        chunks[-1].append((path, name))
+        total += size
+    return chunks
+
+
+def _send_auto_backup(db, token: str, chat_ids: list[str], message: AutoBackupMessage) -> list[str]:
+    """Все архивы запуска одним сообщением; возвращает тексты ошибок доставки."""
+    errors: list[str] = []
+    with ExitStack() as stack:
+        recipients: list[str] = []
+        ready: list[tuple[str, str]] = []
+        sent_files: list[tuple[str, Path, str]] = []
+        for label, path, name in message.files:
+            try:
+                recipients, send_path, send_name = stack.enter_context(
+                    telegram_backup_payload(db, chat_ids, path, original_filename=name)
                 )
-            ]
-    except TelegramBackupTooLarge as exc:
-        logger.warning("Auto-backup not sent to Telegram: %s", exc)
-        return str(exc)
+            except TelegramBackupTooLarge as exc:
+                logger.warning("Auto-backup not sent to Telegram: %s", exc)
+                errors.append(str(exc))
+                message.failed.append((label, "больше лимита Telegram, архив остался на сервере"))
+                continue
+            ready.append((str(send_path), send_name))
+            sent_files.append((label, path, name))
+        if not recipients:
+            return errors
+        db.commit()  # отправка долгая: чтение базы на это время закрываем
+        chunks = _group_chunks(ready)
+        admins = db.query(User).filter(User.role == UserRole.admin, User.telegram_id.isnot(None)).all()
+        caption = message.caption(sent_files, format_notify_when(resolve_notify_timezone(users=admins)))
+        db.commit()
+        failed = 0
+        for chat_id in recipients:
+            ok = True
+            for chunk in chunks:
+                text = caption if chunk is chunks[-1] else ""
+                if len(chunk) == 1:  # медиагруппа бывает только из 2-10 файлов
+                    path, name = chunk[0]
+                    sent = send_tg_document(token, chat_id, path, caption=text, run_async=False, filename=name)
+                else:
+                    sent = send_tg_media_group(token, chat_id, chunk, text)
+                ok = bool(sent) and ok
+            failed += not ok
     if failed:
-        logger.warning("Auto-backup Telegram send failed: chat_ids=%s file=%s", failed, display_name)
-        return f"Бэкап {display_name} не отправлен в Telegram: чатов с ошибкой отправки — {len(failed)}"
-    return None
+        logger.warning("Auto-backup Telegram send failed: chats=%d files=%d", failed, len(ready))
+        errors.append(f"Авто-бэкап не отправлен в Telegram: чатов с ошибкой отправки — {failed}")
+    return errors
 
 
 def _should_run(last_run_key: str, interval_days: int, db) -> bool:
@@ -159,35 +212,29 @@ def collect_awg3_backup_archive(db, failures: list[str] | None = None) -> bytes 
         return None
 
 
-def _backup_antizapret_nodes(db, failures: list[str], telegram_errors: list[str]) -> None:
-    """Archive every VPN node, not only the one selected in the panel; one silent node does not stop the rest."""
-    token, chat_ids = "", []
-    if _get_setting(db, "backup_telegram_enabled", "false") == "true" and get_feature_service().is_enabled("telegram"):
-        token = _get_setting(db, "telegram_bot_token")
-        chat_ids = get_setting_chat_ids(lambda key, default="": _get_setting(db, key, default))
+def _backup_antizapret_nodes(db, failures: list[str], stack: ExitStack, message: AutoBackupMessage | None) -> None:
+    """Archive every VPN node, not only the one selected in the panel; one silent node does not stop the rest.
+
+    Archives for ``message`` stay readable until ``stack`` closes.
+    """
     for node in db.query(Node).order_by(Node.id).all():
         if not is_vpn_node(node):
             continue
         try:
             adapter = get_adapter_for_node(node)
             az_result = adapter.create_antizapret_backup()
-            if not (token and chat_ids and az_result.get("archive_path")):
+            if message is None:
                 continue
+            if not az_result.get("archive_path"):
+                raise RuntimeError("узел не вернул архив")
             archive_name = az_result.get("archive_name") or Path(az_result["archive_path"]).name
-            with adapter.antizapret_backup_file(az_result) as local_archive:
-                error = _send_archive_to_telegram(
-                    db,
-                    token,
-                    chat_ids,
-                    Path(local_archive),
-                    display_name=archive_name,
-                    caption=f"Авто-бэкап AntiZapret, {node.name}: {archive_name}",
-                )
-            if error:
-                telegram_errors.append(error)
+            local_archive = stack.enter_context(adapter.antizapret_backup_file(az_result))
+            message.files.append((node.label, Path(local_archive), archive_name))
         except Exception as exc:
             logger.warning("Auto AntiZapret backup of node %s failed: %s", node.name, exc)
-            failures.append(layer_failure(f"бэкап AntiZapret, {node.name}", exc))
+            failures.append(layer_failure(f"бэкап AntiZapret, {node.label}", exc))
+            if message is not None:
+                message.failed.append((node.label, "архив не собран"))
 
 
 def _run_auto_backup_once(
@@ -241,25 +288,18 @@ def _run_auto_backup_once(
         # Архив уже создан: сбой отправки или уведомления не должен запускать бэкап заново через час.
         db.commit()
         telegram_errors: list[str] = []
-        if _get_setting(db, "backup_telegram_enabled", "false") == "true":
-            from app.services.feature_guards import get_feature_service
-
-            if get_feature_service().is_enabled("telegram"):
-                token = _get_setting(db, "telegram_bot_token")
-                chat_ids = get_setting_chat_ids(lambda key, default="": _get_setting(db, key, default))
-                if token and chat_ids:
-                    error = _send_archive_to_telegram(
-                        db,
-                        token,
-                        chat_ids,
-                        manager.get_backup_path(result["file_name"]),
-                        display_name=result["file_name"],
-                        caption=f"Авто-бэкап: {result['file_name']}",
-                    )
-                    if error:
-                        telegram_errors.append(error)
-        if _get_setting(db, "backup_az_enabled", "true") == "true":
-            _backup_antizapret_nodes(db, layer_failures, telegram_errors)
+        token, chat_ids = "", []
+        if _get_setting(db, "backup_telegram_enabled", "false") == "true" and get_feature_service().is_enabled("telegram"):
+            token = _get_setting(db, "telegram_bot_token")
+            chat_ids = get_setting_chat_ids(lambda key, default="": _get_setting(db, key, default))
+        message = AutoBackupMessage() if token and chat_ids else None
+        with ExitStack() as stack:
+            if message is not None:
+                message.files.append(("Панель", manager.get_backup_path(result["file_name"]), result["file_name"]))
+            if _get_setting(db, "backup_az_enabled", "true") == "true":
+                _backup_antizapret_nodes(db, layer_failures, stack, message)
+            if message is not None:
+                telegram_errors += _send_auto_backup(db, token, chat_ids, message)
         if layer_failures:
             _record_auto_backup_error(
                 db,

@@ -95,7 +95,7 @@ def _reboot_nodes_keyboard(nodes: list[Node]) -> dict:
     for node in nodes:
         status = node.status
         icon = _REBOOT_STATUS_ICON.get(status, "🟡")
-        rows.append([inline_button(f"{icon} {node.name}", callback_data=f"st:mnt:reboot:n:{node.id}")])
+        rows.append([inline_button(f"{icon} {node.label}", callback_data=f"st:mnt:reboot:n:{node.id}")])
     rows.append([inline_button(i18n.BTN_BACK, callback_data="st:mnt")])
     return inline_keyboard(rows)
 
@@ -128,7 +128,7 @@ async def _show_reboot_confirm(ctx: BotContext, node_id: int, *, message_id: int
     )
     await _send_or_edit(
         ctx,
-        i18n.MNT_REBOOT_CONFIRM.format(node_name=escape(node.name)),
+        i18n.MNT_REBOOT_CONFIRM.format(node_name=escape(node.label)),
         markup=markup,
         message_id=message_id,
     )
@@ -151,7 +151,7 @@ async def _show_reboot_execute_confirm(
     )
     await _send_or_edit(
         ctx,
-        i18n.MNT_REBOOT_FINAL_CONFIRM.format(node_name=escape(node.name)),
+        i18n.MNT_REBOOT_FINAL_CONFIRM.format(node_name=escape(node.label)),
         markup=markup,
         message_id=message_id,
     )

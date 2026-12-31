@@ -94,7 +94,7 @@ def build_awg2_status_payload(db: Session) -> dict:
 
     return {
         "node_id": node.id,
-        "node_name": node.name,
+        "node_name": node.label,
         "node_host": node.host,
         "installed": installed,
         "missing_components": missing_components,
@@ -165,7 +165,7 @@ def build_awg3_status_payload(db: Session) -> dict:
 
     return {
         "node_id": node.id,
-        "node_name": node.name,
+        "node_name": node.label,
         "node_host": node.host,
         "installed": installed,
         "missing_components": missing,
@@ -276,7 +276,7 @@ def build_warper_status_payload(db: Session) -> dict:
 
     return {
         "node_id": node.id,
-        "node_name": node.name,
+        "node_name": node.label,
         "node_host": node.host,
         "status": status_text,
         "raw": raw_status,

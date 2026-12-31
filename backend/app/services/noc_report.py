@@ -326,7 +326,7 @@ def _relay_loss(db: Session, node: Node) -> dict | None:
 def build_noc_summary(db: Session) -> dict:
     """Aggregate NOC metrics from DB without live node adapter calls."""
     # VPN-узлы и «только MTProxy» сверху, RU-прокси (relay) - в конце списка; внутри - по имени
-    nodes = sorted(db.query(Node).all(), key=lambda n: (_is_relay(n), n.name.casefold()))
+    nodes = sorted(db.query(Node).all(), key=lambda n: (_is_relay(n), n.label.casefold()))
     latest_metrics = get_latest_samples_by_node(db)
     traffic_totals = get_traffic_totals_by_node(db)
     awg2_enabled = is_awg2_enabled(db)
@@ -379,7 +379,7 @@ def build_noc_summary(db: Session) -> dict:
         node_lines.append(
             {
                 "node_id": node.id,
-                "name": node.name,
+                "name": node.label,
                 "status": node.status.value,
                 "is_relay": _is_relay(node),
                 "relay_loss": _relay_loss(db, node),
