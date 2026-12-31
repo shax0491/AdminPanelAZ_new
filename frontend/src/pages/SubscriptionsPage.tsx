@@ -11,6 +11,7 @@ import {
   rotateSubscription,
   updateSubscription,
   type Subscription,
+  type SubscriptionAuto,
   type SubscriptionCandidate,
   type SubscriptionItem,
   type SubscriptionPreview,
@@ -18,6 +19,7 @@ import {
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import AppDialog from '@/components/shared/AppDialog'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
+import AutoPicker from '@/components/subscriptions/AutoPicker'
 import ProfilePicker from '@/components/subscriptions/ProfilePicker'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -44,6 +46,9 @@ const profilesLabel = (n: number) => {
   const form = new Intl.PluralRules('ru').select(n)
   return `${n} ${form === 'one' ? 'профиль' : form === 'few' ? 'профиля' : 'профилей'}`
 }
+const isAuto = (auto: SubscriptionAuto | null, client: string, kind: string) =>
+  auto !== null && auto.client_name === client && auto.kinds.includes(kind)
+
 /** Выбранный день включительно: подписка живёт до его конца. */
 const endOfDay = (day: string) => {
   const date = parseLocalDate(day)
@@ -64,6 +69,7 @@ function EditDialog({
   const [name, setName] = useState(subscription?.name ?? '')
   const [day, setDay] = useState(subscription?.expires_at ? formatLocalDate(new Date(subscription.expires_at)) : '')
   const [items, setItems] = useState<SubscriptionItem[]>(subscription?.items ?? [])
+  const [auto, setAuto] = useState<SubscriptionAuto | null>(subscription?.auto ?? null)
   const [candidates, setCandidates] = useState<SubscriptionCandidate[] | null>(null)
   const [saving, setSaving] = useState(false)
 
@@ -76,10 +82,28 @@ function EditDialog({
       })
   }, [notifyError])
 
+  const clientOf = new Map((candidates ?? []).map((row) => [row.config_id, row.client_name]))
+  const manual = items.filter((item) => !isAuto(auto, clientOf.get(item.config_id) ?? '', item.kind))
+
+  const toggleAuto = (on: boolean) => {
+    if (on) {
+      const client = items.map((item) => clientOf.get(item.config_id)).find(Boolean) ?? ''
+      const kinds = items.filter((item) => clientOf.get(item.config_id) === client).map((item) => item.kind)
+      setAuto({ client_name: client, kinds: [...new Set(kinds)] })
+      return
+    }
+    // Подобранное остаётся в подписке обычным выбором: выключение не должно удалить профили на устройстве
+    const picked = (candidates ?? []).flatMap((row) =>
+      row.kinds.filter(({ kind }) => isAuto(auto, row.client_name, kind)).map(({ kind }) => ({ config_id: row.config_id, kind })),
+    )
+    setItems([...manual, ...picked])
+    setAuto(null)
+  }
+
   const save = async () => {
     setSaving(true)
     try {
-      const data = { name, items, expires_at: day ? endOfDay(day) : null }
+      const data = { name, items: manual, auto, expires_at: day ? endOfDay(day) : null }
       onSaved(subscription ? await updateSubscription(subscription.id, data) : await createSubscription(data))
     } catch (err) {
       notifyError(messageOf(err))
@@ -99,7 +123,7 @@ function EditDialog({
           <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
             Отмена
           </Button>
-          <Button type="button" disabled={saving || !name.trim() || items.length === 0} onClick={() => void save()}>
+          <Button type="button" disabled={saving || !candidates || !name.trim() || (auto ? !auto.client_name || !auto.kinds.length : !items.length)} onClick={() => void save()}>
             {subscription ? 'Сохранить' : 'Создать'}
           </Button>
         </>
@@ -121,12 +145,30 @@ function EditDialog({
           <DatePickerField id="subscription-expires" value={day} onChange={setDay} fromDate={new Date()} />
         </div>
         <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-medium">Добавлять новые узлы автоматически</p>
+            <Switch
+              checked={auto !== null}
+              disabled={!candidates}
+              aria-label="Добавлять новые узлы автоматически"
+              onCheckedChange={toggleAuto}
+            />
+          </div>
+          {auto && candidates && <AutoPicker candidates={candidates} value={auto} onChange={setAuto} />}
+        </div>
+        <div className="space-y-1.5">
           <div className="flex items-baseline justify-between gap-2">
-            <p className="text-sm font-medium">Профили</p>
-            <span className="text-xs text-muted-foreground">выбрано: {items.length}</span>
+            <p className="text-sm font-medium">{auto ? 'Ещё профили (необязательно)' : 'Профили'}</p>
+            <span className="text-xs text-muted-foreground">выбрано: {manual.length}</span>
           </div>
           {candidates ? (
-            <ProfilePicker candidates={candidates} value={items} onChange={setItems} />
+            <ProfilePicker
+              candidates={candidates
+                .map((row) => ({ ...row, kinds: row.kinds.filter(({ kind }) => !isAuto(auto, row.client_name, kind)) }))
+                .filter((row) => row.kinds.length > 0)}
+              value={manual}
+              onChange={setItems}
+            />
           ) : (
             <Spinner label="Загрузка профилей..." className="py-6" />
           )}
@@ -204,7 +246,8 @@ function LinkDialog({ subscription, onClose }: { subscription: Subscription; onC
           </ul>
           {preview !== null && preview.unavailable > 0 && (
             <SettingsAlert variant="warning" className="mt-2">
-              Сейчас не ответили узлы: {profilesLabel(preview.unavailable)}. Приложение оставит у себя прежние.
+              Сейчас не получено: {profilesLabel(preview.unavailable)}. Узел не ответил, или такого файла у клиента на нём нет.
+              Приложение оставит у себя прежние.
             </SettingsAlert>
           )}
         </div>
@@ -285,7 +328,8 @@ export default function SubscriptionsPage() {
               <div className="min-w-0 flex-1 space-y-1">
                 <h2 className="truncate font-semibold">{sub.name}</h2>
                 <p className="text-xs text-muted-foreground">
-                  {profilesLabel(sub.items.length)}
+                  {profilesLabel(sub.profile_count)}
+                  {sub.auto && ' · новые узлы сами'}
                   {' · '}
                   {sub.expires_at ? `до ${formatDateTime(sub.expires_at)}` : 'бессрочно'}
                 </p>

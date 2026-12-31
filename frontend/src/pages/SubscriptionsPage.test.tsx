@@ -37,6 +37,8 @@ const SUB: Subscription = {
   last_client: null,
   url: 'https://sub.example.com/sub/token-one',
   items: [{ config_id: 10, kind: 'amneziawg3:antizapret' }],
+  auto: null,
+  profile_count: 1,
 }
 const SETTINGS: SubscriptionSettings = {
   enabled: true,
@@ -80,11 +82,36 @@ describe('SubscriptionsPage', () => {
       expect(api.createSubscription).toHaveBeenCalledWith({
         name: 'ПК',
         items: [{ config_id: 20, kind: 'openvpn:vpn' }],
+        auto: null,
         expires_at: null,
       }),
     )
     expect(await screen.findByAltText('QR-код ссылки подписки')).toBeTruthy()
     expect(await screen.findByText(/Приложение оставит у себя прежние/)).toBeTruthy()
+  })
+
+  it('включает автоподбор по уже выбранному и возвращает выбор при выключении', async () => {
+    api.updateSubscription.mockResolvedValue({ ...SUB, auto: { client_name: 'andrey', kinds: ['amneziawg3:antizapret'] } })
+    page(<SubscriptionsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: /Изменить/ }))
+    const dialog = await screen.findByRole('dialog')
+    const toggle = within(dialog).getByRole('switch', { name: 'Добавлять новые узлы автоматически' }) as HTMLButtonElement
+    await waitFor(() => expect(toggle.disabled).toBe(false))
+    fireEvent.click(toggle)
+    expect(within(dialog).getByText(/Сейчас подходят узлы: DE1\./)).toBeTruthy()
+    fireEvent.click(toggle)
+    expect(within(dialog).getByText('выбрано: 1')).toBeTruthy()
+    fireEvent.click(toggle)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Сохранить' }))
+    await waitFor(() =>
+      expect(api.updateSubscription).toHaveBeenCalledWith(1, {
+        name: 'Андрей — Fold',
+        items: [],
+        auto: { client_name: 'andrey', kinds: ['amneziawg3:antizapret'] },
+        expires_at: null,
+      }),
+    )
+    expect(await screen.findByText(/новые узлы сами/)).toBeTruthy()
   })
 
   it('перевыпускает ссылку только после подтверждения', async () => {

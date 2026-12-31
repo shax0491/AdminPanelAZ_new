@@ -136,6 +136,87 @@ def test_manifest_has_own_relay_ports_for_every_node(world):
     assert second["country"] == "LV"
 
 
+def _relay(node_id: int, host: str, link: int | None, base: int | None) -> Node:
+    return Node(
+        id=node_id, name=f"RU-{node_id}", host=host, node_kind="proxy", linked_vpn_node_id=link,
+        node_metadata=json.dumps({"relay_port_base": base}),
+    )
+
+
+def _addresses(world, path: str, index: int = 0) -> list[str]:
+    service._manifest_cache.clear()
+    profile = world.http.get(path).json()["profiles"][index]
+    return [profile["config"].split("Endpoint = ")[1].split("\n")[0], *profile["spare"]]
+
+
+def test_relays_follow_the_panel_settings(world):
+    path = _path(_create(world))
+    before = world.http.get(path)
+    with world.make() as db:  # одно реле ru2 обслуживает оба узла, ru1 своих портов не сообщает
+        db.add_all([_relay(11, "ru2.example", 1, 6100), _relay(12, "ru3.example", 1, 6100), _relay(21, "ru2.example", 2, 6400)])
+        db.add(_relay(13, "ru1.example", 1, None))
+        db.commit()
+    direct = ["node1.example:51905"]
+    assert _addresses(world, path) == ["ru2.example:6106", "ru3.example:6106", *direct]
+
+    with world.make() as db:  # сменили порт реле и добавили новое
+        db.get(Node, 11).node_metadata = json.dumps({"relay_port_base": 6700})
+        db.add(_relay(14, "ru4.example", 1, 6100))
+        db.commit()
+    assert _addresses(world, path) == ["ru2.example:6706", "ru3.example:6106", "ru4.example:6106", *direct]
+
+    with world.make() as db:  # узел перенесли с ru2: ru2 остаётся только у второго узла
+        db.delete(db.get(Node, 11))
+        db.delete(db.get(Node, 14))
+        db.commit()
+    assert _addresses(world, path) == ["ru3.example:6106", *direct]
+    assert _addresses(world, path, 1)[0] == "ru2.example:6402"
+
+    with world.make() as db:  # список в карточке узла правится как раньше
+        db.get(Node, 1).openvpn_remote_hosts = json.dumps(["ru3.example:6100", "spare.example"])
+        db.commit()
+    assert _addresses(world, path) == ["ru3.example:6106", "spare.example:51905"]
+    after = world.http.get(path, headers={"If-None-Match": before.headers["etag"]})
+    assert after.status_code == 200  # приложение увидит новый состав
+    assert after.json()["profiles"][0]["id"] == before.json()["profiles"][0]["id"]  # и обновит профиль на месте
+
+
+def test_moved_relay_takes_the_place_of_the_old_one(world):
+    path = _path(_create(world))
+    with world.make() as db:
+        db.get(Node, 1).openvpn_remote_hosts = json.dumps(["ru2.example:6101", "node1.example"])
+        db.add_all([_relay(11, "ru5.example", 1, 6500), _relay(21, "ru2.example", 2, 6400)])
+        db.commit()
+    assert _addresses(world, path) == ["ru5.example:6506", "node1.example:51905"]
+
+
+def test_auto_adds_new_nodes_and_keeps_manual_items(world):
+    auto = {"client_name": "ivan", "kinds": ["amneziawg3:antizapret", "amneziawg:vpn"]}
+    sub = _create(world, items=[ITEMS[1]], auto=auto)
+    path, ids = _path(sub), lambda: [p["id"] for p in world.http.get(path).json()["profiles"]]
+    assert sub["auto"] == auto and sub["profile_count"] == 2
+    assert ids() == ["20-amneziawg-vpn", "10-amneziawg3-antizapret"]  # выбранное вручную не повторяется
+
+    with world.make() as db:  # новый сервер: наш клиент, чужой клиент и копия с основного узла пула
+        db.add(Node(id=3, name="fi1.example.com", host="127.0.0.1", status=NodeStatus.online))
+        db.flush()
+        db.add(VpnConfig(id=30, node_id=3, client_name="ivan", vpn_type=VpnType.amneziawg3, owner_id=1))
+        db.add(VpnConfig(id=31, node_id=3, client_name="petr", vpn_type=VpnType.amneziawg3, owner_id=1))
+        db.add(VpnConfig(id=32, node_id=3, client_name="ivan", vpn_type=VpnType.wireguard, owner_id=1, ha_primary_config_id=20))
+        db.commit()
+    service._manifest_cache.clear()  # в жизни полминуты
+    assert ids() == ["20-amneziawg-vpn", "10-amneziawg3-antizapret", "30-amneziawg3-antizapret"]
+    last = world.http.get(path).json()["profiles"][-1]
+    assert (last["name"], last["country"]) == ("FI1 AWG 3.1 AZ", "FI")
+
+    url = f"/api/subscriptions/{sub['id']}"
+    assert world.http.patch(url, json={"name": "Другое имя"}).json()["auto"] == auto
+    assert world.http.patch(url, json={"auto": None}).json()["auto"] is None
+    assert ids() == ["20-amneziawg-vpn"]
+    for bad in ({"client_name": "ivan", "kinds": []}, {"client_name": "ivan", "kinds": ["x:y"]}, {"client_name": "", "kinds": ["openvpn:vpn"]}):
+        assert world.http.patch(url, json={"auto": bad}).status_code == 422
+
+
 def test_headers_etag_and_privacy(world):
     path = _path(_create(world, expires_at="2030-01-01T00:00:00Z"))
     first = world.http.get(path)

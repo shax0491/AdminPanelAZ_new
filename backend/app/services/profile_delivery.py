@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.models import Node, VpnType
 from app.services.openvpn_pki import batched_profile_files
 from app.services.profile_files import extract_client_from_profile_filename, profile_files_batch_key
-from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, ovpn_ipv4_only, parse_hosts_json, plain_hosts, split_alt
+from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, ovpn_ipv4_only, parse_hosts_json, plain_hosts, split_alt, split_host_port
 from app.services.vpn_profile_visibility import protocol_key_from_file
 from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host, relay_endpoint
 
@@ -42,6 +42,58 @@ def expand_relay_hosts(db: Session, node_id: int, hosts: list[str]) -> list[str]
             address = f"{address}:{bases[address.lower()] + 1}"
         out.append(f"{tag}={address}" if tag else address)
     return out
+
+
+def with_live_relays(db: Session, node_id: int, hosts: list[str]) -> list[str]:
+    """Адреса узла, сверенные с прокси-узлами панели: порт сообщает агент реле, привязку задаёт карточка реле.
+
+    Привязанное реле, которого нет в списке, добавляется; реле, привязанное к другим узлам, убирается.
+    Если у узла нет ни одного привязанного реле с известным портом, список остаётся как записан.
+    """
+    mine: list[tuple[list[str], int]] = []
+    ours: dict[str, int] = {}
+    foreign: set[str] = set()
+    for proxy in db.query(Node).filter(Node.node_kind == "proxy").order_by(Node.id).all():
+        try:
+            base = json.loads(proxy.node_metadata or "{}").get("relay_port_base")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        addresses = [a.lower() for a in (proxy.host, proxy.ipv4_address) if a]
+        if not isinstance(base, int) or not addresses:
+            continue
+        if proxy.linked_vpn_node_id == node_id:
+            mine.append((addresses, base))
+            ours.update(dict.fromkeys(addresses, base))
+        else:
+            foreign.update(addresses)
+    if not mine:
+        return hosts
+    foreign -= ours.keys()  # одно реле обслуживает несколько узлов, у каждого свои порты
+
+    def live(address: str) -> str | None:
+        host, port = split_host_port(address)
+        if host.lower() in foreign:
+            return None
+        base = ours.get(host.lower())
+        return address if base is None or port and int(port) // 100 == base // 100 else f"{host}:{base + 1}"
+
+    out: list[str] = []
+    place = None  # новое реле встаёт за прежними или на место убранного; если реле не было, то в конец
+    for item in hosts:
+        tag, address = split_alt(item)
+        fresh = live(address)
+        if fresh is not None:
+            out.append(f"{tag}={fresh}" if tag else fresh)
+        if fresh is None or split_host_port(address)[0].lower() in ours:
+            place = len(out)
+    listed = {split_host_port(split_alt(item)[1])[0].lower() for item in hosts}
+    added = [f"{own[0]}:{base + 1}" for own, base in mine if listed.isdisjoint(own)]
+    place = len(out) if place is None else place
+    out[place:place] = dict.fromkeys(added)
+    if not isinstance(hosts, HostsList):
+        return out
+    override = {name: fresh for name, address in hosts.override.items() if (fresh := live(address))}
+    return HostsList(out, hosts.assign, override)
 
 
 def load_node_remote_hosts(db: Session, node_id: int | None) -> list[str]:

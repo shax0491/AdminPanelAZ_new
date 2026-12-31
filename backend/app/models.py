@@ -758,6 +758,9 @@ class Subscription(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_access_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_client: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    # Автоподбор: профили этих видов («amneziawg3:antizapret,…») у клиента с этим именем на всех узлах, и на будущих
+    auto_client: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    auto_kinds: Mapped[str] = mapped_column(String(255), default="")
 
     items: Mapped[list["SubscriptionItem"]] = relationship(
         cascade="all, delete-orphan", order_by="SubscriptionItem.position"

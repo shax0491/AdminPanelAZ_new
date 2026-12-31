@@ -34,6 +34,7 @@ from app.services.profile_delivery import (
     load_node_remote_hosts,
     read_profile_with_spares,
     wireguard_host_from_adapter,
+    with_live_relays,
 )
 from app.services.profile_download_name import is_az_profile, openvpn_transport
 from app.services.profile_files import profile_files_batch_key
@@ -272,6 +273,13 @@ def kinds_for(config: VpnConfig) -> list[str]:
     ]
 
 
+def _possible_kinds(vpn_type: VpnType) -> list[str]:
+    return [f"{protocol}:{route}" for protocol in _PROTOCOLS_BY_TYPE.get(vpn_type, ()) for route in _ROUTE_LABELS]
+
+
+ALL_KINDS = frozenset(kind for vpn_type in _PROTOCOLS_BY_TYPE for kind in _possible_kinds(vpn_type))
+
+
 def kind_label(kind: str) -> str:
     protocol, _, route = kind.partition(":")
     return f"{_PROTOCOL_LABELS.get(protocol, protocol)} {_ROUTE_LABELS.get(route, route)}"
@@ -308,6 +316,36 @@ def _utc_iso(value: datetime | None) -> str | None:
     return value.replace(tzinfo=timezone.utc).isoformat() if value else None
 
 
+def selected_profiles(db: Session, sub: Subscription) -> list[tuple[str, VpnConfig, Node]]:
+    """Состав прямо сейчас: выбранное вручную, затем всё, что подходит под автоподбор."""
+    rows = [
+        tuple(row)
+        for row in db.query(SubscriptionItem.kind, VpnConfig, Node)
+        .join(VpnConfig, VpnConfig.id == SubscriptionItem.config_id)
+        .join(Node, Node.id == VpnConfig.node_id)
+        .filter(SubscriptionItem.subscription_id == sub.id)
+        .order_by(SubscriptionItem.position)
+        .all()
+    ]
+    if sub.auto_client:
+        seen = {(config.id, kind) for kind, config, _ in rows}
+        found = (
+            db.query(VpnConfig, Node)
+            .join(Node, Node.id == VpnConfig.node_id)
+            .filter(VpnConfig.client_name == sub.auto_client, VpnConfig.ha_primary_config_id.is_(None))
+            .order_by(Node.name, VpnConfig.id)
+            .all()
+        )
+        # раздел протокола не проверяем: временно выключенный иначе удалил бы профили на устройствах
+        rows += [
+            (kind, config, node)
+            for kind in sub.auto_kinds.split(",")
+            for config, node in found
+            if kind in _possible_kinds(config.vpn_type) and (config.id, kind) not in seen
+        ]
+    return rows
+
+
 def subscription_payload(db: Session, sub: Subscription) -> dict:
     return {
         "id": sub.id,
@@ -320,6 +358,8 @@ def subscription_payload(db: Session, sub: Subscription) -> dict:
         "last_client": sub.last_client,
         "url": subscription_url(db, sub),
         "items": [{"config_id": item.config_id, "kind": item.kind} for item in sub.items],
+        "auto": {"client_name": sub.auto_client, "kinds": sub.auto_kinds.split(",")} if sub.auto_client else None,
+        "profile_count": len(selected_profiles(db, sub)),
     }
 
 
@@ -339,6 +379,10 @@ def save_subscription(db: Session, sub: Subscription | None, values: dict) -> Su
     for key in ("name", "enabled", "expires_at"):
         if key in values:
             setattr(sub, key, values[key])
+    if "auto" in values:
+        auto = values["auto"]
+        sub.auto_client = auto["client_name"] if auto else None
+        sub.auto_kinds = ",".join(dict.fromkeys(auto["kinds"])) if auto else ""
     if "items" in values:
         wanted = list(dict.fromkeys((int(item["config_id"]), str(item["kind"])) for item in values["items"]))
         configs = {row.id: row for row in db.query(VpnConfig).filter(VpnConfig.id.in_({c for c, _ in wanted})).all()}
@@ -393,6 +437,13 @@ def touch(db: Session, sub: Subscription, user_agent: str) -> None:
 
 _manifest_cache: dict[int, tuple[tuple, float, dict]] = {}
 _manifest_locks: dict[int, threading.Lock] = {}
+
+
+def node_label(node: Node) -> str:
+    """Подпись узла для портала, иначе имя; узел, названный доменом («de1.example.com»), — «DE1»."""
+    label = (node.portal_label or "").strip() or node.name
+    host = re.fullmatch(r"([a-z]{2}\d+)\.[a-z0-9.-]+", label, re.IGNORECASE)
+    return host[1].upper() if host else label
 
 
 def country_code(label: str) -> str | None:
@@ -450,14 +501,7 @@ def _read_node(adapter, hosts: list[str], wanted: list[tuple[VpnConfig, str]]) -
 
 
 def _collect(db: Session, sub: Subscription) -> dict:
-    rows = (
-        db.query(SubscriptionItem.kind, VpnConfig, Node)
-        .join(VpnConfig, VpnConfig.id == SubscriptionItem.config_id)
-        .join(Node, Node.id == VpnConfig.node_id)
-        .filter(SubscriptionItem.subscription_id == sub.id)
-        .order_by(SubscriptionItem.position)
-        .all()
-    )
+    rows = selected_profiles(db, sub)
     by_node: dict[int, tuple[Node, list[tuple[VpnConfig, str]]]] = {}
     for kind, config, node in rows:
         by_node.setdefault(node.id, (node, []))[1].append((config, kind))
@@ -469,7 +513,8 @@ def _collect(db: Session, sub: Subscription) -> dict:
             if node.status == NodeStatus.offline:
                 continue
             try:
-                adapter, hosts = get_adapter_for_node(node), load_node_remote_hosts(db, node.id)
+                adapter = get_adapter_for_node(node)
+                hosts = with_live_relays(db, node.id, load_node_remote_hosts(db, node.id))
             except Exception as exc:  # noqa: BLE001 - узел без ключа или с повреждёнными настройками
                 logger.warning("subscription: node_id=%s skipped (%s)", node.id, type(exc).__name__)
                 continue
@@ -485,7 +530,7 @@ def _collect(db: Session, sub: Subscription) -> dict:
         if found is None or not found[0].strip():
             unavailable.append(profile_id)
             continue
-        label = (node.portal_label or "").strip() or node.name
+        label = node_label(node)
         protocol, _, route = kind.partition(":")
         profiles.append(
             {
@@ -528,10 +573,8 @@ def used_bytes(db: Session, sub: Subscription) -> int:
     from app.services.client_portal import _traffic_by_protocol_for_clients
 
     clients: dict[int, dict[str, set[str]]] = {}
-    for item in sub.items:
-        config = db.get(VpnConfig, item.config_id)
-        if config is not None:
-            clients.setdefault(config.node_id, {}).setdefault(config.client_name, set()).add(config.vpn_type.value)
+    for _, config, _ in selected_profiles(db, sub):
+        clients.setdefault(config.node_id, {}).setdefault(config.client_name, set()).add(config.vpn_type.value)
     return sum(
         value
         for node_id, names in clients.items()

@@ -165,6 +165,10 @@ cmp -s "$INSTALL/backend/.env" "$TMP/env.orig" && [[ -L "$NG/sites-enabled/panel
   && ok ".env и sites-enabled не тронуты" || bad ".env или sites-enabled изменены"
 [[ -z "$(find "$NG/backups" -maxdepth 1 -name '.apaz-install.*')" ]] && ok "транзакция snippets зафиксирована" \
   || bad "остался каталог отката: $(find "$NG/backups" -maxdepth 1 -name '.apaz-install.*')"
+# Подписки: обновление само добавляет маршрут /sub/ в свой vhost панели и портала.
+[[ -f "$NG/snippets/adminpanelaz-sub.conf" ]] \
+  && [[ "$(grep -lF 'include snippets/adminpanelaz-sub.conf;' "$SA/panel_example_com" "$SA/portal_example_com" | wc -l)" -eq 2 ]] \
+  && ok "маршрут /sub/ в vhost панели и портала" || bad "нет маршрута /sub/: $(ls "$NG/snippets")"
 # Регрессия 2.26.6: без nginx_ensure_privacy_log обновление падало на unknown log format.
 [[ -f "$NG/conf.d/adminpanelaz-privacy-log.conf" && -f "$NG/conf.d/adminpanelaz-server-names-hash.conf" ]] \
   && ok "снипеты privacy-log и server_names_hash созданы до nginx -t" \

@@ -5,6 +5,12 @@ export interface SubscriptionItem {
   kind: string
 }
 
+/** Автоподбор: профили этих видов у клиента с этим именем на всех узлах, включая будущие. */
+export interface SubscriptionAuto {
+  client_name: string
+  kinds: string[]
+}
+
 export interface Subscription {
   id: number
   name: string
@@ -17,6 +23,9 @@ export interface Subscription {
   /** null: не задан публичный адрес или ссылку нечем расшифровать. */
   url: string | null
   items: SubscriptionItem[]
+  auto: SubscriptionAuto | null
+  /** Вручную выбранные и подобранные вместе. */
+  profile_count: number
 }
 
 export interface SubscriptionCandidate {
@@ -40,7 +49,7 @@ export interface SubscriptionSettings {
   check: { state: string; ok: boolean; message: string; base_url: string; checked_at: string; count: number } | null
 }
 
-export type SubscriptionInput = Partial<Pick<Subscription, 'name' | 'enabled' | 'expires_at' | 'items'>>
+export type SubscriptionInput = Partial<Pick<Subscription, 'name' | 'enabled' | 'expires_at' | 'items' | 'auto'>>
 
 export const getSubscriptions = () => apiFetch<Subscription[]>('/subscriptions')
 export const getSubscriptionCandidates = () => apiFetch<SubscriptionCandidate[]>('/subscriptions/candidates')

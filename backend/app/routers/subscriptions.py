@@ -31,11 +31,24 @@ class SubscriptionItemIn(BaseModel):
     kind: str = Field(max_length=40)
 
 
+class SubscriptionAuto(BaseModel):
+    client_name: str = Field(min_length=1, max_length=32)
+    kinds: list[str] = Field(min_length=1, max_length=len(service.ALL_KINDS))
+
+    @field_validator("kinds")
+    @classmethod
+    def _known_kinds(cls, value: list[str]) -> list[str]:
+        if not service.ALL_KINDS.issuperset(value):
+            raise ValueError("Неизвестный вид профиля")
+        return value
+
+
 class SubscriptionPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     enabled: bool | None = None
     expires_at: datetime | None = None
     items: list[SubscriptionItemIn] | None = Field(default=None, max_length=200)
+    auto: SubscriptionAuto | None = None
 
     @field_validator("name")
     @classmethod
@@ -74,8 +87,8 @@ def _audit(db: Session, request: Request, admin: User, action: str, details: str
 
 def _values(payload: SubscriptionPatch) -> dict:
     values = payload.model_dump(exclude_unset=True)
-    # null осмыслен только у срока («бессрочно»), остальные поля при null не меняются
-    return {key: value for key, value in values.items() if value is not None or key == "expires_at"}
+    # null осмыслен у срока («бессрочно») и автоподбора («выключен»), остальные поля при null не меняются
+    return {key: value for key, value in values.items() if value is not None or key in ("expires_at", "auto")}
 
 
 @settings_router.get("")
