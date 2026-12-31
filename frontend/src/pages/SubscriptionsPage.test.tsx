@@ -28,7 +28,7 @@ vi.mock('@/context/FeatureModulesContext', () => ({ useFeatureModules: () => ({ 
 
 const SUB: Subscription = {
   id: 1,
-  name: 'Андрей — Fold',
+  name: 'Мой Fold',
   enabled: true,
   state: 'active',
   expires_at: null,
@@ -54,8 +54,8 @@ beforeEach(() => {
   URL.revokeObjectURL = vi.fn()
   api.getSubscriptions.mockResolvedValue([SUB])
   api.getSubscriptionCandidates.mockResolvedValue([
-    { config_id: 10, node: 'DE1', client_name: 'andrey', kinds: [{ kind: 'amneziawg3:antizapret', label: 'AWG 3.1 AZ' }] },
-    { config_id: 20, node: 'LV1', client_name: 'andrey', kinds: [{ kind: 'openvpn:vpn', label: 'OpenVPN VPN' }] },
+    { config_id: 10, node: 'DE1', client_name: 'ivan', kinds: [{ kind: 'amneziawg3:antizapret', label: 'AWG 3.1 AZ' }] },
+    { config_id: 20, node: 'LV1', client_name: 'ivan', kinds: [{ kind: 'openvpn:vpn', label: 'OpenVPN VPN' }] },
   ])
   api.getSubscriptionPreview.mockResolvedValue({ profiles: [], unavailable: 1 })
   api.getSubscriptionQr.mockResolvedValue(new Blob())
@@ -75,7 +75,7 @@ describe('SubscriptionsPage', () => {
     const dialog = await screen.findByRole('dialog')
     expect((within(dialog).getByRole('button', { name: 'Создать' }) as HTMLButtonElement).disabled).toBe(true)
     fireEvent.change(within(dialog).getByLabelText('Название'), { target: { value: 'ПК' } })
-    fireEvent.click(await within(dialog).findByRole('button', { name: /andrey/ }))
+    fireEvent.click(await within(dialog).findByRole('button', { name: /ivan/ }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'OpenVPN VPN' }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Создать' }))
     await waitFor(() =>
@@ -91,7 +91,7 @@ describe('SubscriptionsPage', () => {
   })
 
   it('включает автоподбор по уже выбранному и возвращает выбор при выключении', async () => {
-    api.updateSubscription.mockResolvedValue({ ...SUB, auto: { client_name: 'andrey', kinds: ['amneziawg3:antizapret'] } })
+    api.updateSubscription.mockResolvedValue({ ...SUB, auto: { client_name: 'ivan', kinds: ['amneziawg3:antizapret'] } })
     page(<SubscriptionsPage />)
     fireEvent.click(await screen.findByRole('button', { name: /Изменить/ }))
     const dialog = await screen.findByRole('dialog')
@@ -105,9 +105,9 @@ describe('SubscriptionsPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Сохранить' }))
     await waitFor(() =>
       expect(api.updateSubscription).toHaveBeenCalledWith(1, {
-        name: 'Андрей — Fold',
+        name: 'Мой Fold',
         items: [],
-        auto: { client_name: 'andrey', kinds: ['amneziawg3:antizapret'] },
+        auto: { client_name: 'ivan', kinds: ['amneziawg3:antizapret'] },
         expires_at: null,
       }),
     )

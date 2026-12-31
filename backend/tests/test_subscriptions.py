@@ -110,7 +110,7 @@ ITEMS = [{"config_id": 10, "kind": "amneziawg3:antizapret"}, {"config_id": 20, "
 
 
 def _create(world, **extra) -> dict:
-    response = world.http.post("/api/subscriptions", json={"name": "Андрей — Fold", "items": ITEMS, **extra})
+    response = world.http.post("/api/subscriptions", json={"name": "Мой Fold", "items": ITEMS, **extra})
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -124,7 +124,7 @@ def test_manifest_has_own_relay_ports_for_every_node(world):
     response = world.http.get(_path(_create(world)))
     assert response.status_code == 200
     data = response.json()
-    assert (data["format"], data["version"], data["title"]) == ("az-subscription", 1, "Андрей — Fold")
+    assert (data["format"], data["version"], data["title"]) == ("az-subscription", 1, "Мой Fold")
     first, second = data["profiles"]
     assert (first["id"], first["name"], first["country"], first["route"]) == ("10-amneziawg3-antizapret", "DE1 AWG 3.1 AZ", "DE", "split")
     # AWG 3: любой клиентский порт 519xx реле принимает на базе + 6; напрямую порт остаётся своим

@@ -136,7 +136,7 @@ function EditDialog({
             id="subscription-name"
             value={name}
             maxLength={80}
-            placeholder="Андрей — Fold"
+            placeholder="Мой Fold"
             onChange={(event) => setName(event.target.value)}
           />
         </div>
