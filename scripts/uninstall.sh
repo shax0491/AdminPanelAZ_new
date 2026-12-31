@@ -257,6 +257,11 @@ remove_nginx_site_if_present() {
 
   local key domain before removed=false
   NGINX_CHANGED=false
+  if [[ -d "$nginx_dir" ]]; then
+    before="$(nginx_site_files_state "$nginx_dir")"
+    nginx_remove_sub_route
+    [[ "$(nginx_site_files_state "$nginx_dir")" == "$before" ]] || NGINX_CHANGED=true
+  fi
   # Свой сайт на домене или подпуть, встроенный в чужой: ссылка на удалённый snippet не даст nginx подняться.
   for key in DOMAIN PORTAL_DOMAIN; do
     [[ -d "$nginx_dir" ]] || continue
@@ -320,7 +325,7 @@ remove_nginx_site_if_present() {
   # не include, а использование: privacy-лог — по имени log_format/map.
   local privacy_snippet="${nginx_dir}/conf.d/adminpanelaz-privacy-log.conf"
   local hash_snippet="${nginx_dir}/conf.d/adminpanelaz-server-names-hash.conf"
-  mapfile -t users < <(nginx_conf_users "$nginx_dir" 'adminpanelaz_privacy|adminpanelaz_log_uri' "$privacy_snippet")
+  mapfile -t users < <(nginx_conf_users "$nginx_dir" 'adminpanelaz_privacy|adminpanelaz_log_uri|adminpanelaz_sub' "$privacy_snippet")
   remove_nginx_shared_file_unless_used "$privacy_snippet" "snippet privacy access log" "${users[@]}"
   # server_names_hash — только наш drop-in: удаляем, если файл не правили, то есть совпадает с шаблоном.
   if [[ -f "$hash_snippet" ]] \

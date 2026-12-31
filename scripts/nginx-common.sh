@@ -799,6 +799,66 @@ nginx_ensure_cloudflare_realip_snippet() {
   nginx_log "Snippet Cloudflare realip: ${dest}"
 }
 
+# Маршрут подписок /sub/. Зона limit_req и маска токена лежат в adminpanelaz-privacy-log.conf.
+nginx_ensure_sub_snippet() {
+  local backend_port="$1" src dest realip="" content
+  src="${NGINX_TEMPLATE_DIR}/adminpanelaz-sub.conf.template"
+  dest="$(nginx_snippets_dir)/adminpanelaz-sub.conf"
+  [[ -f "$src" ]] || nginx_die "Нет шаблона маршрута подписок: ${src}"
+  mkdir -p "$(nginx_snippets_dir)" "$(nginx_backups_dir)"
+  if nginx_cloudflare_proxy_enabled; then
+    realip="    include snippets/cloudflare-realip.conf;"
+  fi
+  content="$(sed -e "s|__REALIP_INCLUDE__|${realip}|" -e "s|__BACKEND_PORT__|${backend_port}|g" "$src")"
+  if [[ -f "$dest" && "$content" == "$(cat "$dest")" ]]; then
+    return 0
+  fi
+  nginx_install_txn_remember_contents "$dest"
+  printf '%s\n' "$content" >"$dest"
+  nginx_log "Snippet подписок: ${dest}"
+}
+
+# Одна строка include в уже работающем сайте: свои правки, пароль и чужие блоки не трогаются.
+nginx_setup_sub_route() {
+  local domain="$1" backend_port target integrated=0
+  backend_port="$(nginx_env_get BACKEND_PORT)"
+  backend_port="${backend_port:-8000}"
+  nginx_validate_port "$backend_port" BACKEND_PORT
+  nginx_ensure_privacy_log
+  nginx_ensure_cloudflare_realip_snippet
+  nginx_ensure_sub_snippet "$backend_port"
+  while IFS= read -r target; do
+    [[ -n "$target" && -f "$target" ]] || continue
+    _nginx_integrate_subpath_into_vhost_file "$target" "snippets/adminpanelaz-sub.conf" "$domain" && integrated=1
+  done < <(nginx_list_vhosts_for_domain "$domain")
+  if [[ "$integrated" -eq 0 ]]; then
+    nginx_rollback_privacy_log
+    nginx_install_txn_abort "Не найден сайт nginx с HTTPS для ${domain}"
+  fi
+  if ! nginx -t; then
+    nginx_rollback_privacy_log
+    nginx_install_txn_abort "nginx -t не прошёл (возможно, в сайте ${domain} уже есть свой location /sub/)"
+  fi
+  nginx_cleanup_privacy_log_bak
+  nginx_install_txn_commit
+  systemctl reload nginx || nginx_die "Не удалось перезагрузить nginx"
+}
+
+nginx_remove_sub_route() {
+  local target snippet
+  snippet="$(nginx_snippets_dir)/adminpanelaz-sub.conf"
+  while IFS= read -r target; do
+    [[ -n "$target" && -f "$target" ]] || continue
+    nginx_install_txn_remember_contents "$target"
+    sed -i --follow-symlinks '\|include snippets/adminpanelaz-sub\.conf;|d' "$target"
+    nginx_log "Маршрут /sub/ убран из ${target}"
+  done < <(grep -RslF "include snippets/adminpanelaz-sub.conf;" "$(nginx_sites_enabled_dir)" "$(nginx_sites_available_dir)" 2>/dev/null || true)
+  if [[ -f "$snippet" ]]; then
+    nginx_install_txn_remember "$snippet"
+    rm -f "$snippet"
+  fi
+}
+
 nginx_ensure_cloudflare_origin_allow_snippet() {
   local src dest dir bak_dir
   src="${NGINX_TEMPLATE_DIR}/cloudflare-origin-allow.conf"
@@ -1038,6 +1098,8 @@ EOF
 nginx_portal_location_blocks() {
   local backend_port="$1"
   cat <<EOF
+    include snippets/adminpanelaz-sub.conf;
+
     location = /p {
 $(nginx_realip_include_line)
         proxy_pass http://127.0.0.1:${backend_port};
@@ -1119,6 +1181,7 @@ EOF
 nginx_panel_location_blocks() {
   local access_path="$1"
   local backend_port="$2"
+  printf '    include snippets/adminpanelaz-sub.conf;\n\n'
   if [[ -z "$access_path" ]]; then
     nginx_root_panel_location_blocks "$backend_port"
   else
@@ -1249,6 +1312,8 @@ nginx_install_subpath_snippet() {
   nginx_ensure_cloudflare_realip_snippet
   nginx_ensure_cloudflare_origin_snippets
   mkdir -p "$(nginx_snippets_dir)" "$(nginx_backups_dir)"
+  # /sub/ в чужой сайт добавляет nginx-setup-sub.sh; здесь только обновляем порт и текст
+  [[ ! -f "$(nginx_snippets_dir)/adminpanelaz-sub.conf" ]] || nginx_ensure_sub_snippet "$backend_port"
   content="$(nginx_render_subpath_template "$access_path" "$backend_port")"
   nginx_install_txn_remember_contents "$snippet_path"
   printf '%s\n' "$content" >"$snippet_path"
@@ -1458,6 +1523,7 @@ nginx_render_template() {
   local https_redirect_suffix access_path panel_blocks rendered
   nginx_check_render_inputs "$domain" "$ssl_cert" "$ssl_key" || return 1
   nginx_ensure_cloudflare_realip_snippet
+  nginx_ensure_sub_snippet "$backend_port"
   nginx_ensure_cloudflare_origin_snippets
   https_redirect_suffix="$(nginx_https_redirect_suffix "$https_port")"
   access_path="$(nginx_normalize_access_path "${ACCESS_PATH:-}")"
@@ -2450,6 +2516,7 @@ nginx_render_portal_template() {
   template="$NGINX_TEMPLATE_DIR/adminpanelaz-portal.conf.template"
   nginx_check_render_inputs "$portal_domain" "$ssl_cert" "$ssl_key" || return 1
   nginx_ensure_cloudflare_realip_snippet
+  nginx_ensure_sub_snippet "$backend_port"
   nginx_ensure_cloudflare_origin_snippets
   https_redirect_suffix="$(nginx_https_redirect_suffix "$https_port")"
   portal_blocks="$(nginx_portal_location_blocks "$backend_port")"

@@ -84,10 +84,10 @@ nginx_install_txn_commit
 check "include и snippet убраны" '! grep -qF "$INCLUDE" "$SITE" && [[ ! -e "$SNIPPET" ]]'
 
 echo "[test] новые установки получают маршрут сразу"
-check "панель на корне" 'nginx_panel_location_blocks "" 8000 | grep -qF "$INCLUDE"'
-check "панель в подпути" 'nginx_panel_location_blocks /panel 8000 | grep -qF "$INCLUDE"'
-check "портал" 'nginx_portal_location_blocks 8000 | grep -qF "$INCLUDE"'
-check "snippet для чужого сайта не дублирует маршрут" '! nginx_render_subpath_template /panel 8000 | grep -qF "$INCLUDE"'
+check "панель на корне" '[[ "$(nginx_panel_location_blocks "" 8000)" == *"$INCLUDE"* ]]'
+check "панель в подпути" '[[ "$(nginx_panel_location_blocks /panel 8000)" == *"$INCLUDE"* ]]'
+check "портал" '[[ "$(nginx_portal_location_blocks 8000)" == *"$INCLUDE"* ]]'
+check "snippet для чужого сайта не дублирует маршрут" '[[ "$(nginx_render_subpath_template /panel 8000)" != *"$INCLUDE"* ]]'
 
 echo "Passed: $pass  Failed: $fail"
 [[ "$fail" -eq 0 ]]
