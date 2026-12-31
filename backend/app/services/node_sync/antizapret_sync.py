@@ -188,7 +188,7 @@ def enqueue_ha_routing_apply_replicas(
     for replica_node in replica_nodes:
         task = background_task_service.enqueue_background_task(
             "routing_apply_replica",
-            # recreate_profiles=False: client.sh 7 on a replica would rebuild
+            # recreate_profiles=False: client.sh 4 on a replica would rebuild
             # .ovpn from replica-local PKI and break byte-parity with primary;
             # routing changes do not affect profile contents.
             background_task_service.make_routing_apply_for_node_callable(

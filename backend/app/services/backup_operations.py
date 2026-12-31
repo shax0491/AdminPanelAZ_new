@@ -347,7 +347,7 @@ def _create_backup_with_optional_telegram(
         except Exception as exc:  # noqa: BLE001 — без отправки в Telegram сбой оверлея AntiZapret не валит бэкап
             if send_to_telegram:
                 raise
-            logger.warning("AntiZapret backup (client.sh 8) failed: %s", exc)
+            logger.warning("AntiZapret backup (client.sh 5) failed: %s", exc)
             warnings.append(layer_failure("бэкап AntiZapret", exc))
 
     return {**result, "warnings": warnings}

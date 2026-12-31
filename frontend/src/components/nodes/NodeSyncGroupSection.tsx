@@ -291,7 +291,7 @@ function SyncGroupActions({
         size="sm"
         disabled={syncBusy}
         onClick={onDomain}
-        title="Только shared domain → setup + doall + client.sh 7"
+        title="Только shared domain → setup + doall + client.sh 4"
       >
         <Globe size={14} />
         Домен
@@ -816,7 +816,7 @@ export default function NodeSyncGroupSection({
         return
       }
       setActionLoading(group.id)
-      setSetupStage(`Применение домена ${formatHaSharedDomains(group)} на узлах (doall.sh + client.sh 7 + OpenVPN)…`)
+      setSetupStage(`Применение домена ${formatHaSharedDomains(group)} на узлах (doall.sh + client.sh 4 + OpenVPN)…`)
       try {
         const accepted = await applyNodeSyncGroupSharedDomain(group.id)
         const task = await pollToCompletion(accepted.task_id)

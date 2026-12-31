@@ -25,7 +25,7 @@ HA sync-group replication: primary → replicas for clients, policies, configs, 
 - Never hold a DB transaction across a replica network call — commit before each iteration.
 - Never trust a loaded `group.sync_status`; claim with `try_claim_pending` (atomic UPDATE + commit), check with `group_is_pending` fresh query. Never leave a group `pending`: wrap work in `fail_group_on_error`; `recover_stuck_pending_groups` is the safety net.
 - Never invoke Push full from incremental auto-heal; heal paths are per-domain.
-- Never rebuild `.ovpn` on replicas with `client.sh 7` — copy profiles from primary, pass `recreate_profiles=False` for replica applies.
+- Never rebuild `.ovpn` on replicas with `client.sh 4` — copy profiles from primary, pass `recreate_profiles=False` for replica applies.
 - Distinguish drift from error: `ReplicaRuntimeError` = copied but runtime not applied (a `drift`, not an `error`).
 - New per-node files must join `CONFIG_FINGERPRINT_EXCLUDE` or Verify flaps.
 - Never mutate replicas outside `replicate_to_replicas`/`finalize_replicate_outcome` (leaves `sync_status` stale).

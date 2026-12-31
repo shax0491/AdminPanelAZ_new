@@ -35,7 +35,7 @@ def enqueue_doall_and_replicate(
     run_replicate: bool = True,
     queued_message: str | None = None,
 ) -> BackgroundTask:
-    """After files are already written on primary: doall (no client.sh 7) then HA replicate."""
+    """After files are already written on primary: doall (no client.sh 4) then HA replicate."""
     captured_keys = list(file_keys)
     captured_overrides = dict(content_overrides) if content_overrides else None
     captured_doall = bool(run_doall)
@@ -73,7 +73,7 @@ def enqueue_doall_and_replicate(
             if captured_doall:
                 if progress_updater:
                     progress_updater(15, f"{node.name}: doall.sh…")
-                # Explicit False: edit/settings save must not drag in client.sh 7.
+                # Explicit False: edit/settings save must not drag in client.sh 4.
                 result = background_task_service.task_run_doall(
                     adapter,
                     progress_updater,
@@ -149,7 +149,7 @@ def enqueue_recreate_profiles(
             if node is None:
                 raise RuntimeError(f"Узел {captured_node_id} не найден")
             if progress_updater:
-                progress_updater(20, f"{node.name}: client.sh 7…")
+                progress_updater(20, f"{node.name}: client.sh 4…")
             adapter = get_adapter_for_node(node)
             with apply_slot(node_key=apply_key_for_adapter(adapter)):
                 result = recreate_openvpn_profiles(

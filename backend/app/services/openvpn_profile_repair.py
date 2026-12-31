@@ -29,7 +29,7 @@ def recreate_openvpn_profiles(
     adapter,
     hosts: list[str] | None = None,
 ) -> RecreateResult:
-    """Run client.sh 7 only — never re-issue certificates.
+    """Run client.sh 4 only — never re-issue certificates.
 
     When ``hosts`` is non-empty, patch on-disk ``.ovpn`` remotes after a
     successful recreate (stage 06a). Patch failures are recorded in
@@ -70,7 +70,7 @@ def finalize_openvpn_profiles_after_add(
     client_names: list[str],
     hosts: list[str] | None = None,
 ) -> RecreateResult:
-    """After client.sh 1: patch remotes if needed and validate — never client.sh 7.
+    """After client.sh 1: patch remotes if needed and validate — never client.sh 4.
 
     ``client.sh 1`` already writes the new client's ``.ovpn`` files. A full
     recreate would rebuild every client (and WG/AWG) for no gain on create/renew.

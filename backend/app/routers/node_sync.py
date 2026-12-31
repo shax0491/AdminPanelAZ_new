@@ -572,7 +572,7 @@ def apply_shared_domain_endpoint(
     db: Session = Depends(get_db),
     request: Request = None,
 ):
-    """Write shared_domain → OPENVPN_HOST/WIREGUARD_HOST on all members, then doall.sh + client.sh 7."""
+    """Write shared_domain → OPENVPN_HOST/WIREGUARD_HOST on all members, then doall.sh + client.sh 4."""
     _require_nodes_module(db)
     group = db.get(NodeSyncGroup, group_id)
     if not group:
@@ -620,7 +620,7 @@ def apply_shared_domain_endpoint(
         task_type="node_sync_shared_domain",
         task_callable_factory=make_shared_domain_callable,
         queued_message="Применение shared domain поставлено в очередь",
-        accepted_message="Применение shared domain запущено в фоне (setup + doall.sh + client.sh 7)",
+        accepted_message="Применение shared domain запущено в фоне (setup + doall.sh + client.sh 4)",
     )
     _log_group_action(
         db,

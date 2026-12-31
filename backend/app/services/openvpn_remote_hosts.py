@@ -166,7 +166,7 @@ def align_remote_hosts_to_domain(domain: str) -> list[str]:
     """Replace remotes with ``domain`` only — HA «Домен» must drop foreign hosts.
 
     Polluted lists (proxy remotes from another HA) used to stay after the new
-    domain as 2nd/3rd entries; client.sh 7 then wrote all of them into .ovpn.
+    domain as 2nd/3rd entries; client.sh 4 then wrote all of them into .ovpn.
     Proxy / multi-remote for this node is set again via «Адреса подключения».
     """
     host = (domain or "").strip()

@@ -56,7 +56,7 @@ BACKUP_AGENT_TIMEOUT_MARGIN_SECONDS = 120.0
 
 
 def backup_timeout_seconds() -> int:
-    """Budget of one agent-side subprocess step: ``client.sh 8``, ``client.sh 7``, ``doall.sh``."""
+    """Budget of one agent-side subprocess step: ``client.sh 5``, ``client.sh 4``, ``doall.sh``."""
     return BACKUP_STEP_TIMEOUT_SECONDS
 
 
@@ -129,7 +129,7 @@ class AntizapretBackupService:
         }
 
     def restore_backup_for_ha_replica(self, archive_path: str | Path) -> dict[str, str]:
-        """HA Push full: wipe VPN/crypto on replica, restore from primary archive, skip client.sh 7."""
+        """HA Push full: wipe VPN/crypto on replica, restore from primary archive, skip client.sh 4."""
         archive = Path(archive_path).resolve()
         self._verify_archive(str(archive))
 
@@ -247,7 +247,7 @@ class AntizapretBackupService:
 
         A reused replica may keep provider include files from an older panel; Verify counts
         them as drift, so drop ``AP-*-include-ips.txt`` files the primary does not have.
-        ``client.sh 8`` archives only ``config/*.txt``, so ``banned_clients`` never arrives here:
+        ``client.sh 5`` archives only ``config/*.txt``, so ``banned_clients`` never arrives here:
         the replica's own copy is stale and goes away, and Push full rebuilds the list from the
         access policies (``AccessPolicyService.restore_openvpn_bans``).
         """

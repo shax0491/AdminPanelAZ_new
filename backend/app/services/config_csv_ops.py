@@ -569,7 +569,7 @@ def _recreate_ovpn_profiles_after_import(
     node_id: int,
     progress_updater: Callable[[int, str, str | None], None] | None = None,
 ) -> list[str]:
-    """Patch remotes on new OpenVPN profiles after import — never client.sh 7.
+    """Patch remotes on new OpenVPN profiles after import — never client.sh 4.
 
     Each row already ran ``client.sh 1``. HA crypto sync copies to replicas separately.
     """

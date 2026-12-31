@@ -246,7 +246,7 @@ function buildRestoredSection(items: HaPushFullPayload['restored']): HaSyncResul
   return {
     title: 'Копия состояния AntiZapret',
     description:
-      `VPN/crypto на реплике заменены содержимым с primary (wipe-and-replace): PKI OpenVPN, ключи ${protocolLabel('wireguard')} и профили клиентов. Каталог config/ по-прежнему merge; без client.sh 7 на реплике.`,
+      `VPN/crypto на реплике заменены содержимым с primary (wipe-and-replace): PKI OpenVPN, ключи ${protocolLabel('wireguard')} и профили клиентов. Каталог config/ по-прежнему merge; без client.sh 4 на реплике.`,
     items: items.map((item) => ({
       nodeName: nodeLabel(item),
       text: 'VPN/crypto на реплике совпадает с основным узлом',
@@ -317,7 +317,7 @@ function buildDomainSection(
     items: items.map((item) => ({
       nodeName: nodeLabel(item),
       text: domain ? `В setup записан домен ${domain}` : 'Домен записан в setup',
-      explanation: 'Далее на узле выполняются doall.sh и client.sh 7 — применяют домен к конфигам и профилям.',
+      explanation: 'Далее на узле выполняются doall.sh и client.sh 4 — применяют домен к конфигам и профилям.',
       status: 'success' as const,
       details: domain
         ? [
@@ -360,7 +360,7 @@ function buildOverviewDescription(
   } else if (mode === 'domain') {
     parts.push(
       domain
-        ? `Домен ${domain} применён на всех узлах группы (setup → doall.sh → client.sh 7).`
+        ? `Домен ${domain} применён на всех узлах группы (setup → doall.sh → client.sh 4).`
         : 'Домен применён на всех узлах группы.',
     )
   } else if (mode === 'push') {

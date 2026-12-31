@@ -3,7 +3,7 @@
 The overlay (``/opt/antizapret-awg``) bakes the split-tunnel route list into a
 client profile only when the client is created (``client-awg.sh add``), and its
 ``regen-all`` deliberately keeps keys, client IP and peers untouched.  Neither
-``doall.sh ips`` nor ``client.sh 7`` looks at the overlay, so existing AWG 2.0
+``doall.sh ips`` nor ``client.sh 4`` looks at the overlay, so existing AWG 2.0
 profiles keep the CIDR list from their creation day.
 
 This module rewrites just the ``AllowedIPs`` line from ``/etc/wireguard/ips``

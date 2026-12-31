@@ -1410,7 +1410,7 @@ class AntiZapretService:
                         warnings.append(f"awg-quick@{iface} не перезапустился: {error}")
 
         warnings.append(
-            "Пересоберите профили клиентов («Пересоздать профили» / client.sh 7): в старых "
+            "Пересоберите профили клиентов («Пересоздать профили» / client.sh 4): в старых "
             ".ovpn и .conf остались прежние адреса, без пересборки они не подключатся"
         )
         warnings.append(

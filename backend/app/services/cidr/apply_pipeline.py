@@ -132,7 +132,7 @@ def apply_routing_changes(
     same node raises 409 before its first step starts.
 
     Result keys, present only for the steps that ran: ``sync`` (adapter payload),
-    ``doall_output`` (doall text), ``profiles`` (client.sh 7 text),
+    ``doall_output`` (doall text), ``profiles`` (client.sh 4 text),
     ``openvpn_multihome`` (adapter payload), ``config_queue`` (flag echoed for the
     task report; the queue itself is owned by ``config_apply_queue``).
 

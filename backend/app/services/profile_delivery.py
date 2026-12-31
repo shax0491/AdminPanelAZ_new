@@ -200,7 +200,7 @@ def patch_openvpn_profiles_on_node(
     *,
     client_names: list[str] | None = None,
 ) -> dict:
-    """Rewrite remote lines in on-disk .ovpn files (after add or client.sh 7).
+    """Rewrite remote lines in on-disk .ovpn files (after add or client.sh 4).
 
     Empty ``hosts`` is a no-op. When ``client_names`` is set, only those clients are patched.
     Failures on individual files are collected in ``warnings``; they never undo a completed

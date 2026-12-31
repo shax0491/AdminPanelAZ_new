@@ -4,11 +4,11 @@ Writes ``OPENVPN_HOST`` from ``shared_domain`` and ``WIREGUARD_HOST`` from
 ``shared_domain_wireguard`` (falling back to ``shared_domain`` when empty) to
 ``/root/antizapret/setup`` on the primary and all replicas, replaces each node's OpenVPN remotes list with ``[shared_domain]`` (drops
 foreign hosts left by a bad proxy remotes save), then runs ``doall.sh``
-(apply_config_changes) and ``client.sh 7`` (recreate_profiles) on each node so
+(apply_config_changes) and ``client.sh 4`` (recreate_profiles) on each node so
 the new host lands alone in regenerated client profiles.
 
 On replicas the locally regenerated ``.ovpn`` files are then replaced with a
-byte-copy from the primary: ``client.sh 7`` rebuilds profiles from the
+byte-copy from the primary: ``client.sh 4`` rebuilds profiles from the
 *replica-local* PKI, which breaks byte-parity with the primary (and produces
 broken profiles if the replica PKI drifted). The primary is processed first,
 so its profiles already contain the new shared domain when they are copied.
@@ -83,7 +83,7 @@ def _shared_domain_success_message(result: dict[str, Any]) -> str:
     parts = [domain_part]
     if nodes:
         parts.append(f"узлы: {', '.join(nodes)}")
-    parts.append("выполнены doall.sh и client.sh 7")
+    parts.append("выполнены doall.sh и client.sh 4")
     if restarted:
         parts.append(f"OpenVPN перезапущен на: {', '.join(restarted)}")
     return ". ".join(parts) + "."
@@ -104,9 +104,9 @@ def apply_shared_domain_to_members(
     apply_replicas: bool = True,
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Write shared domain hosts to setup on all members, then doall.sh + client.sh 7.
+    """Write shared domain hosts to setup on all members, then doall.sh + client.sh 4.
 
-    ``apply_replicas=False`` skips the heavy apply (doall / client.sh 7 / .ovpn copy /
+    ``apply_replicas=False`` skips the heavy apply (doall / client.sh 4 / .ovpn copy /
     restart) on replicas — used by the one-shot Setup, where ``push_full`` redoes that
     work right after. Errors on one node are recorded but never abort the rest (partial
     failure is reflected via ``success=False`` and the ``errors`` list).
@@ -218,7 +218,7 @@ def _apply_shared_domain_to_members_locked(
             if not apply_replicas and not is_primary:
                 continue
             percent = 45 + int((index / total) * 50)
-            progress(percent, f"{info['name']}: doall.sh + client.sh 7…")
+            progress(percent, f"{info['name']}: doall.sh + client.sh 4…")
             try:
                 adapter = get_adapter_for_node(node)
                 with apply_slot(node_key=apply_key_for_adapter(adapter)):

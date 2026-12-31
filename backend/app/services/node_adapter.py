@@ -2212,7 +2212,7 @@ class RemoteNodeAdapter(NodeAdapter):
         ha_replica: bool = False,
     ) -> dict[str, str]:
         params = {"ha_replica": "true"} if ha_replica else None
-        # A plain restore runs client.sh 7 and then doall.sh on the agent: both budgets fit inside.
+        # A plain restore runs client.sh 4 and then doall.sh on the agent: both budgets fit inside.
         timeout = backup_agent_timeout_seconds(steps=1 if ha_replica else 2)
         if isinstance(archive, bytes):
             data = self._request(
