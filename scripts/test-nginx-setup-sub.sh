@@ -62,9 +62,12 @@ check "nginx не перезагружался" '[[ ! -e "$TMP/systemctl.log" ]]
 rm "$TMP/fail"
 
 echo "[test] установка в работающий сайт"
+OLD_COPY="$NGINX_SITES_AVAILABLE_DIR/panel.bak-20260101-000000"
+cp "$SITE" "$OLD_COPY"
 (nginx_setup_sub_route panel.example.com) >"$TMP/out" 2>&1
 check "include один" '[[ "$(grep -cF "$INCLUDE" "$SITE")" -eq 1 ]]'
 check "include в блоке HTTPS" '[[ "$(grep -nF "$INCLUDE" "$SITE" | cut -d: -f1)" -gt "$(grep -n "listen 443" "$SITE" | cut -d: -f1)" ]]'
+check "старая копия сайта не тронута" '[[ "$(cat "$OLD_COPY")" == "$ORIG" ]]'
 check "остальной сайт прежний" '[[ "$(grep -vF "$INCLUDE" "$SITE" | sed "/^$/d")" == "$ORIG" ]]'
 check "порт из .env, без плейсхолдеров" 'grep -qF "127.0.0.1:8123" "$SNIPPET" && ! grep -q "__" "$SNIPPET"'
 check "без пароля, с лимитом и без журналов" 'grep -q "auth_basic off;" "$SNIPPET" && grep -q "limit_req zone=adminpanelaz_sub" "$SNIPPET" && grep -q "access_log off;" "$SNIPPET" && grep -q "error_log /dev/null" "$SNIPPET"'

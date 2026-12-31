@@ -1212,7 +1212,8 @@ nginx_list_vhosts_for_domain() {
   [[ -n "$domain" ]] || return 0
   {
     nginx_grep_vhosts_for_domain "$domain" "$(nginx_sites_enabled_dir)"
-    nginx_grep_vhosts_for_domain "$domain" "$(nginx_sites_available_dir)"
+    # Старые копии сайта (site.bak-20260101) nginx не читает: править их незачем.
+    nginx_grep_vhosts_for_domain "$domain" "$(nginx_sites_available_dir)" | awk '!/\.bak([.-]|$)/'
   } | awk '!seen[$0]++'
 }
 
