@@ -6,7 +6,7 @@ import logging
 import re
 
 _TOKEN_PATH_RE = re.compile(
-    r"((?:/p(?:/u)?/|/api/public/(?:qr-download|portal)/|/api/telegram/webhook/))([^/?\s\"']+)"
+    r"((?:/p(?:/u)?/|/sub/|/api/public/(?:qr-download|portal)/|/api/telegram/webhook/))([^/?\s\"']+)"
 )
 _SENSITIVE_QUERY_RE = re.compile(
     r"(?i)([?&](?:ticket|code|state|hash|token|key|secret|tgwebappdata)=)([^&\s\"']*)"

@@ -12,7 +12,7 @@ from app.services.openvpn_pki import batched_profile_files
 from app.services.profile_files import extract_client_from_profile_filename, profile_files_batch_key
 from app.services.openvpn_remote_hosts import HostsList, apply_openvpn_remote_hosts, hosts_for_client, ovpn_ipv4_only, parse_hosts_json, plain_hosts, split_alt
 from app.services.vpn_profile_visibility import protocol_key_from_file
-from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host
+from app.services.wireguard_endpoint import apply_first_remote_endpoint, apply_wireguard_endpoint_host, relay_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +279,29 @@ def read_profile_file_for_delivery(
     ``wireguard_host`` lets a caller serving several files resolve WIREGUARD_HOST once for the
     whole delivery instead of asking the node again for every file.
     """
+    return read_profile_with_spares(adapter, path, hosts, wireguard_host=wireguard_host)[0]
+
+
+def wireguard_spares(raw: str, hosts: list[str]) -> list[str]:
+    """Остальные адреса узла для WG/AWG как «host:port»: первый уже стоит в Endpoint, порт реле считается от порта узла."""
+    native = re.search(r"(?mi)^[ \t]*Endpoint[ \t]*=[ \t]*\S+:(\d+)", raw)
+    if native is None:
+        return []
+    out = []
+    for item in hosts[1:]:
+        host, port = relay_endpoint(item, native[1])
+        out.append(f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+    return list(dict.fromkeys(out))
+
+
+def read_profile_with_spares(
+    adapter,
+    path: str,
+    hosts: list[str],
+    *,
+    wireguard_host: str | None = None,
+) -> tuple[str, list[str]]:
+    """Профиль как при скачивании и его запасные адреса; у OpenVPN они уже в самом файле строками remote."""
     if path.startswith(AWG3_VIRTUAL_PREFIX):
         client = path[len(AWG3_VIRTUAL_PREFIX):]
     else:
@@ -290,14 +313,14 @@ def read_profile_file_for_delivery(
         cfg = adapter.awg3_client_config(path[len(AWG3_VIRTUAL_PREFIX):])
         if _node_ipv6_off(adapter):
             cfg = wg_ipv4_only(cfg)
-        return apply_first_remote_endpoint(cfg, hosts[0]) if hosts else cfg
+        return (apply_first_remote_endpoint(cfg, hosts[0]), wireguard_spares(cfg, hosts)) if hosts else (cfg, [])
     raw = adapter.read_profile_file(path)
     name = PurePosixPath(path.replace("\\", "/")).name
     if name.lower().endswith(".ovpn"):
         out = apply_openvpn_remote_hosts(raw, hosts)
         if _node_ipv6_off(adapter):
-            return ovpn_ipv4_only(out, filters=False)
-        return ovpn_ipv4_only(out) if _client_is_ipv4_only(adapter, client) else out
+            return ovpn_ipv4_only(out, filters=False), []
+        return (ovpn_ipv4_only(out) if _client_is_ipv4_only(adapter, client) else out), []
     proto = protocol_key_from_file(protocol="", path=path)
     if proto in _WIREGUARD_PROTOCOLS or name.lower().endswith(".conf"):
         if _node_ipv6_off(adapter):
@@ -307,10 +330,10 @@ def read_profile_file_for_delivery(
         # Port stays from the profile (stock AWG ports or az-awg2 random UDP from services.env).
         # Первая строка адресов подключения узла (РУ-реле host:порт или прямой адрес) — Endpoint всех WG/AWG; порт реле считается по порту узла
         if hosts:
-            return apply_first_remote_endpoint(raw, hosts[0])
+            return apply_first_remote_endpoint(raw, hosts[0]), wireguard_spares(raw, hosts)
         host = wireguard_host if wireguard_host is not None else wireguard_host_from_adapter(adapter)
-        return apply_wireguard_endpoint_host(raw, host)
-    return raw
+        return apply_wireguard_endpoint_host(raw, host), []
+    return raw, []
 
 
 def read_profile_files_for_delivery(adapter, paths: list[str], hosts: list[str]) -> list[str]:

@@ -18,7 +18,7 @@ settings = get_settings()
 
 # Portal pages and its assets/API live at the domain root regardless of ACCESS_PATH.
 _ROOT_NOINDEX_EXACT = frozenset({"/p", "/assets", "/robots.txt"})
-_ROOT_NOINDEX_PREFIXES = ("/p/", "/assets/", "/api/public/")
+_ROOT_NOINDEX_PREFIXES = ("/p/", "/sub/", "/assets/", "/api/public/")
 # Panel paths in canonical form; matched after ACCESS_PATH is stripped.
 _PANEL_NOINDEX_PREFIXES = (
     "/login",

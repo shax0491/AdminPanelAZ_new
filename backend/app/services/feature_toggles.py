@@ -49,6 +49,8 @@ MTPROXYL_INSTALL_CMD = (
     "&& sudo bash /tmp/mtproxyl-install.sh"
 )
 
+SUB_ROUTE_INSTALL_CMD = f"sudo bash {(Path(__file__).resolve().parents[3] / 'scripts' / 'nginx-setup-sub.sh').as_posix()}"
+
 
 @dataclass(frozen=True)
 class FeatureToggleDefinition:
@@ -584,6 +586,21 @@ FEATURE_TOGGLES: tuple[FeatureToggleDefinition, ...] = (
         default=True,
         group="app_module",
         api_prefixes=("/api/portal", "/api/public/portal"),
+    ),
+    FeatureToggleDefinition(
+        key="subscriptions",
+        env_key="FEATURE_SUBSCRIPTIONS_ENABLED",
+        label="Подписки (AZ Client)",
+        description="Одна ссылка с профилями разных узлов: AZ Client сам забирает новые ключи, порты и адреса.",
+        icon="📡",
+        disable_hint="Ссылки /sub/… перестанут отвечать, профили в приложениях останутся как были.",
+        resource_impact_level="minimal",
+        default=False,
+        group="app_module",
+        api_prefixes=("/api/subscriptions",),
+        frontend_paths=("/subscriptions",),
+        install_command=SUB_ROUTE_INSTALL_CMD,
+        install_where="на сервере панели (SSH, root)",
     ),
     FeatureToggleDefinition(
         key="vpn_network",

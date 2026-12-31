@@ -80,6 +80,7 @@ from app.routers import (
     settings_telegram,
     settings_vpn_network,
     site_diagnostics,
+    subscriptions,
     system,
     feature_toggles,
     tasks,
@@ -504,6 +505,10 @@ app.include_router(public_portal.router, prefix=_API_PREFIX)
 if _ACCESS_PREFIX:
     app.include_router(public_portal.router, prefix="/api")
 app.include_router(client_portal.router, prefix=_API_PREFIX)
+app.include_router(subscriptions.router, prefix=_API_PREFIX)
+app.include_router(subscriptions.settings_router, prefix=_API_PREFIX)
+# Ссылка подписки всегда в корне домена, даже если сама панель живёт под ACCESS_PATH.
+app.include_router(subscriptions.public_router)
 app.include_router(server_monitor.router, prefix=_API_PREFIX)
 app.include_router(logs.router, prefix=_API_PREFIX)
 app.include_router(system.router, prefix=_API_PREFIX)
@@ -573,6 +578,7 @@ async def ip_restriction_middleware(request, call_next):
     exempt = (
         path.startswith(f"{api}/public/")
         or path.startswith("/api/public/")
+        or path.startswith("/sub/")
         or path.startswith(f"{api}/tg-mini")
         or path.startswith(f"{api}/telegram/webhook/")
         or path.startswith(f"{api}/ip-blocked")

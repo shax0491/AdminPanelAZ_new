@@ -19,7 +19,7 @@ def is_portal_path_allowed(path: str) -> bool:
     p = path or "/"
     if p == "/p" or p.startswith("/p/"):
         return True
-    if p.startswith("/api/public/"):
+    if p.startswith(("/api/public/", "/sub/")):
         return True
     if p == "/assets" or p.startswith("/assets/"):
         return True

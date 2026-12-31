@@ -742,6 +742,40 @@ class UserPortalToken(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class Subscription(Base):
+    """Ссылка для AZ Client: набор профилей с разных узлов, доступ по токену."""
+
+    __tablename__ = "subscriptions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(80))
+    # Поиск по SHA-256: копия базы сама по себе не открывает подписку; зашифрованный токен нужен только кнопке «Копировать ссылку».
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    token_encrypted: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    last_access_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_client: Mapped[str | None] = mapped_column(String(80), nullable=True)
+
+    items: Mapped[list["SubscriptionItem"]] = relationship(
+        cascade="all, delete-orphan", order_by="SubscriptionItem.position"
+    )
+
+
+class SubscriptionItem(Base):
+    __tablename__ = "subscription_items"
+    __table_args__ = (UniqueConstraint("subscription_id", "config_id", "kind", name="uq_subscription_item"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(ForeignKey("subscriptions.id", ondelete="CASCADE"), index=True)
+    config_id: Mapped[int] = mapped_column(ForeignKey("vpn_configs.id", ondelete="CASCADE"), index=True)
+    # «amneziawg3:antizapret»: протокол и маршрут, а не путь файла: путь содержит адрес сервера и меняется
+    kind: Mapped[str] = mapped_column(String(40))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class UserConfigAccess(Base):
     __tablename__ = "user_config_access"
     __table_args__ = (UniqueConstraint("user_id", "config_group", name="uq_user_config_group"),)
