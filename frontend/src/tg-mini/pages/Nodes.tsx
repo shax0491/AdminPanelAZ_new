@@ -137,19 +137,23 @@ function NodeTransportBadge({ node }: { node: TgMiniNode }) {
   )
 }
 
+const percent = (value: number) => `${value.toLocaleString('ru-RU', { maximumFractionDigits: 1 })}%`
+
 function ProxyDetails({ proxy }: { proxy: NonNullable<TgMiniNode['proxy']> }) {
   const facts = [
     { label: 'Ведёт к узлу', value: proxy.target_name ?? 'не привязан' },
     { label: 'Порты реле', value: proxy.ports ?? 'не сообщает' },
     { label: 'Пинг', value: proxy.latency_ms != null ? `${Math.round(proxy.latency_ms)} мс` : 'нет замера' },
-    { label: 'Потери за сутки', value: proxy.loss ? `${proxy.loss.avg}% (макс. ${proxy.loss.max}%)` : 'нет замера' },
+    { label: 'Потери за сутки', value: proxy.loss ? `${percent(proxy.loss.avg)} (макс. ${percent(proxy.loss.max)})` : 'нет замера' },
   ]
   return (
     <div className="tg-mini-node-meta-grid">
       <div className="tg-mini-node-meta-span">
         <p className="tg-mini-node-meta-label">Адреса</p>
         {proxy.addresses.map((address) => (
-          <MiniCopyValue key={address} value={address} label="адрес" />
+          <div key={address}>
+            <MiniCopyValue value={address} label="адрес" />
+          </div>
         ))}
       </div>
       {facts.map(({ label, value }) => (

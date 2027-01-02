@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.models import AppSetting
@@ -17,6 +18,8 @@ def _set_setting(db: Session, key: str, value: str, *, commit: bool = False) -> 
     if row:
         row.value = value
     else:
-        db.add(AppSetting(key=key, value=value))
+        # параллельный запрос мог создать ту же настройку после нашей проверки
+        row = sqlite_insert(AppSetting).values(key=key, value=value)
+        db.execute(row.on_conflict_do_update(index_elements=["key"], set_={"value": value}))
     if commit:
         db.commit()

@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import threading
+import warnings
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,6 +18,8 @@ from app.config import get_settings
 from app.paths import resolve_sqlite_db_path
 
 logger = logging.getLogger(__name__)
+# индекс по выражению создаём сами; при каждом запуске SQLAlchemy пишет, что не умеет его описать
+warnings.filterwarnings("ignore", message="Skipped unsupported reflection of expression-based index")
 settings = get_settings()
 _is_sqlite = settings.database_url.startswith("sqlite")
 connect_args = {"check_same_thread": False, "timeout": 30} if _is_sqlite else {}

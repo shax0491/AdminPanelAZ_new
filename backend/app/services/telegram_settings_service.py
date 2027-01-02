@@ -180,7 +180,7 @@ def build_telegram_settings_response(
     chat_ids = get_setting_chat_ids(lambda key, default="": _get_setting(db, key, default))
     bot_limits = get_bot_command_rate_limits(db)
     relay_nodes = [
-        TelegramRelayNode(id=node.id, name=node.name, unavailable_reason=relay_node_ineligible_reason(node))
+        TelegramRelayNode(id=node.id, name=node.label, unavailable_reason=relay_node_ineligible_reason(node))
         for node in db.query(Node).order_by(Node.name).all()
         if not node.is_local and (node.node_kind or "vpn") == "vpn"
     ]

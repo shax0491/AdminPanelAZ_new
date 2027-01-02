@@ -80,7 +80,7 @@ describe('Mini App: карточка RU-прокси', () => {
     }
     api.getTgNodes.mockResolvedValue({ active_node_id: 1, nodes: [proxy] })
     render(<MemoryRouter><Nodes /></MemoryRouter>)
-    for (const text of ['RU3_DE1', 'ru3.example.com', '192.0.2.3', '6100–6106', 'DE1', '42 мс', '1.5% (макс. 4%)'])
+    for (const text of ['RU3_DE1', 'ru3.example.com', '192.0.2.3', '6100–6106', 'DE1', '42 мс', '1,5% (макс. 4%)'])
       expect(await screen.findByText(text)).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Сделать активным' })).toBeNull()
   })

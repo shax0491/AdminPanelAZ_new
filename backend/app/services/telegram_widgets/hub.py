@@ -490,7 +490,7 @@ def _nodes_view(db: Session) -> dict | None:
         "c": [
             {
                 "i": node.id,
-                "n": (node.name or "")[:16],
+                "n": node.label[:16],
                 "s": status_code.get(node.status, "unk"),
                 "a": 1 if node.id == active_id else 0,
             }

@@ -40,10 +40,12 @@ if [[ "$UVICORN_WORKERS" =~ ^[0-9]+$ ]] && (( UVICORN_WORKERS > 1 )); then
 fi
 
 cd "$BACKEND_DIR"
+# открытые вкладки держат потоки событий: без предела остановка ждёт их до SIGKILL от systemd
 exec "$UVICORN" app.main:app \
   --host "$BACKEND_HOST" \
   --port "$BACKEND_PORT" \
   --proxy-headers \
   --forwarded-allow-ips="$FORWARDED_ALLOW_IPS" \
+  --timeout-graceful-shutdown 10 \
   "${ssl_args[@]}" \
   "${workers_args[@]}"

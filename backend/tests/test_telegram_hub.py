@@ -299,8 +299,8 @@ def test_nodes_view_marks_active_node(monkeypatch):
     monkeypatch.setattr(hub, "resolve_user", lambda db, tid: _admin_user())
     monkeypatch.setattr(hub, "_pending_count", lambda db: 0)
     nodes = [
-        SimpleNamespace(id=1, name="nl-1", status=NodeStatus.online),
-        SimpleNamespace(id=2, name="msk-1", status=NodeStatus.offline),
+        SimpleNamespace(id=1, label="nl-1", status=NodeStatus.online),
+        SimpleNamespace(id=2, label="msk-1", status=NodeStatus.offline),
     ]
     monkeypatch.setattr(
         "app.services.telegram_bot_handlers.nodes._list_nodes", lambda db: nodes

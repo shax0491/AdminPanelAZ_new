@@ -73,7 +73,7 @@ def run_nightly_idle_restart_once() -> dict:
         # The restart kills this process: anything after it never runs.
         _set_setting(db, "nightly_idle_restart_last_run", now.isoformat(), commit=True)
         subprocess.run(
-            ["systemctl", "restart", service_name],
+            ["systemctl", "restart", "--no-block", service_name],
             capture_output=True,
             text=True,
             check=True,

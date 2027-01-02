@@ -60,7 +60,7 @@ def ensure_expected_node(node: Node) -> None:
         detail={
             "code": ACTIVE_NODE_CHANGED_CODE,
             "message": (
-                f"Активный узел сменился на «{node.name}» — в другой вкладке, в Telegram-боте "
+                f"Активный узел сменился на «{node.label}» — в другой вкладке, в Telegram-боте "
                 "или другим администратором. Действие не выполнено: проверьте узел и повторите."
             ),
             "active_node_id": node.id,
