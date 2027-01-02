@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_tg_mini_user, require_tg_mini_admin
 from app.database import get_db
-from app.models import DEFAULT_TG_NOTIFY_EVENTS, User, UserRole
+from app.models import DEFAULT_TG_NOTIFY_EVENTS, NodeStatus, User, UserRole
 from app.routers.settings import get_self_service_limits_settings, update_self_service_limits_settings
 from app.routers.settings_telegram import (
     _admin_notify_settings_response,
@@ -37,7 +37,7 @@ from app.services.admin_notify import (
     TG_NOTIFY_EVENT_LABELS,
 )
 from app.services import tg_mini_sections
-from app.services.node_manager import get_active_adapter
+from app.services.node_manager import get_active_adapter, get_active_node
 from app.services.notify_time import effective_user_timezone
 from app.services.vpn_profile_visibility import resolve_effective_visible_vpn_profiles
 
@@ -82,16 +82,25 @@ def _mini_notify_settings_response(db: Session, user: User) -> AdminNotifySettin
     )
 
 
+def _active_server_ip(db: Session) -> str:
+    """С этого запроса начинается вход в Mini App: молчащий узел или их отсутствие не должны его ломать."""
+    try:
+        if get_active_node(db).status == NodeStatus.offline:
+            return ""
+        return get_active_adapter(db).get_server_ip() or ""
+    except HTTPException:
+        return ""
+
+
 @router.get("/settings")
 def mini_settings(db: Session = Depends(get_db), current_user: User = Depends(get_tg_mini_user)):
     from app.routers import tg_mini as root
 
-    adapter = get_active_adapter(db)
     token = root._get_bot_token(db)
     is_admin = current_user.role == UserRole.admin
     policy = resolve_effective_visible_vpn_profiles(db, current_user)
     return {
-        "server_ip": adapter.get_server_ip() if is_admin else "",
+        "server_ip": _active_server_ip(db) if is_admin else "",
         # Состояние бота — админская информация; бейдж в Mini App и так скрыт у пользователя.
         "bot_configured": bool(token) if is_admin else False,
         "user_id": current_user.id,

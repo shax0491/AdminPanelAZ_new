@@ -49,12 +49,13 @@ export default function MiniShell() {
           </p>
         ) : (
           <>
-            <p className="tg-mini-muted">
-              Возможно, аккаунт Telegram не привязан к панели. Откройте бота и отправьте{' '}
-              <code className="font-mono">/link &lt;код&gt;</code> — код выдаёт администратор в панели,
-              раздел «Мой профиль».
-            </p>
-            {error && <p className="tg-mini-muted text-xs">{error}</p>}
+            {error?.includes('не привязан') && (
+              <p className="tg-mini-muted">
+                Откройте бота и отправьте <code className="font-mono">/link &lt;код&gt;</code> — код выдаёт
+                администратор в панели, раздел «Мой профиль».
+              </p>
+            )}
+            {error && <p className="tg-mini-muted">{error}</p>}
           </>
         )}
         <div className="flex flex-wrap items-center justify-center gap-2">

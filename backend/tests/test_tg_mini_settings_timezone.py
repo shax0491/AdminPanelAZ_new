@@ -3,8 +3,9 @@
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
-from app.models import User, UserRole
+from app.models import NodeStatus, User, UserRole
 from app.routers.tg_mini import settings as tg_settings
 
 
@@ -33,3 +34,22 @@ def _user(**kwargs) -> User:
 def test_settings_returns_expected_timezone(user_kwargs, expected_timezone):
     result = tg_settings.mini_settings(db=None, current_user=_user(**user_kwargs))
     assert result["timezone"] == expected_timezone
+
+
+def test_mini_app_opens_without_a_working_node(monkeypatch):
+    """Вход начинается с /settings: нет узлов, узел офлайн или не отвечает - приложение всё равно открывается."""
+    admin = User(username="admin", password_hash="x", role=UserRole.admin, is_active=True)
+    monkeypatch.setattr(tg_settings.tg_mini_sections, "hidden_sections", lambda db: [])
+
+    def no_nodes(db):
+        raise HTTPException(503, "Нет активного узла")
+
+    def silent(db):
+        raise HTTPException(502, "Узел не отвечает")
+
+    monkeypatch.setattr(tg_settings, "get_active_node", no_nodes)
+    assert tg_settings.mini_settings(db=None, current_user=admin)["server_ip"] == ""
+    monkeypatch.setattr(tg_settings, "get_active_node", lambda db: SimpleNamespace(status=NodeStatus.online))
+    assert tg_settings.mini_settings(db=None, current_user=admin)["server_ip"] == "1.2.3.4"
+    monkeypatch.setattr(tg_settings, "get_active_adapter", silent)
+    assert tg_settings.mini_settings(db=None, current_user=admin)["server_ip"] == ""
