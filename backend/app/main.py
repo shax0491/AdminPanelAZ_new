@@ -5,7 +5,7 @@ import threading
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -208,6 +208,9 @@ def _seed_vpn_clients_from_active_node() -> None:
             (VpnType.openvpn, adapter.list_openvpn_clients()),
             (VpnType.wireguard, adapter.list_wireguard_clients()),
         )
+    except HTTPException as exc:  # новая установка без узлов или узел недоступен
+        logger.warning("VPN clients were not seeded: %s", exc.detail)
+        return
     except Exception:
         logger.exception("Failed to seed VPN clients from local adapter")
         return

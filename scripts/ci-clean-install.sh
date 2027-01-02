@@ -49,6 +49,7 @@ SSL_CERT=/tmp/sub.crt SSL_KEY=/tmp/sub.key ./scripts/nginx-setup-sub.sh sub.exam
 code() { curl -sk -o /dev/null -w '%{http_code}' --resolve sub.example.com:443:127.0.0.1 "https://sub.example.com$1"; }
 [[ "$(code "/sub/$token")" == 200 ]] || fail "подписка через nginx: $(code "/sub/$token")"
 [[ "$(code /)$(code /login)$(code /sub/wrong)" == 404404404 ]] || fail "на адресе подписок открыто лишнее"
+systemctl stop nginx
 ./scripts/nginx-setup-sub.sh --remove || fail "nginx-setup-sub.sh --remove"
 
 # открытая вкладка (поток событий) не должна держать остановку до SIGKILL

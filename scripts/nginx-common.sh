@@ -841,10 +841,15 @@ nginx_setup_sub_route() {
   fi
   nginx_cleanup_privacy_log_bak
   nginx_install_txn_commit
-  systemctl reload nginx || nginx_die "Не удалось перезагрузить nginx"
+  nginx_reload_or_start || nginx_die "Не удалось перезагрузить nginx"
 }
 
 # Отдельный адрес только для подписок: свой сертификат, наружу открыт один /sub/, остальное — 404.
+# reload остановленного nginx завершается ошибкой: на новой установке его надо запустить
+nginx_reload_or_start() {
+  if systemctl is-active --quiet nginx; then systemctl reload nginx; else systemctl start nginx; fi
+}
+
 nginx_setup_sub_site() {
   local domain="$1" backend_port http_port https_port cert key conf
   nginx_is_valid_domain "$domain" || nginx_die "Для отдельного адреса подписок нужен домен: ${domain}"
@@ -1043,7 +1048,7 @@ nginx_cloudflare_snippets_apply() {
   local failure=""
   if ! nginx -t; then
     failure="nginx -t не прошёл"
-  elif ! systemctl reload nginx; then
+  elif ! nginx_reload_or_start; then
     failure="Не удалось reload nginx"
   fi
   if [[ -n "$failure" ]]; then
@@ -1531,7 +1536,7 @@ nginx_finalize_nginx_site() {
     fi
     nginx -t || nginx_install_txn_abort "nginx -t не прошёл после встраивания snippet (vhost ${domain}, snippet панели, snippets Cloudflare)"
     nginx_install_txn_commit
-    systemctl reload nginx || nginx_die "Не удалось перезагрузить nginx"
+    nginx_reload_or_start || nginx_die "Не удалось перезагрузить nginx"
     return 0
   fi
   return 1
@@ -2191,7 +2196,7 @@ nginx_install_site() {
   # Config already passed nginx -t — leave it enabled even if reload/restart fails
   # (operators can start nginx later; do not re-introduce a stale/missing vhost).
   if [[ "$reload_only" == "true" ]]; then
-    systemctl reload nginx || nginx_die "Не удалось перезагрузить nginx"
+    nginx_reload_or_start || nginx_die "Не удалось перезагрузить nginx"
   else
     systemctl restart nginx || nginx_die "Не удалось запустить nginx"
   fi

@@ -47,7 +47,7 @@ if [[ "$remove" == true ]]; then
   nginx_remove_sub_route
   nginx -t || nginx_install_txn_abort "nginx -t не прошёл"
   nginx_install_txn_commit
-  systemctl reload nginx || nginx_die "Не удалось перезагрузить nginx"
+  nginx_reload_or_start || nginx_die "Не удалось перезагрузить nginx"
   nginx_log "Маршрут /sub/ убран"
   exit 0
 fi
