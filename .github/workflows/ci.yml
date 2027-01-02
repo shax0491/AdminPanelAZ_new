@@ -355,3 +355,17 @@ jobs:
 
       - name: Shell tests (all scripts/test-*.sh, host calls blocked)
         run: ./scripts/run-shell-tests.sh
+
+  clean-install:
+    name: clean install
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install.sh, nginx-setup-sub.sh, empty database
+        run: sudo CI=true bash scripts/ci-clean-install.sh
