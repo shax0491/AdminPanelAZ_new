@@ -20,7 +20,7 @@ wait_ready() {
   fail "панель не ответила: $1"
 }
 
-bash install.sh --non-interactive --with-systemd -y || fail "install.sh завершился ошибкой"
+bash install.sh --non-interactive --with-systemd -y | sed "/Пароль:/d" || fail "install.sh завершился ошибкой"
 port="$(sed -n 's/^BACKEND_PORT=//p' backend/.env)"
 base="http://127.0.0.1:${port:-8000}"
 wait_ready "$base/api/health"
@@ -29,7 +29,7 @@ wait_ready "$base/api/health"
 token="$(cd backend && .venv/bin/python - <<'PY' | tail -n 1
 from app.database import SessionLocal
 from app.services import subscriptions as service
-from app.services.feature_toggles import get_feature_service
+from app.services.feature_guards import get_feature_service
 
 get_feature_service().update_toggles({"subscriptions": True})
 with SessionLocal() as db:
