@@ -43,7 +43,7 @@ body.tg-mini-app {
   pointer-events: none;
 }
 
-.tg-mini-toast.tg-mini-feedback {
+body.tg-mini-app .tg-mini-toast.tg-mini-feedback {
   background: hsl(var(--card));
   box-shadow: 0 8px 24px hsl(0 0% 0% / 0.35);
 }
