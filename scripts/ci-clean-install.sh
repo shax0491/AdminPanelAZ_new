@@ -9,6 +9,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 fail() {
   echo "::error::$*"
   journalctl -u adminpanelaz --no-pager -n 80 || true
+  journalctl -u nginx --no-pager -n 20 || true
+  ss -ltnp || true
   exit 1
 }
 
@@ -43,6 +45,7 @@ wait_ready "$base/api/health"
 curl -fsS "$base/sub/$token" | grep -q '"format": *"az-subscription"' || fail "/sub/ не отдал подписку"
 
 # отдельный сайт подписок: открыт только /sub/
+systemctl disable --now apache2 >/dev/null 2>&1 || true # в образе GitHub может занимать порт 80
 apt-get install -y -qq nginx >/dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=sub.example.com -keyout /tmp/sub.key -out /tmp/sub.crt 2>/dev/null
 SSL_CERT=/tmp/sub.crt SSL_KEY=/tmp/sub.key ./scripts/nginx-setup-sub.sh sub.example.com || fail "nginx-setup-sub.sh"
