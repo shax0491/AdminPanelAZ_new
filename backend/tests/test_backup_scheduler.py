@@ -5,6 +5,8 @@ from pathlib import Path
 
 from unittest.mock import MagicMock
 
+from fastapi import HTTPException
+
 from app.services import backup_scheduler, lifespan_workers
 from app.services.backup_manager import BackupManager
 from app.services.backup_scheduler import collect_backup_config_contents, run_backup_scheduler_loop
@@ -138,6 +140,19 @@ def test_collect_awg2_backup_archive_exports_when_installed(monkeypatch):
         lambda: MagicMock(is_enabled=lambda key: key == "awg2"),
     )
     assert backup_scheduler.collect_awg2_backup_archive(MagicMock()) == b"awg2-bytes"
+
+
+def test_native_awg2_without_overlay_is_not_a_backup_failure(monkeypatch):
+    adapter = MagicMock()
+    adapter.get_awg2_health.return_value = {"installed": True}
+    monkeypatch.setattr(backup_scheduler, "get_active_adapter", lambda _db: adapter)
+    monkeypatch.setattr(backup_scheduler, "get_feature_service", lambda: MagicMock(is_enabled=lambda key: key == "awg2"))
+    failures: list[str] = []
+    message = "AZ-AWG2 replica is not installed: missing awg_client, overlay_dir"
+    adapter.export_awg2_backup.side_effect = HTTPException(409, {"code": "node_error", "message": message})
+    assert backup_scheduler.collect_awg2_backup_archive(MagicMock(), failures) is None and failures == []
+    adapter.export_awg2_backup.side_effect = HTTPException(504, {"code": "node_timeout", "message": "Таймаут"})
+    assert backup_scheduler.collect_awg2_backup_archive(MagicMock(), failures) is None and len(failures) == 1
 
 
 def test_cli_include_awg2_exports_overlay(tmp_path: Path, monkeypatch):

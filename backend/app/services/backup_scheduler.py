@@ -190,6 +190,9 @@ def collect_awg2_backup_archive(db, failures: list[str] | None = None) -> bytes 
             return None
         return adapter.export_awg2_backup()
     except Exception as exc:
+        # AWG 2.0 стоит из AntiZapret, без оверлея AZ-AWG2: его ключи уже лежат в архиве самого узла
+        if "AZ-AWG2 replica is not installed" in str(exc):
+            return None
         logger.warning("Could not export AZ-AWG2 overlay for backup: %s", exc)
         if failures is not None:
             failures.append(layer_failure("AWG 2.0", exc))

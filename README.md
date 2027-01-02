@@ -9,7 +9,7 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-shax0491%2FAdminPanelAZ__new-181717?style=for-the-badge&logo=github)](https://github.com/shax0491/AdminPanelAZ_new)
 [![Version](https://img.shields.io/badge/Панель-2.50.0_(апстрим_2.27.3)-blue?style=for-the-badge)](CHANGELOG.md)
-[![Node agent](https://img.shields.io/badge/Node_agent-1.27.0-555?style=for-the-badge)](CHANGELOG.md)
+[![Node agent](https://img.shields.io/badge/Node_agent-1.27.1-555?style=for-the-badge)](CHANGELOG.md)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](backend/)
 [![React](https://img.shields.io/badge/Frontend-React-61DAFB?style=for-the-badge&logo=react&logoColor=black)](frontend/)
 
@@ -352,7 +352,7 @@ sudo ./install.sh --uninstall  # удалить только сервисы па
 
 - **Health** — `GET /api/health`, `GET /api/health/deep`
 - **Метрики** — `GET /metrics` (Prometheus)
-- **Node agent** — **1.27.0** (IPv6 AntiZapret: ≥ 1.26.0; Dual-Stack / Reverse Tunnel: ≥ 1.25.0; связь с Telegram через узел: ≥ 1.24.0 в этом форке; для HA: ≥ 1.3.0; byte-copy `.ovpn` при Push full: ≥ 1.5.0; сроки сертификатов: ≥ 1.6.0; AZ-AWG2 / reboot: ≥ 1.7.0; uptime / `listen_tls` в `/health`: ≥ 1.8.0; AZ-WARP 1.5, файлы WARP/RPZ/Lua, OpenVPN Buffer Guard, `block-batch`: ≥ 1.11.0; без лишнего перезапуска OpenVPN после doall при multihome: ≥ 1.11.1)
+- **Node agent** — **1.27.1** (IPv6 AntiZapret: ≥ 1.26.0; Dual-Stack / Reverse Tunnel: ≥ 1.25.0; связь с Telegram через узел: ≥ 1.24.0 в этом форке; для HA: ≥ 1.3.0; byte-copy `.ovpn` при Push full: ≥ 1.5.0; сроки сертификатов: ≥ 1.6.0; AZ-AWG2 / reboot: ≥ 1.7.0; uptime / `listen_tls` в `/health`: ≥ 1.8.0; AZ-WARP 1.5, файлы WARP/RPZ/Lua, OpenVPN Buffer Guard, `block-batch`: ≥ 1.11.0; без лишнего перезапуска OpenVPN после doall при multihome: ≥ 1.11.1)
 
 ## AmneziaWG 2
 
@@ -397,10 +397,10 @@ sudo ./scripts/nginx-repair.sh             # восстановить nginx
 - **Пользователям и администраторам** — [docs/README.md](docs/README.md), инструкция по каждому разделу
 - **Разработчикам** — [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)
 - **Проверки перед PR** — [CONTRIBUTING.md → Тесты](CONTRIBUTING.md#тесты)
-- **История изменений** — [CHANGELOG.md](CHANGELOG.md), текущая версия панель **2.50.0** (апстрим 2.27.3) / node agent **1.27.0**
+- **История изменений** — [CHANGELOG.md](CHANGELOG.md), текущая версия панель **2.50.0** (апстрим 2.27.3) / node agent **1.27.1**
 - **Предыдущая версия на Flask** — [AdminAntizapret](https://github.com/Kirito0098/AdminAntizapret) (архив)
 
-**Текущая версия форка: панель 2.50.0 (апстрим Kirito0098 2.27.3 влит 28.12) · node agent 1.27.0 · proxy agent 1.5.0**. Нумерация агентов в форке своя: апстримные node agent 1.18.3 и proxy agent 1.1.2 соответствуют 1.27.0 и 1.5.0 здесь.
+**Текущая версия форка: панель 2.50.0 (апстрим Kirito0098 2.27.3 влит 28.12) · node agent 1.27.1 · proxy agent 1.5.1**. Нумерация агентов в форке своя: апстримные node agent 1.18.3 и proxy agent 1.1.2 соответствуют 1.27.0 и 1.5.0 здесь.
 
 > **В 2.50.0:** влиты апстримные 2.26.6–2.27.3: новое меню с разделом «Протоколы» и общей страницей «Наблюдение», готовая база провайдеров CIDR с GitHub и резервная география DB-IP, окно «Свои ASN/CIDR», пакетная синхронизация блокировок WireGuard/AmneziaWG, подтверждение массового удаления, автоматическое сжатие базы, настоящие адреса клиентов за РУ-прокси — [CHANGELOG 2.50.0](CHANGELOG.md#2500---2026-12-28)
 
