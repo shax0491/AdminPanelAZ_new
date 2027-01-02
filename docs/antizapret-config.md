@@ -165,10 +165,10 @@
 
 | Селект | Что настраивает | Значения |
 |--------|-----------------|----------|
-| **AntiZapret VPN (antizapret-*)** | `local antizapret_dns` в `/etc/knot-resolver/kresd.conf` (`kresd@1`) | 1 MSK-IX + NSDI + BI.ZONE + TransTeleCom (по умолчанию, для РФ) · 2 Cloudflare + Quad9 + ControlD + UltraDNS · 3 Яндекс · 4 Google · 5 AdGuard · 6 GeoHide |
+| **AntiZapret VPN (antizapret-*)** | `local antizapret_dns` в `/etc/knot-resolver/kresd.conf` (`kresd@1`) | 1 MSK-IX + NSDI + BI.ZONE + TransTeleCom (по умолчанию, для РФ) · 2 Cloudflare + Quad9 + ControlD + UltraDNS · 3 Яндекс · 4 Google · 5 AdGuard · 6 GeoHide · 7 Dagami |
 | **Полный VPN (vpn-*)** | `local vpn_dns` (`kresd@2`) | 1 — тот же DNS, что у AntiZapret · 2 Cloudflare/Quad9 (разрешает свой DNS у клиентов vpn-*) |
 
-Список вариантов панель читает из самого `kresd.conf` (функция `upstream()`), а не хранит копию меню установщика. Поэтому на базе до 09.11.2026, где ещё есть Comss, панель покажет 7 вариантов (Comss — 6, GeoHide — 7), а после обновления базы — 6 (GeoHide — 6). Если в `setup` осталось значение, которого установленный резолвер не понимает, панель предупредит и попросит выбрать DNS заново.
+Список вариантов панель читает из самого `kresd.conf` (функция `upstream()`), а не хранит копию меню установщика. Поэтому на базе до 09.11.2026, где ещё есть Comss, панель покажет 7 вариантов (Comss — 6, GeoHide — 7), а после обновления базы — GeoHide под номером 6 и Dagami под номером 7. В AntiZapret-VPN_new: Comss — 6, GeoHide — 7, Dagami — 9. Если в `setup` осталось значение, которого установленный резолвер не понимает, панель предупредит и попросит выбрать DNS заново.
 
 `setup.sh` записывает эти два значения в `kresd.conf` через `sed` и при работе их не переприменяет, поэтому панель меняет **сами строки файла** и перезапускает резолверы — одной записи в `setup` было бы недостаточно. Выбор также сохраняется в `setup` (`ANTIZAPRET_DNS`, `VPN_DNS`), чтобы повторный `setup.sh` не сбросил его.
 

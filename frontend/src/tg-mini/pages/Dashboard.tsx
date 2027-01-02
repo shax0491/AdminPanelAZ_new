@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Copy,
@@ -20,7 +20,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import MiniListToolbar, { matchesSearchQuery, type ProtocolFilter } from '@/tg-mini/components/MiniListToolbar'
 import MiniPageHeader from '@/tg-mini/components/MiniPageHeader'
 import { formatDateTime } from '@/lib/datetime'
-import { NODE_STATUS_LABELS } from '@/lib/uiLabels'
+import { PROTOCOL_ORDER, protocolLabel, type Protocol } from '@/lib/vpnTypes'
 import { cn } from '@/lib/utils'
 import { getTgDashboard } from '@/tg-mini/api'
 import { useTgAuth } from '@/tg-mini/context/TgAuthContext'
@@ -123,88 +123,79 @@ function FilterEmptyState({ onReset }: { onReset: () => void }) {
   )
 }
 
+const METRIC_LOOK = {
+  openvpn: { icon: Wifi, accent: 'cyan' },
+  wireguard: { icon: Radio, accent: 'green' },
+  amneziawg2: { icon: Shield, accent: 'amber' },
+  amneziawg3: { icon: Shield, accent: 'green' },
+} as const
+
+interface Connection {
+  key: string
+  name: string
+  node: string
+  rx: number
+  tx: number
+}
+
+function connectionsOf(data: TgMiniDashboard, protocol: Protocol): Connection[] {
+  if (protocol === 'openvpn') {
+    return data.openvpn_clients.map((client, index) => ({
+      key: `${client.node_id}-${client.common_name}-${index}`,
+      name: client.common_name,
+      node: client.node_name,
+      rx: client.bytes_received,
+      tx: client.bytes_sent,
+    }))
+  }
+  return data[`${protocol}_peers`].map((peer) => ({
+    key: `${peer.node_id}-${peer.public_key}`,
+    name: peer.client_name || `${peer.public_key.slice(0, 8)}…`,
+    node: peer.node_name,
+    rx: peer.transfer_rx,
+    tx: peer.transfer_tx,
+  }))
+}
+
 export default function Dashboard() {
-  const { isAdmin, features } = useTgAuth()
-  const wireguardOn = isVpnTypeEnabled('wireguard', features)
-  const awg2On = isVpnTypeEnabled('amneziawg2', features)
+  const { features } = useTgAuth()
   const [data, setData] = useState<TgMiniDashboard | null>(null)
+  const [nodeIds, setNodeIds] = useState<number[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [protocol, setProtocol] = useState<ProtocolFilter>('all')
+  const request = useRef(0)
 
   const load = useCallback(async (options?: { silent?: boolean }) => {
-    const silent = options?.silent ?? false
-    if (silent) {
-      setRefreshing(true)
-    } else {
-      setLoading(true)
-    }
+    const current = ++request.current
+    if (options?.silent) setRefreshing(true)
+    else setLoading(true)
     setError(null)
     try {
-      setData(await getTgDashboard())
+      const next = await getTgDashboard(nodeIds)
+      // пока узлы опрашивались, выбор могли сменить: ответ на прежний не показываем
+      if (current === request.current) setData(next)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка загрузки')
+      if (current === request.current) setError(err instanceof ApiError ? err.message : 'Ошибка загрузки')
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (current === request.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
-  }, [])
+  }, [nodeIds])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  const filteredOpenVpn = useMemo(() => {
-    if (!data || (protocol !== 'all' && protocol !== 'openvpn')) return []
-    return data.openvpn_clients.filter((client) =>
-      matchesSearchQuery(String(client.common_name || ''), search),
-    )
-  }, [data, protocol, search])
-
-  const filteredWireguard = useMemo(() => {
-    if (!data || !wireguardOn || (protocol !== 'all' && protocol !== 'wireguard')) return []
-    return data.wireguard_peers.filter((peer) => {
-      const label = peer.client_name || peer.public_key
-      return matchesSearchQuery(label, search)
-    })
-  }, [data, protocol, search, wireguardOn])
-
-  const filteredAmneziawg2 = useMemo(() => {
-    if (!data || !awg2On || (protocol !== 'all' && protocol !== 'amneziawg2')) return []
-    return data.amneziawg2_peers.filter((peer) => {
-      const label = peer.client_name || peer.public_key
-      return matchesSearchQuery(label, search)
-    })
-  }, [data, protocol, search, awg2On])
-
-  const protocolCounts = useMemo(() => {
-    if (!data) return undefined
-    return {
-      all: data.connected_openvpn + (wireguardOn ? data.connected_wireguard : 0) + (awg2On ? data.connected_amneziawg2 : 0),
-      openvpn: data.connected_openvpn,
-      wireguard: data.connected_wireguard,
-      amneziawg2: data.connected_amneziawg2,
-    }
-  }, [data, wireguardOn, awg2On])
-
-  const resetFilters = () => {
-    setSearch('')
-    setProtocol('all')
-  }
-
-  const hasActiveFilters = search.trim().length > 0 || protocol !== 'all'
-  const visibleConnections = filteredOpenVpn.length + filteredWireguard.length + filteredAmneziawg2.length
-  const totalConnections = data
-    ? data.connected_openvpn + (wireguardOn ? data.connected_wireguard : 0) + (awg2On ? data.connected_amneziawg2 : 0)
-    : 0
-
   if (loading && !data) {
     return <DashboardSkeleton />
   }
 
-  if ((error && !data) || !data) {
+  if (!data) {
     return (
       <div className="tg-mini-panel tg-mini-error-state">
         <WifiOff size={28} className="text-destructive" aria-hidden />
@@ -217,9 +208,23 @@ export default function Dashboard() {
     )
   }
 
-  const totalOnline = data.connected_openvpn + (wireguardOn ? data.connected_wireguard : 0) + (awg2On ? data.connected_amneziawg2 : 0)
-  const totalWireguardPeers = data.total_wireguard_peers ?? data.wireguard_peers.length
-  const totalAmneziawg2Peers = data.total_amneziawg2_peers ?? data.amneziawg2_peers.length
+  const enabled = PROTOCOL_ORDER.filter((item) => isVpnTypeEnabled(item, features))
+  const connected = (item: Protocol) => data[`connected_${item}`]
+  const totalOnline = enabled.reduce((sum, item) => sum + connected(item), 0)
+  const shown = enabled
+    .filter((item) => protocol === 'all' || protocol === item)
+    .map((item) => ({ item, rows: connectionsOf(data, item).filter((row) => matchesSearchQuery(row.name, search)) }))
+  const visible = shown.reduce((sum, { rows }) => sum + rows.length, 0)
+  const resetFilters = () => {
+    setSearch('')
+    setProtocol('all')
+  }
+  const toggleNode = (id: number) =>
+    setNodeIds((current) => {
+      const next = current.includes(id) ? current.filter((other) => other !== id) : [...current, id]
+      return next.length === data.nodes.length ? [] : next
+    })
+  const silent = data.nodes.filter((node) => node.error && (!nodeIds.length || nodeIds.includes(node.id)))
 
   return (
     <div className="tg-mini-dashboard space-y-4">
@@ -227,7 +232,7 @@ export default function Dashboard() {
         title="Дашборд"
         subtitle={`Обновлено: ${formatDateTime(data.timestamp)}`}
         onRefresh={() => void load({ silent: true })}
-        refreshing={refreshing}
+        refreshing={refreshing || loading}
       />
 
       {error && (
@@ -236,196 +241,110 @@ export default function Dashboard() {
         </div>
       )}
 
-      <div className="tg-mini-cards">
-        <MetricCard
-          label="OpenVPN онлайн"
-          value={String(data.connected_openvpn)}
-          sub="активных сессий"
-          icon={Wifi}
-          accent="cyan"
-        />
-        {wireguardOn && (
-          <MetricCard
-            label="WG/AWG 1.5 онлайн"
-            value={String(data.connected_wireguard)}
-            sub={`из ${totalWireguardPeers} пиров`}
-            icon={Radio}
-            accent="green"
-          />
-        )}
-        {awg2On && (
-          <MetricCard
-            label="AWG 2 онлайн"
-            value={String(data.connected_amneziawg2)}
-            sub={`из ${totalAmneziawg2Peers} пиров`}
-            icon={Shield}
-            accent="amber"
-          />
-        )}
-      </div>
-
-      <div className="tg-mini-cards">
-        <SecondaryMetric
-          label="Всего онлайн"
-          value={totalOnline}
-          icon={Shield}
-          sub={[
-            `OVPN ${data.connected_openvpn}`,
-            wireguardOn && `WG ${data.connected_wireguard}`,
-            awg2On && `AWG2 ${data.connected_amneziawg2}`,
-          ].filter(Boolean).join(' · ')}
-        />
-        <SecondaryMetric
-          label="Конфиги"
-          value={data.total_configs}
-          icon={FileKey}
-          sub="перейти к списку"
-          to="/configs"
-        />
-      </div>
-
-      <Card>
-        <CardContent className="p-3.5">
-          <div className="flex items-start justify-between gap-2">
-            <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">IP сервера</span>
-            <div className="rounded-md bg-muted p-1.5 text-amber-600 dark:text-amber-500">
-              <Server size={15} aria-hidden />
-            </div>
-          </div>
-          <div className="mt-2">
-            <CopyableServerIp ip={data.server_ip} />
-          </div>
-        </CardContent>
-      </Card>
-
-      {isAdmin ? (
-        <div className="space-y-3">
-          <MiniListToolbar
-            search={search}
-            onSearchChange={setSearch}
-            searchPlaceholder="Поиск по имени клиента…"
-            protocol={protocol}
-            onProtocolChange={setProtocol}
-            protocolCounts={protocolCounts}
-          />
-
-          {hasActiveFilters && totalConnections > 0 && (
-            <p className="tg-mini-results-meta">
-              Показано {visibleConnections}
-              {visibleConnections !== totalConnections ? ` из ${totalConnections}` : ''} подключений
-            </p>
-          )}
-
-          {totalConnections === 0 ? (
-            <Card>
-              <CardContent className="p-4">
-                <EmptyConnections label="Нет активных подключений" />
-              </CardContent>
-            </Card>
-          ) : visibleConnections === 0 ? (
-            <FilterEmptyState onReset={resetFilters} />
-          ) : (
-            <>
-              {(protocol === 'all' || protocol === 'openvpn') && (
-                <Card>
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <CardTitle className="text-base">OpenVPN</CardTitle>
-                      <Badge variant={filteredOpenVpn.length > 0 ? 'success' : 'secondary'}>
-                        {filteredOpenVpn.length}
-                      </Badge>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-2">
-                    {filteredOpenVpn.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">Нет совпадений в OpenVPN</p>
-                    ) : (
-                      filteredOpenVpn.map((client, index) => (
-                        <div key={index} className="tg-mini-list-item">
-                          <span className="truncate font-medium">{String(client.common_name || '—')}</span>
-                          <Badge variant="success">{NODE_STATUS_LABELS.online}</Badge>
-                        </div>
-                      ))
-                    )}
-                  </CardContent>
-                </Card>
-              )}
-
-              {wireguardOn && (protocol === 'all' || protocol === 'wireguard') && (
-                <Card>
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <CardTitle className="text-base">WG/AWG 1.5</CardTitle>
-                      <Badge variant={filteredWireguard.length > 0 ? 'success' : 'secondary'}>
-                        {filteredWireguard.length}
-                      </Badge>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-2">
-                    {filteredWireguard.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">Нет совпадений в WG/AWG 1.5</p>
-                    ) : (
-                      filteredWireguard.map((peer) => (
-                        <div key={peer.public_key} className="tg-mini-list-item tg-mini-list-item-stack">
-                          <div className="flex w-full items-center justify-between gap-2">
-                            <span className="truncate font-medium">
-                              {peer.client_name || `${peer.public_key.slice(0, 8)}…`}
-                            </span>
-                            <Badge variant="success">{NODE_STATUS_LABELS.online}</Badge>
-                          </div>
-                          <span className="text-xs text-muted-foreground tabular-nums">
-                            ↓ {formatBytes(peer.transfer_rx)} · ↑ {formatBytes(peer.transfer_tx)}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </CardContent>
-                </Card>
-              )}
-
-              {awg2On && (protocol === 'all' || protocol === 'amneziawg2') && (
-                <Card>
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <CardTitle className="text-base">AWG 2</CardTitle>
-                      <Badge variant={filteredAmneziawg2.length > 0 ? 'success' : 'secondary'}>
-                        {filteredAmneziawg2.length}
-                      </Badge>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-2">
-                    {filteredAmneziawg2.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">Нет совпадений в AWG 2</p>
-                    ) : (
-                      filteredAmneziawg2.map((peer) => (
-                        <div key={peer.public_key} className="tg-mini-list-item tg-mini-list-item-stack">
-                          <div className="flex w-full items-center justify-between gap-2">
-                            <span className="truncate font-medium">
-                              {peer.client_name || `${peer.public_key.slice(0, 8)}…`}
-                            </span>
-                            <Badge variant="success">{NODE_STATUS_LABELS.online}</Badge>
-                          </div>
-                          <span className="text-xs text-muted-foreground tabular-nums">
-                            ↓ {formatBytes(peer.transfer_rx)} · ↑ {formatBytes(peer.transfer_tx)}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </CardContent>
-                </Card>
-              )}
-            </>
-          )}
+      {data.nodes.length > 1 && (
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Узлы">
+          {[{ id: 0, name: 'Все узлы', online: data.nodes.reduce((sum, node) => sum + node.online, 0) }, ...data.nodes].map((node) => {
+            const active = node.id === 0 ? nodeIds.length === 0 : nodeIds.includes(node.id)
+            return (
+              <button
+                key={node.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => (node.id === 0 ? setNodeIds([]) : toggleNode(node.id))}
+                className={cn(
+                  'rounded-md border px-2.5 py-1.5 text-xs transition-colors',
+                  active ? 'border-primary bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-muted',
+                )}
+              >
+                {node.name} <span className="tabular-nums opacity-70">{node.online}</span>
+              </button>
+            )
+          })}
         </div>
-      ) : (
+      )}
+      {silent.length > 0 && (
+        <p className="text-xs text-destructive">Не ответили: {silent.map((node) => node.name).join(', ')}</p>
+      )}
+
+      <div className="tg-mini-cards">
+        {enabled.map((item) => (
+          <MetricCard
+            key={item}
+            label={`${protocolLabel(item)} онлайн`}
+            value={String(connected(item))}
+            sub={item === 'openvpn' ? 'активных сессий' : `из ${data[`total_${item}_peers`]} пиров`}
+            icon={METRIC_LOOK[item].icon}
+            accent={METRIC_LOOK[item].accent}
+          />
+        ))}
+      </div>
+
+      <div className="tg-mini-cards">
+        <SecondaryMetric label="Всего онлайн" value={totalOnline} icon={Shield} sub="по всем протоколам" />
+        <SecondaryMetric label="Конфиги" value={data.total_configs} icon={FileKey} sub="перейти к списку" to="/configs" />
+      </div>
+
+      {data.server_ip && (
         <Card>
-          <CardContent className="p-4">
-            <p className="text-sm text-muted-foreground">
-              Подробные списки подключений доступны администраторам. Вы видите только сводные счётчики.
-            </p>
+          <CardContent className="p-3.5">
+            <div className="flex items-start justify-between gap-2">
+              <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">IP сервера</span>
+              <div className="rounded-md bg-muted p-1.5 text-amber-600 dark:text-amber-500">
+                <Server size={15} aria-hidden />
+              </div>
+            </div>
+            <div className="mt-2">
+              <CopyableServerIp ip={data.server_ip} />
+            </div>
           </CardContent>
         </Card>
       )}
+
+      <div className="space-y-3">
+        <MiniListToolbar
+          search={search}
+          onSearchChange={setSearch}
+          searchPlaceholder="Поиск по имени клиента…"
+          protocol={protocol}
+          onProtocolChange={setProtocol}
+          protocolCounts={{ all: totalOnline, ...Object.fromEntries(enabled.map((item) => [item, connected(item)])) }}
+        />
+        {totalOnline === 0 ? (
+          <Card>
+            <CardContent className="p-4">
+              <EmptyConnections label="Нет активных подключений" />
+            </CardContent>
+          </Card>
+        ) : visible === 0 ? (
+          <FilterEmptyState onReset={resetFilters} />
+        ) : (
+          shown
+            .filter(({ rows }) => rows.length > 0)
+            .map(({ item, rows }) => (
+              <Card key={item}>
+                <CardHeader className="pb-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="text-base">{protocolLabel(item)}</CardTitle>
+                    <Badge variant="success">{rows.length}</Badge>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-2">
+                  {rows.map((row) => (
+                    <div key={row.key} className="tg-mini-list-item tg-mini-list-item-stack">
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="truncate font-medium">{row.name}</span>
+                        <Badge variant="outline">{row.node}</Badge>
+                      </div>
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        ↓ {formatBytes(row.rx)} · ↑ {formatBytes(row.tx)}
+                      </span>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            ))
+        )}
+      </div>
     </div>
   )
 }

@@ -29,10 +29,10 @@ FALLBACK_LUA = Path("/usr/lib/knot-resolver/kres_modules/fallback.lua")
 KRESD_CONTROL = {1: "/run/knot-resolver/control/1", 2: "/run/knot-resolver/control/2", 3: "/run/knot-resolver/control/3"}
 
 # Наборы DNS, которые up.sh выводит в WARP: 2 Cloudflare/Quad9/ControlD/UltraDNS, 4 Google, 5 AdGuard.
-# Российские (1 MSK-IX/НСДИ/ТТК, 3 Яндекс, 6-8 Comss/XBox/GeoHide) остаются на адресе сервера.
+# Российские (1 MSK-IX/НСДИ/ТТК, 3 Яндекс, 6-9 Comss/GeoHide/Dagami) остаются на адресе сервера.
 FOREIGN_DNS_SETS = {"2", "4", "5"}
 
-_SET_BLOCK_RE = re.compile(r"dns == (\d+) then(.*?)(?=\n\s*(?:elseif|else)\b)", re.S)
+_SET_BLOCK_RE = re.compile(r"(dns == \d+(?: or dns == \d+)*) then(.*?)(?=\n\s*(?:elseif|else)\b)", re.S)
 _RESOLVER_RE = re.compile(r"'(\d{1,3}(?:\.\d{1,3}){3})(?:@\d+)?'")
 _DNS_CHOICE_RE = re.compile(r"^local (dns[12]) = (\d+)", re.M)
 _FALLBACK_RE = re.compile(r"action\s*=\s*policy\.FORWARD\(\{(.*?)\}\)", re.S)
@@ -47,8 +47,9 @@ _SAVE_PROTO_RE = re.compile(r"\s-p\s+(\S+)")
 def parse_resolver_sets(conf_text: str) -> dict[str, list[str]]:
     """Наборы резолверов из forward() в kresd.conf: {"1": [ip, ...], ...} без повторов и портов."""
     sets: dict[str, list[str]] = {}
-    for number, block in _SET_BLOCK_RE.findall(conf_text):
-        sets[number] = list(dict.fromkeys(_RESOLVER_RE.findall(block)))
+    for condition, block in _SET_BLOCK_RE.findall(conf_text):
+        for number in re.findall(r"\d+", condition):
+            sets[number] = list(dict.fromkeys(_RESOLVER_RE.findall(block)))
     return sets
 
 

@@ -1076,29 +1076,36 @@ export interface TgMiniAuthResponse {
   telegram_id: string
 }
 
+interface TgMiniOnNode {
+  node_id: number
+  node_name: string
+}
+
+export interface TgMiniPeer extends TgMiniOnNode {
+  client_name: string | null
+  public_key: string
+  transfer_rx: number
+  transfer_tx: number
+  latest_handshake?: string | null
+}
+
 export interface TgMiniDashboard {
+  /** VPN-узлы для выбора; online - сколько клиентов на узле сейчас. */
+  nodes: Array<{ id: number; name: string; online: number; error: string | null }>
   total_configs: number
   connected_openvpn: number
   connected_wireguard: number
   total_wireguard_peers: number
   connected_amneziawg2: number
   total_amneziawg2_peers: number
+  connected_amneziawg3: number
+  total_amneziawg3_peers: number
+  /** Только когда выбран один узел. */
   server_ip: string | null
-  openvpn_clients: Array<{ common_name?: string; [key: string]: unknown }>
-  wireguard_peers: Array<{
-    client_name: string | null
-    public_key: string
-    transfer_rx: number
-    transfer_tx: number
-    latest_handshake?: string | null
-  }>
-  amneziawg2_peers: Array<{
-    client_name: string | null
-    public_key: string
-    transfer_rx: number
-    transfer_tx: number
-    latest_handshake?: string | null
-  }>
+  openvpn_clients: Array<TgMiniOnNode & { common_name: string; bytes_received: number; bytes_sent: number }>
+  wireguard_peers: TgMiniPeer[]
+  amneziawg2_peers: TgMiniPeer[]
+  amneziawg3_peers: TgMiniPeer[]
   timestamp: string
 }
 
@@ -1183,6 +1190,14 @@ export interface TgMiniNode {
   ha_primary_name?: string | null
   last_seen_at?: string | null
   metadata: Record<string, unknown>
+  /** Только у RU-прокси. */
+  proxy?: {
+    addresses: string[]
+    ports: string | null
+    target_name: string | null
+    latency_ms: number | null
+    loss: { avg: number; max: number; last: number } | null
+  } | null
 }
 
 export interface TgMiniNodesResponse {

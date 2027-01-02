@@ -242,6 +242,17 @@ def _relay_port_for(own_port: str, native_port: str) -> str:
     return relay_endpoint(f"relay:{own_port}", native)[1] if int(native) in RELAY_NATIVE_PORTS else own_port
 
 
+# Порядок как в шаблонах узла; номер в сотне реле: 0 - обычный VPN, 1 - AntiZapret
+_OVPN_NATIVE_PORTS = {0: ("50080", "508", "80"), 1: ("50443", "504", "443")}
+
+
+def _restore_native_pairs(pairs: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    """Файл, где остались одни порты реле (когда-то записан только с адресом реле): собственные порты узла."""
+    layers = {int(port) % 100 for port, _ in pairs} & _OVPN_NATIVE_PORTS.keys()
+    protos = dict.fromkeys(proto for _, proto in pairs)
+    return [(port, proto) for layer in sorted(layers) for proto in protos for port in _OVPN_NATIVE_PORTS[layer]]
+
+
 def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
     if not hosts:
         return content
@@ -268,8 +279,9 @@ def apply_openvpn_remote_hosts(content: str, hosts: list[str]) -> str:
     new_remotes: list[str] = []
     # порты реле (host:порт) не должны попадать в «родные» пары: после дискового патча файл уже содержит remote реле
     relay_ports = {split_host_port(h)[1] for h in hosts if split_host_port(h)[1]}
-    hundreds = {int(p) // 100 for p in relay_ports if _is_relay_port(p)}
-    native_pairs = [pr for pr in pairs if pr[0] not in relay_ports and int(pr[0]) // 100 not in hundreds] or pairs
+    # любая сотня 6x00 - порты реле, даже если этого реле в списке уже нет: сам узел их не слушает
+    native_pairs = [pr for pr in pairs if pr[0] not in relay_ports and not _is_relay_port(pr[0])]
+    native_pairs = native_pairs or _restore_native_pairs(pairs) or pairs
     for host in hosts:
         host, own_port = split_host_port(host)
         # «host:port» (например relay:6301): порт реле под каждый порт и протокол исходных remote

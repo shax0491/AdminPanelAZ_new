@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.models import AppSetting, User, VpnConfig
+from app.services.wireguard_endpoint import RELAY_NATIVE_PORTS
 from app.services.panel_publish_info import resolve_public_base_url
 from app.services.qr_download import QrDownloadService
 from app.services.security import SecurityService
@@ -136,6 +137,23 @@ def _send_config_file(
     return SendConfigResponse(message="Конфиг отправлен в Telegram")
 
 
+def _proxy_details(node, meta: dict, db) -> dict:
+    """RU-прокси: адреса для клиентов, порты, узел, к которому он ведёт, отклик и потери."""
+    from app.models import Node
+    from app.services.noc_report import _relay_loss
+
+    target = db.get(Node, node.linked_vpn_node_id) if node.linked_vpn_node_id else None
+    base = meta.get("relay_port_base")
+    return {
+        "addresses": list(dict.fromkeys(item for item in (node.host, node.ipv4_address, node.ipv6_address) if item)),
+        # сотня портов реле: +0 и +1 OpenVPN, дальше WG и AWG (RELAY_NATIVE_PORTS)
+        "ports": f"{base}–{base + len(RELAY_NATIVE_PORTS) - 1}" if isinstance(base, int) else None,
+        "target_name": target.label if target else None,
+        "latency_ms": node.ipv4_latency_ms,
+        "loss": _relay_loss(db, node),
+    }
+
+
 def _serialize_tg_node(node, *, active_id: int | None, db) -> dict:
     from app.services.node_manager import node_metadata_dict
     from app.services.node_sync.groups import build_ha_node_context
@@ -148,6 +166,7 @@ def _serialize_tg_node(node, *, active_id: int | None, db) -> dict:
     except ValueError:
         transport = "http"
     return {
+        "proxy": _proxy_details(node, meta, db) if node.node_kind == "proxy" else None,
         "id": node.id,
         "name": node.label,
         "host": node.host,

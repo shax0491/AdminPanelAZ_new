@@ -774,6 +774,10 @@ class Subscription(Base):
     node_order: Mapped[str] = mapped_column(Text, default="")
     # Что идёт первым: domain | ip | relay; пусто = как в настройках подписок
     address_order: Mapped[str] = mapped_column(String(16), default="")
+    # Какие входы отдавать: both | direct | relay; пусто = both
+    address_mode: Mapped[str] = mapped_column(String(16), default="")
+    # Своё у отдельных узлов: {"2": {"mode": "relay", "without": ["16"]}}, without - ключи убранных RU-прокси
+    node_addresses: Mapped[str] = mapped_column(Text, default="")
 
     items: Mapped[list["SubscriptionItem"]] = relationship(
         cascade="all, delete-orphan", order_by="SubscriptionItem.position"

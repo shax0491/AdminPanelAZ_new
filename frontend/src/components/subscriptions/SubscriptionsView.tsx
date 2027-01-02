@@ -4,22 +4,26 @@ import {
   createSubscription,
   deleteSubscription,
   getSubscriptionCandidates,
+  getSubscriptionNodes,
   getSubscriptionPreview,
   getSubscriptionQr,
   getSubscriptions,
   rotateSubscription,
   updateSubscription,
+  type AddressMode,
   type AddressOrder,
+  type NodeAddresses,
   type Subscription,
   type SubscriptionAuto,
   type SubscriptionCandidate,
   type SubscriptionItem,
+  type SubscriptionNode,
   type SubscriptionPreview,
 } from '@/api/subscriptions'
 import SettingsAlert from '@/components/settings/SettingsAlert'
 import AppDialog from '@/components/shared/AppDialog'
 import { ConfirmDialogHost } from '@/components/shared/ConfirmDialog'
-import { ADDRESS_KIND_LABEL, ADDRESS_ORDERS } from '@/components/subscriptions/addressOrder'
+import { ADDRESS_KIND_LABEL, ADDRESS_MODES, ADDRESS_ORDERS } from '@/components/subscriptions/addressOrder'
 import AutoPicker from '@/components/subscriptions/AutoPicker'
 import NodeList, { type NodeOption } from '@/components/subscriptions/NodeList'
 import ProfilePicker from '@/components/subscriptions/ProfilePicker'
@@ -76,6 +80,9 @@ function EditDialog({
   const [excluded, setExcluded] = useState<number[]>(subscription?.excluded_nodes ?? [])
   const [nodeOrder, setNodeOrder] = useState<number[]>(subscription?.node_order ?? [])
   const [addressOrder, setAddressOrder] = useState<AddressOrder | ''>(subscription?.address_order ?? '')
+  const [addressMode, setAddressMode] = useState<AddressMode>(subscription?.address_mode ?? 'both')
+  const [ownAddresses, setOwnAddresses] = useState<Record<string, NodeAddresses>>(subscription?.node_addresses ?? {})
+  const [entries, setEntries] = useState<SubscriptionNode[] | null>(null)
   const [candidates, setCandidates] = useState<SubscriptionCandidate[] | null>(null)
   const [saving, setSaving] = useState(false)
 
@@ -86,6 +93,9 @@ function EditDialog({
         setCandidates([])
         notifyError(messageOf(err))
       })
+    getSubscriptionNodes()
+      .then(setEntries)
+      .catch((err) => notifyError(messageOf(err)))
   }, [notifyError])
 
   const clientOf = new Map((candidates ?? []).map((row) => [row.config_id, row.client_name]))
@@ -133,6 +143,8 @@ function EditDialog({
         excluded_nodes: auto ? excluded : [],
         node_order: nodeOrder,
         address_order: addressOrder,
+        address_mode: addressMode,
+        node_addresses: ownAddresses,
       }
       onSaved(subscription ? await updateSubscription(subscription.id, data) : await createSubscription(data))
     } catch (err) {
@@ -202,16 +214,40 @@ function EditDialog({
             <Spinner label="Загрузка профилей..." className="py-6" />
           )}
         </div>
-        {(nodes.length > 1 || (auto && (nodes.length > 0 || excluded.length > 0))) && (
+        <div className="space-y-1.5">
+          <p className="text-sm font-medium">Как подключаться</p>
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Как подключаться">
+            {ADDRESS_MODES.map(({ value, label }) => (
+              <Button
+                key={value}
+                type="button"
+                size="sm"
+                variant={addressMode === value ? 'default' : 'outline'}
+                aria-pressed={addressMode === value}
+                onClick={() => setAddressMode(value)}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Прямой: домен и IP самого узла. RU-прокси: российский сервер, который пересылает подключение на узел.
+          </p>
+        </div>
+        {(nodes.length > 0 || (auto && excluded.length > 0)) && (
           <div className="space-y-1.5">
             <p className="text-sm font-medium">Узлы и их порядок</p>
             <p className="text-xs text-muted-foreground">
-              Верхний узел идёт в приложении первым.
+              Верхний узел идёт в приложении первым. У каждого можно выбрать свои входы и убрать лишние RU-прокси.
               {auto && ' Крестик исключает узел: остальные и будущие продолжат добавляться сами.'}
             </p>
             <NodeList
               nodes={nodes}
               onOrder={setNodeOrder}
+              entries={entries}
+              mode={addressMode}
+              own={ownAddresses}
+              onOwn={(id, value) => setOwnAddresses((prev) => ({ ...prev, [id]: value }))}
               excluded={excluded.map(option)}
               onExclude={
                 auto
@@ -221,25 +257,27 @@ function EditDialog({
             />
           </div>
         )}
-        <div className="space-y-1.5">
-          <Label htmlFor="subscription-addresses">Порядок адресов</Label>
-          <Select
-            value={addressOrder || 'default'}
-            onValueChange={(value) => setAddressOrder(value === 'default' ? '' : (value as AddressOrder))}
-          >
-            <SelectTrigger id="subscription-addresses">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="default">Как в настройках подписок</SelectItem>
-              {ADDRESS_ORDERS.map(({ value, label }) => (
-                <SelectItem key={value} value={value}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+        {addressMode !== 'relay' && (
+          <div className="space-y-1.5">
+            <Label htmlFor="subscription-addresses">Порядок адресов</Label>
+            <Select
+              value={addressOrder || 'default'}
+              onValueChange={(value) => setAddressOrder(value === 'default' ? '' : (value as AddressOrder))}
+            >
+              <SelectTrigger id="subscription-addresses">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="default">Как в настройках подписок</SelectItem>
+                {ADDRESS_ORDERS.map(({ value, label }) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
       </div>
     </AppDialog>
   )
@@ -314,11 +352,16 @@ function LinkDialog({
                 <div className="flex items-center gap-2">
                   <Badge variant="outline">{profile.country ?? '—'}</Badge>
                   <span className="min-w-0 flex-1 truncate">{profile.name}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {[
+                      ...new Set(profile.addresses.map(({ kind, relay }) => (kind === 'relay' ? (relay ?? 'RU-прокси') : 'прямой'))),
+                    ].join(' + ')}
+                  </span>
                 </div>
                 <ol aria-label={`Адреса ${profile.name}`} className="space-y-0.5 text-xs text-muted-foreground">
                   {profile.addresses.map(({ address, kind }) => (
                     <li key={address} className="flex gap-2">
-                      <span className="w-14 shrink-0">{ADDRESS_KIND_LABEL[kind]}</span>
+                      <span className="w-16 shrink-0">{ADDRESS_KIND_LABEL[kind]}</span>
                       <span className="min-w-0 break-all font-mono">{address}</span>
                     </li>
                   ))}
@@ -328,7 +371,8 @@ function LinkDialog({
           </ul>
           {preview !== null && preview.unavailable > 0 && (
             <SettingsAlert variant="warning" className="mt-2">
-              Сейчас не получено: {profilesLabel(preview.unavailable)}. Узел не ответил, или такого файла у клиента на нём нет.
+              Сейчас не получено: {profilesLabel(preview.unavailable)}. Узел не ответил, такого файла у клиента на нём нет
+              или у узла не осталось выбранных входов.
               Приложение оставит у себя прежние.
             </SettingsAlert>
           )}
@@ -418,6 +462,7 @@ export default function SubscriptionsView({ success, notifyError, settingsLink =
                 <h2 className="truncate font-semibold">{sub.name}</h2>
                 <p className="text-xs text-muted-foreground">
                   {profilesLabel(sub.profile_count)}
+                  {sub.address_mode !== 'both' && ` · ${ADDRESS_MODES.find(({ value }) => value === sub.address_mode)?.label.toLowerCase().replace('ru', 'RU')}`}
                   {sub.auto && ' · новые узлы сами'}
                   {sub.excluded_nodes.length > 0 && ` · исключено узлов: ${sub.excluded_nodes.length}`}
                   {' · '}

@@ -41,14 +41,28 @@ DEFAULT_VPN_DNS = 2
 # читаем из установленного kresd.conf: иначе панель либо запишет 7 в новую базу
 # (kresd падает в panic('Invalid dns value')), либо спрячет GeoHide на старой.
 _DNS_LABELS: dict[str, str] = {
-    "russia_dns": "MSK-IX + NSDI + BI.ZONE + TransTeleCom (по умолчанию, для РФ)",
+    "russia_dns": "Российские: MSK-IX, BI.ZONE, TransTeleCom и др. (по умолчанию, для РФ)",
     "world_dns": "Cloudflare + Quad9 + ControlD + UltraDNS",
     "yandex_dns": "Яндекс (EDNS Client Subnet)",
     "google_dns": "Google (EDNS Client Subnet)",
     "adguard_dns": "AdGuard (блокировка рекламы и фишинга)",
     "comss_dns": "Comss (доп. проксирование)",
     "geohide_dns": "GeoHide (доп. проксирование)",
+    "dagami_dns": "Dagami (доп. проксирование)",
 }
+# Свежие kresd.conf пишут адреса прямо в ветке: набор узнаём по адресу, который есть только в нём.
+# Ветки с незнакомыми адресами (служебный набор OpenNIC) в выбор не попадают.
+_DNS_BY_ADDRESS: dict[str, str] = {
+    "62.76.76.62": "russia_dns",
+    "1.1.1.1": "world_dns",
+    "77.88.8.8": "yandex_dns",
+    "8.8.8.8": "google_dns",
+    "94.140.14.14": "adguard_dns",
+    "212.109.221.20": "comss_dns",
+    "45.131.64.204": "geohide_dns",
+    "48.102.213.179": "dagami_dns",
+}
+_INLINE_BRANCH = re.compile(r"\bdns\s*==\s*(\d+)(?:\s+or\s+dns\s*==\s*\d+)*\s+then(.*?)(?=\n\s*(?:elseif|else|end)\b)", re.DOTALL)
 _DNS_BRANCH = re.compile(r"dns\s*==\s*(\d+)\s+then\s*\n?\s*return\s+([A-Za-z_]\w*_dns)\b")
 
 _ANTIZAPRET_LINE = re.compile(r"^(local\s+(?:antizapret_dns|dns1)\s*=\s*)(\d+)([^\n]*)$", re.MULTILINE)
@@ -65,6 +79,10 @@ def antizapret_dns_options(content: str | None) -> tuple[tuple[str, str], ...]:
         int(number): resolver
         for number, resolver in _DNS_BRANCH.findall(content or "")
     }
+    for number, block in _INLINE_BRANCH.findall(content or ""):
+        for address, resolver in _DNS_BY_ADDRESS.items():
+            if f"'{address}'" in block:
+                branches[int(number)] = resolver
     if not branches:
         return ANTIZAPRET_DNS_OPTIONS
     return tuple(

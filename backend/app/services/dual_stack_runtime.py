@@ -4,6 +4,7 @@ import copy
 import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -80,7 +81,6 @@ class DualStackRuntime:
         address = ipaddress.ip_address(target)
         if address.version != family:
             raise ValueError("Адрес probe не соответствует семейству")
-        started = time.monotonic()
         try:
             result = self._runner(
                 ["ping", f"-{family}", "-c", "3", "-W", "2", target],
@@ -88,7 +88,9 @@ class DualStackRuntime:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"reachable": False, "target": target, "error": str(exc)}
-        latency = round((time.monotonic() - started) * 1000 / 3, 2)
+        # время работы команды сюда не годится: между пакетами ping ждёт секунду
+        rtt = re.search(r"= [\d.]+/([\d.]+)/", result.stdout or "")
+        latency = round(float(rtt[1]), 2) if rtt else None
         return {
             "reachable": result.returncode == 0,
             "target": target,

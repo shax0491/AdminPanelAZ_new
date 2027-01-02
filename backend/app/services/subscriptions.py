@@ -30,13 +30,17 @@ from app.services.ip_restriction import rate_limit_ip_key
 from app.services.node_adapter import node_request_timeout_cap
 from app.services.node_manager import get_adapter_for_node
 from app.services.openvpn_pki import batched_profile_files
+from app.services.openvpn_remote_hosts import split_alt
 from app.services.profile_delivery import (
     ADDRESS_ORDERS,
     address_kind,
     load_node_remote_hosts,
+    node_relays,
     order_hosts,
+    pick_hosts,
     read_profile_with_spares,
     relay_addresses,
+    relay_key,
     wireguard_host_from_adapter,
     with_live_relays,
 )
@@ -157,6 +161,16 @@ def get_update_hours(db: Session) -> int:
 def get_address_order(db: Session, sub: Subscription | None = None) -> str:
     value = (sub.address_order if sub else "") or _get_setting(db, "subscription_address_order") or ""
     return value if value in ADDRESS_ORDERS else DEFAULT_ADDRESS_ORDER
+
+
+def address_choice(sub: Subscription, node_id: int) -> tuple[str, set[str]]:
+    """(both | direct | relay, ключи убранных реле): своё у узла, иначе общее для подписки."""
+    own = _node_addresses(sub).get(str(node_id), {})
+    return own.get("mode") or sub.address_mode or "both", set(own.get("without") or [])
+
+
+def _node_addresses(sub: Subscription) -> dict[str, dict]:
+    return json.loads(sub.node_addresses or "{}")
 
 
 def _install_command(base: str) -> str:
@@ -321,6 +335,26 @@ def candidates(db: Session) -> list[dict]:
     ]
 
 
+def node_entries(db: Session) -> list[dict]:
+    """Входы каждого VPN-узла: прямые адреса и RU-прокси, из которых собираются профили."""
+    relays = relay_addresses(db)
+    out = []
+    for node in db.query(Node).filter(Node.node_kind.notin_(("proxy", "mtproxy"))).order_by(Node.name).all():
+        known = node_relays(db, node.id)
+        direct: list[dict] = []
+        found: dict[str, dict] = {}
+        for item in with_live_relays(db, node.id, load_node_remote_hosts(db, node.id)):
+            address = split_alt(item)[1]
+            kind = address_kind(address, relays)
+            if kind != "relay":
+                direct.append({"address": address, "kind": kind})
+                continue
+            key, name, status = relay_key(address, known)
+            found.setdefault(key, {"key": key, "name": name, "status": status, "addresses": []})["addresses"].append(address)
+        out.append({"id": node.id, "name": node.label, "direct": direct, "relays": list(found.values())})
+    return out
+
+
 def _state(sub: Subscription) -> str:
     if not sub.enabled:
         return "disabled"
@@ -386,6 +420,8 @@ def subscription_payload(db: Session, sub: Subscription) -> dict:
         "excluded_nodes": _ids(sub.excluded_nodes),
         "node_order": _ids(sub.node_order),
         "address_order": sub.address_order or "",
+        "address_mode": sub.address_mode or "both",
+        "node_addresses": _node_addresses(sub),
         "profile_count": len(selected_profiles(db, sub)),
     }
 
@@ -403,7 +439,7 @@ def save_subscription(db: Session, sub: Subscription | None, values: dict) -> Su
         sub = Subscription()
         _set_new_token(sub)
         db.add(sub)
-    for key in ("name", "enabled", "expires_at", "address_order"):
+    for key in ("name", "enabled", "expires_at", "address_order", "address_mode"):
         if key in values:
             setattr(sub, key, values[key])
     if "auto" in values:
@@ -413,6 +449,9 @@ def save_subscription(db: Session, sub: Subscription | None, values: dict) -> Su
     for key in ("excluded_nodes", "node_order"):
         if key in values:
             setattr(sub, key, ",".join(map(str, dict.fromkeys(values[key]))))
+    if "node_addresses" in values:
+        own = {str(key): value for key, value in values["node_addresses"].items() if value["mode"] or value["without"]}
+        sub.node_addresses = json.dumps(own) if own else ""
     if not sub.auto_client:
         sub.excluded_nodes = ""  # исключение относится к автоподбору: выбранное вручную не должно молча пропадать
     if "items" in values:
@@ -506,9 +545,13 @@ def _node_paths(adapter, wanted: list[tuple[VpnConfig, str]]) -> dict[tuple[int,
     return paths
 
 
-def _read_node(adapter, hosts: list[str], wanted: list[tuple[VpnConfig, str]]) -> dict[tuple[int, str], tuple]:
+def _read_node(
+    adapter, hosts: list[str], wanted: list[tuple[VpnConfig, str]], mode: str, relays: set[str]
+) -> dict[tuple[int, str], tuple]:
     """Без обращений к базе: работает в отдельном потоке. Чего нет в ответе, то сейчас недоступно."""
     out: dict[tuple[int, str], tuple] = {}
+    if mode == "relay" and not hosts:
+        return out
     try:
         paths = _node_paths(adapter, wanted)
         wireguard_host = None if hosts or not paths else wireguard_host_from_adapter(adapter)
@@ -519,7 +562,13 @@ def _read_node(adapter, hosts: list[str], wanted: list[tuple[VpnConfig, str]]) -
         if key not in {(config.id, kind) for config, kind in wanted}:
             continue
         try:
-            out[key] = read_profile_with_spares(adapter, path, hosts, wireguard_host=wireguard_host)
+            config, spare = read_profile_with_spares(adapter, path, hosts, wireguard_host=wireguard_host)
+            kinds = {item["kind"] == "relay" for item in profile_addresses({"config": config, "spare": spare}, relays)}
+            # без подходящего адреса в файле остаётся записанный на узле: «только RU-прокси» не должно выдать прямой
+            if mode != "both" and (mode == "direct") in kinds:
+                logger.warning("subscription: no %s address for a profile", mode)
+                continue
+            out[key] = config, spare
         except Exception as exc:  # noqa: BLE001
             logger.warning("subscription: profile is unavailable (%s)", type(exc).__name__)
     return out
@@ -540,11 +589,13 @@ def _collect(db: Session, sub: Subscription) -> dict:
                 continue
             try:
                 adapter = get_adapter_for_node(node)
-                hosts = order_hosts(with_live_relays(db, node.id, load_node_remote_hosts(db, node.id)), first, relays)
+                mode, without = address_choice(sub, node.id)
+                hosts = with_live_relays(db, node.id, load_node_remote_hosts(db, node.id))
+                hosts = order_hosts(pick_hosts(hosts, mode, without, relays, node_relays(db, node.id)), first, relays)
             except Exception as exc:  # noqa: BLE001 - узел без ключа или с повреждёнными настройками
                 logger.warning("subscription: node_id=%s skipped (%s)", node.id, type(exc).__name__)
                 continue
-            jobs.append(pool.submit(contextvars.copy_context().run, _read_node, adapter, hosts, wanted))
+            jobs.append(pool.submit(contextvars.copy_context().run, _read_node, adapter, hosts, wanted, mode, relays))
         for job in jobs:
             ready.update(job.result())
 

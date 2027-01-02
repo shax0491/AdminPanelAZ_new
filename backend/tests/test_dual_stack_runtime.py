@@ -310,3 +310,9 @@ def test_egress_probe_url_is_injectable_for_isolated_runtime_qa(tmp_path: Path):
 
     assert result["reachable"] is True
     assert runner.calls[-1][-1] == "http://egress.test:18080/"
+
+
+def test_probe_reports_ping_round_trip_not_command_time():
+    summary = "3 packets transmitted, 3 received, 0% packet loss, time 2003ms\nrtt min/avg/max/mdev = 40.101/41.256/43.002/0.9 ms\n"
+    runtime = DualStackRuntime(runner=lambda args, timeout=20: completed(args, stdout=summary))
+    assert runtime.probe(4, "192.0.2.1")["latency_ms"] == 41.26

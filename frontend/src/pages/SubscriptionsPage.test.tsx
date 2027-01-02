@@ -9,6 +9,7 @@ import SubscriptionsPage from './SubscriptionsPage'
 const api = vi.hoisted(() => ({
   getSubscriptions: vi.fn(),
   getSubscriptionCandidates: vi.fn(),
+  getSubscriptionNodes: vi.fn(),
   getSubscriptionPreview: vi.fn(),
   getSubscriptionQr: vi.fn(),
   createSubscription: vi.fn(),
@@ -41,6 +42,8 @@ const SUB: Subscription = {
   excluded_nodes: [],
   node_order: [],
   address_order: '',
+  address_mode: 'both',
+  node_addresses: {},
   profile_count: 1,
 }
 const SETTINGS: SubscriptionSettings = {
@@ -60,6 +63,18 @@ beforeEach(() => {
   api.getSubscriptionCandidates.mockResolvedValue([
     { config_id: 10, node_id: 1, node: 'DE1', client_name: 'ivan', kinds: [{ kind: 'amneziawg3:antizapret', label: 'AWG 3.1 AZ' }] },
     { config_id: 20, node_id: 2, node: 'LV1', client_name: 'ivan', kinds: [{ kind: 'openvpn:vpn', label: 'OpenVPN VPN' }] },
+  ])
+  api.getSubscriptionNodes.mockResolvedValue([
+    {
+      id: 1,
+      name: 'DE1',
+      direct: [{ address: 'de1.example.com', kind: 'domain' }],
+      relays: [
+        { key: '11', name: 'RU2', status: 'online', addresses: ['ru2.example.com:6101'] },
+        { key: '12', name: 'RU3', status: 'offline', addresses: ['ru3.example.com:6101'] },
+      ],
+    },
+    { id: 2, name: 'LV1', direct: [], relays: [] },
   ])
   api.getSubscriptionPreview.mockResolvedValue({ profiles: [], unavailable: 1 })
   api.getSubscriptionQr.mockResolvedValue(new Blob())
@@ -91,6 +106,8 @@ describe('SubscriptionsPage', () => {
         excluded_nodes: [],
         node_order: [],
         address_order: '',
+        address_mode: 'both',
+        node_addresses: {},
       }),
     )
     expect(await screen.findByAltText('QR-код ссылки подписки')).toBeTruthy()
@@ -119,6 +136,8 @@ describe('SubscriptionsPage', () => {
         excluded_nodes: [],
         node_order: [],
         address_order: '',
+        address_mode: 'both',
+        node_addresses: {},
       }),
     )
     expect(await screen.findByText(/новые узлы сами/)).toBeTruthy()
@@ -184,6 +203,36 @@ describe('SubscriptionsPage', () => {
     expect(await screen.findByText(/исключено узлов: 1/)).toBeTruthy()
   })
 
+  it('показывает входы узлов и сохраняет режим и убранные RU-прокси', async () => {
+    api.updateSubscription.mockResolvedValue({ ...SUB, address_mode: 'relay' })
+    page(<SubscriptionsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: /Изменить/ }))
+    const dialog = await screen.findByRole('dialog')
+    const button = (name: string) => within(dialog).getByRole('button', { name })
+    const row = async (text: string) => within(dialog).findByText((_, node) => node?.textContent === `DE1 · ${text}`)
+    await row('прямой + RU2 + RU3')
+    fireEvent.click(button('Только прямой'))
+    await row('прямой')
+    expect(within(dialog).queryByRole('button', { name: 'RU-прокси RU2 для DE1' })).toBeNull()
+    fireEvent.click(button('Только RU-прокси'))
+    expect(within(dialog).queryByLabelText('Порядок адресов')).toBeNull()
+    fireEvent.click(button('RU-прокси RU2 для DE1'))
+    await row('RU3')
+    fireEvent.click(button('RU-прокси RU3 для DE1'))
+    await row('нет RU-прокси: узел не придёт в приложение')
+    fireEvent.click(button('RU-прокси RU3 для DE1'))
+    fireEvent.change(within(dialog).getByLabelText('Входы узла DE1'), { target: { value: 'both' } })
+    await row('прямой + RU3')
+    fireEvent.click(button('Сохранить'))
+    await waitFor(() =>
+      expect(api.updateSubscription).toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({ address_mode: 'relay', node_addresses: { 1: { mode: 'both', without: ['11'] } } }),
+      ),
+    )
+    expect(await screen.findByText(/только RU-прокси/)).toBeTruthy()
+  })
+
   it('в ручном выборе снимает и ставит узел целиком', async () => {
     page(<SubscriptionsPage />)
     fireEvent.click(await screen.findByRole('button', { name: /Изменить/ }))
@@ -205,7 +254,7 @@ describe('SubscriptionsPage', () => {
           route: 'split',
           addresses: [
             { address: 'de1.example.com:51905', kind: 'domain' },
-            { address: 'ru3.example.com:6106', kind: 'relay' },
+            { address: 'ru3.example.com:6106', kind: 'relay', relay: 'RU3' },
           ],
         },
       ],
@@ -216,8 +265,9 @@ describe('SubscriptionsPage', () => {
     const list = await screen.findByRole('list', { name: 'Адреса DE1 AWG 3.1 AZ' })
     expect(within(list).getAllByRole('listitem').map((row) => row.textContent)).toEqual([
       'Доменde1.example.com:51905',
-      'RU-релеru3.example.com:6106',
+      'RU-проксиru3.example.com:6106',
     ])
+    expect(screen.getByText('прямой + RU3')).toBeTruthy()
   })
 
   it('перевыпускает ссылку только после подтверждения', async () => {

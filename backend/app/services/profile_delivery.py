@@ -124,6 +124,40 @@ def address_kind(address: str, relays: set[str]) -> str:
     return "ip"
 
 
+def node_relays(db: Session, node_id: int) -> dict[str, tuple[str, str, str | None]]:
+    """Адрес реле → (ключ, имя, статус) для прокси-узлов этого VPN-узла, затем для остальных с тем же адресом."""
+    proxies = db.query(Node).filter(Node.node_kind == "proxy").order_by(Node.id).all()
+    out: dict[str, tuple[str, str, str | None]] = {}
+    for proxy in sorted(proxies, key=lambda row: row.linked_vpn_node_id != node_id):
+        for address in (proxy.host, proxy.ipv4_address, proxy.ipv6_address):
+            if address:
+                # «RU3_DE1» - реле RU3 для узла DE1
+                out.setdefault(address.lower(), (str(proxy.id), proxy.label.partition("_")[0], proxy.status.value))
+    return out
+
+
+def relay_key(address: str, known: dict[str, tuple[str, str, str | None]]) -> tuple[str, str, str | None]:
+    """Реле, записанное в адресах узла без карточки прокси, узнаётся по самому адресу."""
+    host = split_host_port(address)[0].lower()
+    return known.get(host) or (host, host, None)
+
+
+def pick_hosts(
+    hosts: list[str], mode: str, without: set[str], relays: set[str], known: dict[str, tuple[str, str, str | None]]
+) -> list[str]:
+    """Только выбранные входы: прямые, реле или те и другие, без убранных реле."""
+
+    def wanted(address: str) -> bool:
+        if address_kind(address, relays) != "relay":
+            return mode != "relay"
+        return mode != "direct" and relay_key(address, known)[0] not in without
+
+    out = [item for item in hosts if wanted(split_alt(item)[1])]
+    if not isinstance(hosts, HostsList):
+        return out
+    return HostsList(out, hosts.assign, {name: address for name, address in hosts.override.items() if wanted(address)})
+
+
 def order_hosts(hosts: list[str], first: str, relays: set[str]) -> list[str]:
     """Адреса по видам, внутри вида порядок карточки узла; свой «Адрес входа» клиента остаётся первым."""
     rank = {kind: index for index, kind in enumerate(ADDRESS_ORDERS[first])}

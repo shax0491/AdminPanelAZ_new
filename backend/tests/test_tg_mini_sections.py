@@ -46,6 +46,6 @@ def test_mini_app_gets_the_list_only_for_an_admin(db, monkeypatch):
 
 def test_mini_app_token_opens_the_new_endpoints():
     managed = [route.endpoint for route in subscriptions.router.routes]
-    assert len(managed) == 8
+    assert len(managed) == 9
     for endpoint in (*managed, get_tg_mini_sections, put_tg_mini_sections):
         assert getattr(endpoint, "_tg_mini_token_allowed", False), endpoint.__name__

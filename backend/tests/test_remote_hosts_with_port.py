@@ -108,3 +108,22 @@ def test_relay_only_hosts_keep_vpn_port_on_second_pass():
     assert "remote relay.example 6200 udp4\n" in once
     assert "6201" not in once
     assert apply_openvpn_remote_hosts(once, hosts) == once
+
+
+def test_direct_address_never_gets_a_relay_port():
+    # файл когда-то записан с одним только реле: собственных портов узла в нём не осталось
+    lost = "client\n" + "".join(f"remote ru2.example {port} {proto}\n" for port, proto in (("6201", "udp4"), ("6201", "tcp4")))
+    out = apply_openvpn_remote_hosts(lost, ["de2.example", "192.0.2.5", "ru2.example:6201"])
+    for host in ("de2.example", "192.0.2.5"):
+        lines = [line.split()[2:] for line in out.splitlines() if line.startswith(f"remote {host} ")]
+        assert lines == [[port, proto] for proto in ("udp4", "tcp4") for port in ("50443", "504", "443")]
+    assert {line.split()[2] for line in out.splitlines() if "ru2.example" in line} == {"6201"}
+    assert apply_openvpn_remote_hosts(out, ["de2.example", "192.0.2.5", "ru2.example:6201"]) == out
+
+    full = lost.replace("6201", "6200")
+    assert "remote de2.example 50080 udp4\nremote de2.example 508 udp4\nremote de2.example 80 udp4\n" in apply_openvpn_remote_hosts(
+        full, ["de2.example"]
+    )
+    # реле сменилось, а в файле порты прежнего: они тоже не порты узла
+    mixed = "remote de2.example 50443 udp4\nremote ru1.example 6101 udp4\n"
+    assert apply_openvpn_remote_hosts(mixed, ["de2.example", "ru2.example:6201"]).count("de2.example") == 1

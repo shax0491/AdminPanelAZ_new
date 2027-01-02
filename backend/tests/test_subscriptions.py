@@ -259,7 +259,7 @@ def test_address_order_default_setting_and_own_order(world):
     world.http.patch(url, json={"address_order": ""})  # снова как в настройках
     preview = world.http.get(f"{url}/preview").json()["profiles"][0]
     assert preview["addresses"] == [
-        {"address": IP, "kind": "ip"}, {"address": DOMAIN, "kind": "domain"}, {"address": RELAY, "kind": "relay"},
+        {"address": IP, "kind": "ip"}, {"address": DOMAIN, "kind": "domain"}, {"address": RELAY, "kind": "relay", "relay": "RU-11"},
     ]
 
 
@@ -463,11 +463,61 @@ def test_old_database_gets_the_tables_and_keeps_clients(tmp_path, monkeypatch):
         assert {"subscriptions", "subscription_items"} <= tables
         assert raw.execute("SELECT client_name FROM vpn_configs").fetchall() == [("ivan",)]
         # база 0.16: подписка есть, новых столбцов ещё нет
-        for name in ("excluded_nodes", "node_order", "address_order"):
+        for name in ("excluded_nodes", "node_order", "address_order", "address_mode", "node_addresses"):
             raw.execute(f"ALTER TABLE subscriptions DROP COLUMN {name}")
         raw.execute("INSERT INTO subscriptions (id, name, token_hash, token_encrypted, enabled, created_at, updated_at, auto_kinds) VALUES (1, 'a', 'h', 't', 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00', '')")
     database.run_db_migrations()
     with sessionmaker(bind=engine)() as db:
         old = db.get(Subscription, 1)
-        assert (old.excluded_nodes, old.node_order, old.address_order) == ("", "", "")
+        assert (old.excluded_nodes, old.node_order, old.address_order, old.address_mode, old.node_addresses) == ("", "", "", "", "")
     engine.dispose()
+
+
+def _preview_addresses(world, sub_id):
+    service._manifest_cache.clear()
+    rows = world.http.get(f"/api/subscriptions/{sub_id}/preview").json()
+    return {row["name"]: [(a["kind"], a.get("relay"), a["address"].rsplit(":", 1)[0]) for a in row["addresses"]] for row in rows["profiles"]}, rows[
+        "unavailable"
+    ]
+
+
+def test_entry_mode_and_relay_choice_reach_the_app_exactly(world):
+    with world.make() as db:
+        for node_id, name, link, base in ((11, "RU2_DE1", 1, 6100), (12, "RU3_DE1", 1, 6100), (21, "RU2_LV1", 2, 6400)):
+            relay = _relay(node_id, f"{name[:3].lower()}.example", link, base)
+            relay.name = name
+            db.add(relay)
+        db.commit()
+    nodes = {row["name"]: row for row in world.http.get("/api/subscriptions/nodes").json()}
+    assert [(r["key"], r["name"]) for r in nodes["DE1"]["relays"]] == [("11", "RU2"), ("12", "RU3")]
+    assert nodes["DE1"]["direct"] == [{"address": "node1.example", "kind": "domain"}]
+
+    items = [{"config_id": 10, "kind": "amneziawg3:antizapret"}, {"config_id": 20, "kind": "wireguard:vpn"}]
+    sub = world.http.post("/api/subscriptions", json={"name": "Fold", "items": items}).json()
+    de1, lv1 = "DE1 AWG 3.1 AZ", "LV1 WG VPN"
+    assert sub["address_mode"] == "both" and sub["node_addresses"] == {}
+    got, _ = _preview_addresses(world, sub["id"])
+    assert got[de1] == [("domain", None, "node1.example"), ("relay", "RU2", "ru2.example"), ("relay", "RU3", "ru3.example")]
+
+    def patch(**values):
+        assert world.http.patch(f"/api/subscriptions/{sub['id']}", json=values).status_code == 200
+        return _preview_addresses(world, sub["id"])
+
+    got, _ = patch(address_mode="direct")
+    assert got == {de1: [("domain", None, "node1.example")], lv1: [("domain", None, "node2.example")]}
+    got, _ = patch(address_mode="relay")
+    assert [kind for rows in got.values() for kind, _, _ in rows] == ["relay"] * len([1 for rows in got.values() for _ in rows])
+    # своё у узла важнее общего; убранное реле не приходит
+    got, _ = patch(node_addresses={"1": {"mode": "relay", "without": ["11"]}, "2": {"mode": "direct", "without": []}})
+    assert got == {de1: [("relay", "RU3", "ru3.example")], lv1: [("domain", None, "node2.example")]}
+    # убраны все реле: прямой адрес из файла не подставляется, профиль считается недоступным
+    got, unavailable = patch(node_addresses={"1": {"mode": "relay", "without": ["11", "12"]}})
+    assert de1 not in got and unavailable == 1
+    got, _ = patch(address_mode="both", node_addresses={"1": {"mode": "", "without": ["12"]}})
+    assert got[de1] == [("domain", None, "node1.example"), ("relay", "RU2", "ru2.example")]
+    with world.make() as db:  # номер удалённого реле SQLite отдаст новому: тот не должен оказаться убранным
+        purge_node_related(db, 12)
+        db.commit()
+    assert world.http.get("/api/subscriptions").json()[0]["node_addresses"] == {"1": {"mode": "", "without": []}}
+    assert patch(node_addresses={})[0][de1][-1][1] == "RU3"
+    assert world.http.patch(f"/api/subscriptions/{sub['id']}", json={"address_mode": "vpn"}).status_code == 422

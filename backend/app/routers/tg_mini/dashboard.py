@@ -2,75 +2,75 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.auth import require_tg_mini_admin
 from app.database import get_db
-from app.models import User, VpnConfig
-from app.services.awg2_noc import fetch_awg2_peers_for_adapter
-from app.services.awg3_noc import fetch_awg3_peers_for_adapter
-from app.services.feature_toggles import is_awg3_enabled
-from app.services.node_manager import get_active_adapter, get_active_node
+from app.models import Node, User, VpnConfig
+from app.routers.monitoring import _build_monitoring_overview
 from app.services.wireguard_status import wireguard_peer_is_online
 
 router = APIRouter()
 
+_PEER_FIELDS = {"client_name", "public_key", "transfer_rx", "transfer_tx", "latest_handshake"}
+
 
 @router.get("/dashboard")
-def mini_dashboard(current_user: User = Depends(require_tg_mini_admin), db: Session = Depends(get_db)):
-    adapter = get_active_adapter(db)
-    ovpn = adapter.parse_openvpn_status()
-    wg = adapter.parse_wireguard_status()
-    wg_online = [p for p in wg if wireguard_peer_is_online(p)]
-    try:
-        amneziawg2_peers = fetch_awg2_peers_for_adapter(adapter)
-    except Exception:
-        amneziawg2_peers = []
-    amneziawg2_online = [p for p in amneziawg2_peers if wireguard_peer_is_online(p)]
-    try:
-        amneziawg3_peers = fetch_awg3_peers_for_adapter(adapter) if is_awg3_enabled(db) else []
-    except Exception:
-        amneziawg3_peers = []
-    amneziawg3_online = [p for p in amneziawg3_peers if wireguard_peer_is_online(p)]
-    node = get_active_node(db)
-    configs = db.query(VpnConfig).filter(VpnConfig.node_id == node.id).count()
-    return {
-        "total_configs": configs,
-        "connected_openvpn": len(ovpn),
-        "connected_wireguard": len(wg_online),
-        "total_wireguard_peers": len(wg),
-        "connected_amneziawg2": len(amneziawg2_online),
-        "total_amneziawg2_peers": len(amneziawg2_peers),
-        "connected_amneziawg3": len(amneziawg3_online),
-        "total_amneziawg3_peers": len(amneziawg3_peers),
-        "server_ip": adapter.get_server_ip(),
-        "openvpn_clients": [c.model_dump() for c in ovpn[:20]],
-        "wireguard_peers": [
-            p.model_dump(include={"client_name", "public_key", "transfer_rx", "transfer_tx", "latest_handshake"})
-            for p in wg_online[:20]
-        ],
-        "amneziawg2_peers": [
+def mini_dashboard(
+    node_ids: str = Query(default="", pattern=r"^(\d+(,\d+)*)?$", max_length=2000),
+    _: User = Depends(require_tg_mini_admin),
+    db: Session = Depends(get_db),
+):
+    """Кто в сети на выбранных узлах (пусто - на всех): те же данные, что в мониторинге веб-панели."""
+    vpn_nodes = [
+        node for node in db.query(Node).order_by(Node.name).all() if (node.node_kind or "vpn") == "vpn"
+    ]
+    labels = {node.id: node.label for node in vpn_nodes}
+    chosen = {int(part) for part in node_ids.split(",") if part}
+    if chosen - labels.keys():
+        raise HTTPException(status_code=404, detail="Узел не найден. Обновите страницу.")
+    everything = not chosen or chosen == labels.keys()
+    selected = chosen or set(labels)
+    # dedupe складывает клиента HA-группы в одну строку; для части узлов нужны сеансы каждого узла
+    overview = _build_monitoring_overview(db, scope="all", ha_mode="dedupe" if everything else "raw")
+
+    def here(rows: list) -> list:
+        return [row for row in rows if row.node_id in selected]
+
+    def dump(row, fields: set[str]) -> dict:
+        node_id = row.active_node_id or row.node_id
+        return row.model_dump(include=fields) | {"node_id": node_id, "node_name": labels.get(node_id, row.node_name)}
+
+    openvpn = here(overview.openvpn_clients)
+    payload: dict = {
+        "connected_openvpn": len(openvpn),
+        "openvpn_clients": [dump(row, {"common_name", "bytes_received", "bytes_sent"}) for row in openvpn],
+    }
+    for protocol in ("wireguard", "amneziawg2", "amneziawg3"):
+        peers = here(getattr(overview, f"{protocol}_peers"))
+        online = [peer for peer in peers if wireguard_peer_is_online(peer)]
+        payload[f"connected_{protocol}"] = len(online)
+        payload[f"total_{protocol}_peers"] = len(peers)
+        payload[f"{protocol}_peers"] = [dump(peer, _PEER_FIELDS) for peer in online]
+
+    summaries = {row.node_id: row for row in overview.nodes_summary}
+    return payload | {
+        "nodes": [
             {
-                "client_name": getattr(p, "client_name", None),
-                "public_key": getattr(p, "public_key", ""),
-                "transfer_rx": getattr(p, "transfer_rx", 0),
-                "transfer_tx": getattr(p, "transfer_tx", 0),
-                "latest_handshake": getattr(p, "latest_handshake", None),
+                "id": node_id,
+                "name": label,
+                "online": sum(
+                    getattr(summaries[node_id], f"connected_{protocol}")
+                    for protocol in ("openvpn", "wireguard", "amneziawg2", "amneziawg3")
+                )
+                if node_id in summaries
+                else 0,
+                "error": summaries[node_id].error if node_id in summaries else None,
             }
-            for p in amneziawg2_online[:20]
+            for node_id, label in labels.items()
         ],
-        "amneziawg3_peers": [
-            {
-                "client_name": getattr(p, "client_name", None),
-                "public_key": getattr(p, "public_key", ""),
-                "transfer_rx": getattr(p, "transfer_rx", 0),
-                "transfer_tx": getattr(p, "transfer_tx", 0),
-                "latest_handshake": getattr(p, "latest_handshake", None),
-            }
-            for p in amneziawg3_online[:20]
-        ],
-        "timestamp": datetime.utcnow().isoformat(),
+        "total_configs": db.query(VpnConfig).filter(VpnConfig.node_id.in_(selected)).count(),
+        "server_ip": summaries[next(iter(selected))].server_ip if len(selected) == 1 and selected <= summaries.keys() else None,
+        "timestamp": overview.timestamp.isoformat(),
     }

@@ -419,6 +419,11 @@ def purge_node_related(db: Session, node_id: int) -> None:
         for column in ("excluded_nodes", "node_order"):
             kept = [part for part in getattr(sub, column).split(",") if part and part != str(node_id)]
             setattr(sub, column, ",".join(kept))
+    for sub in db.query(Subscription).filter(Subscription.node_addresses != ""):
+        own = {key: value for key, value in json.loads(sub.node_addresses).items() if key != str(node_id)}
+        for value in own.values():
+            value["without"] = [key for key in value["without"] if key != str(node_id)]
+        sub.node_addresses = json.dumps(own) if own else ""
 
     # The pool itself survives losing its front node — same as linked_vpn_node_id above.
     db.query(FailoverPool).filter(FailoverPool.front_node_id == node_id).update(

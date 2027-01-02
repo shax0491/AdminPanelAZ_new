@@ -16,6 +16,8 @@ local function forward(dns)
 		return policy.FORWARD({'1.1.1.1', '1.0.0.1', '9.9.9.10', '9.9.9.10@9953'})
 	elseif dns == 6 then
 		return policy.STUB({'83.220.169.155', '212.109.195.93'})
+	elseif dns == 7 or dns == 8 then
+		return policy.STUB({'45.131.64.204'})
 	else
 		panic('Invalid dns value')
 	end
@@ -55,6 +57,7 @@ def test_parse_resolver_sets_and_choice():
     # порт @9953 отбрасывается, повтор адреса не дублируется
     assert sets["2"] == ["1.1.1.1", "1.0.0.1", "9.9.9.10"]
     assert sets["6"] == ["83.220.169.155", "212.109.195.93"]
+    assert sets["7"] == sets["8"] == ["45.131.64.204"]
     assert warp_dns.parse_dns_choice(KRESD_CONF) == {"dns1": "1", "dns2": "2"}
 
 

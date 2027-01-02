@@ -1000,6 +1000,7 @@ def _migrate_subscriptions_node_columns() -> None:
         return
     existing = {c["name"] for c in inspector.get_columns("subscriptions")}
     wanted = {"excluded_nodes": "TEXT", "node_order": "TEXT", "address_order": "VARCHAR(16)"}
+    wanted |= {"address_mode": "VARCHAR(16)", "node_addresses": "TEXT"}
     missing = {name: kind for name, kind in wanted.items() if name not in existing}
     if not missing:
         return

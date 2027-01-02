@@ -157,8 +157,9 @@ async function tgAuth(initData: string): Promise<TgMiniAuthResponse> {
   )
 }
 
-export async function getTgDashboard(): Promise<TgMiniDashboard> {
-  return tgFetch<TgMiniDashboard>('/dashboard')
+/** Пустой список: все узлы. */
+export async function getTgDashboard(nodeIds: number[] = []): Promise<TgMiniDashboard> {
+  return tgFetch<TgMiniDashboard>(`/dashboard${nodeIds.length ? `?node_ids=${nodeIds.join(',')}` : ''}`)
 }
 
 export async function getTgConfigs(): Promise<{ configs: TgMiniConfig[] }> {

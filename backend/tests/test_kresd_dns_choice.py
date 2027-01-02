@@ -198,3 +198,25 @@ def test_fork_line_names_are_supported(service):
 def test_fork_defaults_are_not_rewritten():
     # setup.sh при ANTIZAPRET_DNS=1 и VPN_DNS=1 оставляет dns2 = 2 - повторное сохранение ничего не меняет
     assert choice.with_dns_choice(FORK_CONF, antizapret=1, vpn=1) == FORK_CONF
+
+
+def _inline(*branches: tuple[str, str]) -> str:
+    """forward()/upstream() с адресами прямо в ветках, как в kresd.conf с 2027 года."""
+    lines = [f"\t{'if' if not i else 'elseif'} {cond} then\n\t\treturn policy.STUB({{'{ip}'}})" for i, (cond, ip) in enumerate(branches)]
+    return "local function forward(dns)\n" + "\n".join(lines) + "\n\telse\n\t\tpanic('Invalid dns value')\n\tend\nend\n"
+
+
+COMMON = [("dns == 1", "62.76.76.62"), ("dns == 2", "1.1.1.1"), ("dns == 3", "77.88.8.8"), ("dns == 4", "8.8.8.8"), ("dns == 5", "94.140.14.14")]
+
+
+def test_dagami_is_offered_under_the_number_of_the_installed_base():
+    fork = KRESD_CONF + _inline(*COMMON, ("dns == 6", "212.109.221.20"), ("dns == 7 or dns == 8", "45.131.64.204"), ("dns == 9", "48.102.213.179"))
+    options = dict(choice.antizapret_dns_options(fork))
+    assert list(options) == ["1", "2", "3", "4", "5", "6", "7", "9"]
+    assert [options[key].split()[0] for key in ("6", "7", "9")] == ["Comss", "GeoHide", "Dagami"]
+    assert "local antizapret_dns = 9" in choice.with_dns_choice(fork, antizapret=9, vpn=1)
+
+    upstream = KRESD_CONF + _inline(*COMMON, ("dns == 6", "45.131.64.204"), ("dns == 7", "48.102.213.179"), ("dns == 8", "91.190.185.43"))
+    options = dict(choice.antizapret_dns_options(upstream))
+    assert list(options) == ["1", "2", "3", "4", "5", "6", "7"]  # служебный OpenNIC не предлагаем
+    assert [options[key].split()[0] for key in ("6", "7")] == ["GeoHide", "Dagami"]

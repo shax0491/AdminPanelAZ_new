@@ -15,6 +15,22 @@ export interface SubscriptionAuto {
 export type AddressOrder = 'domain' | 'ip' | 'relay'
 export type AddressKind = AddressOrder
 
+/** Какие входы отдавать приложению. */
+export type AddressMode = 'both' | 'direct' | 'relay'
+
+/** Своё у узла: пустой mode - как во всей подписке, without - ключи убранных RU-прокси. */
+export interface NodeAddresses {
+  mode: AddressMode | ''
+  without: string[]
+}
+
+export interface SubscriptionNode {
+  id: number
+  name: string
+  direct: { address: string; kind: AddressKind }[]
+  relays: { key: string; name: string; status: string | null; addresses: string[] }[]
+}
+
 export interface Subscription {
   id: number
   name: string
@@ -34,6 +50,9 @@ export interface Subscription {
   node_order: number[]
   /** Пусто: как в настройках подписок. */
   address_order: AddressOrder | ''
+  address_mode: AddressMode
+  /** По номеру узла. */
+  node_addresses: Record<string, NodeAddresses>
   /** Вручную выбранные и подобранные вместе. */
   profile_count: number
 }
@@ -53,7 +72,7 @@ export interface SubscriptionPreview {
     country: string | null
     route: 'split' | 'full'
     /** В порядке попыток приложения. */
-    addresses: { address: string; kind: AddressKind }[]
+    addresses: { address: string; kind: AddressKind; relay?: string }[]
   }[]
   unavailable: number
 }
@@ -69,11 +88,12 @@ export interface SubscriptionSettings {
 }
 
 export type SubscriptionInput = Partial<
-  Pick<Subscription, 'name' | 'enabled' | 'expires_at' | 'items' | 'auto' | 'excluded_nodes' | 'node_order' | 'address_order'>
+  Pick<Subscription, 'name' | 'enabled' | 'expires_at' | 'items' | 'auto' | 'excluded_nodes' | 'node_order' | 'address_order' | 'address_mode' | 'node_addresses'>
 >
 
 export const getSubscriptions = () => apiFetch<Subscription[]>('/subscriptions')
 export const getSubscriptionCandidates = () => apiFetch<SubscriptionCandidate[]>('/subscriptions/candidates')
+export const getSubscriptionNodes = () => apiFetch<SubscriptionNode[]>('/subscriptions/nodes')
 export const getSubscriptionPreview = (id: number) => apiFetch<SubscriptionPreview>(`/subscriptions/${id}/preview`)
 export const createSubscription = (data: SubscriptionInput) =>
   apiFetch<Subscription>('/subscriptions', { method: 'POST', body: JSON.stringify(data) })

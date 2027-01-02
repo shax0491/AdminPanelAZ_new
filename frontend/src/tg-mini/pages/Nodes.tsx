@@ -137,6 +137,31 @@ function NodeTransportBadge({ node }: { node: TgMiniNode }) {
   )
 }
 
+function ProxyDetails({ proxy }: { proxy: NonNullable<TgMiniNode['proxy']> }) {
+  const facts = [
+    { label: 'Ведёт к узлу', value: proxy.target_name ?? 'не привязан' },
+    { label: 'Порты реле', value: proxy.ports ?? 'не сообщает' },
+    { label: 'Пинг', value: proxy.latency_ms != null ? `${Math.round(proxy.latency_ms)} мс` : 'нет замера' },
+    { label: 'Потери за сутки', value: proxy.loss ? `${proxy.loss.avg}% (макс. ${proxy.loss.max}%)` : 'нет замера' },
+  ]
+  return (
+    <div className="tg-mini-node-meta-grid">
+      <div className="tg-mini-node-meta-span">
+        <p className="tg-mini-node-meta-label">Адреса</p>
+        {proxy.addresses.map((address) => (
+          <MiniCopyValue key={address} value={address} label="адрес" />
+        ))}
+      </div>
+      {facts.map(({ label, value }) => (
+        <div key={label}>
+          <p className="tg-mini-node-meta-label">{label}</p>
+          <p className="text-xs font-medium tabular-nums">{value}</p>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 type BusyAction = { id: number; kind: 'health' | 'activate' }
 
 interface MiniNodeCardProps {
@@ -181,11 +206,14 @@ function MiniNodeCard({ node, isActive, busy, flash, onHealth, onActivate }: Min
                 </Badge>
               )}
             </div>
-            <p className="mono text-xs text-muted-foreground">{nodeAddress(node)}</p>
+            <p className="mono text-xs text-muted-foreground">{node.proxy ? 'RU-прокси' : nodeAddress(node)}</p>
           </div>
           <NodeStatusBadge status={node.status} />
         </div>
 
+        {node.proxy ? (
+          <ProxyDetails proxy={node.proxy} />
+        ) : (
         <div className="tg-mini-node-meta-grid">
           <div>
             <p className="tg-mini-node-meta-label">IP сервера</p>
@@ -204,6 +232,7 @@ function MiniNodeCard({ node, isActive, busy, flash, onHealth, onActivate }: Min
             <p className="mono text-xs">{meta.agentVersion ?? '—'}</p>
           </div>
         </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-1.5">
           <NodeTransportBadge node={node} />

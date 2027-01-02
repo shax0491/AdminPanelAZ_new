@@ -20,7 +20,7 @@ from app.services import subscriptions as service
 from app.services.action_log import log_action
 from app.services.feature_guards import get_feature_service
 from app.services.ip_restriction import ip_restriction_service
-from app.services.profile_delivery import relay_addresses
+from app.services.profile_delivery import node_relays, relay_addresses, relay_key
 from app.services.qr_generator import generate_qr_png
 
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
@@ -29,6 +29,7 @@ public_router = APIRouter(prefix="/sub", tags=["subscriptions"], include_in_sche
 
 
 AddressOrder = Literal["domain", "ip", "relay"]
+AddressMode = Literal["both", "direct", "relay"]
 NodeIds = Annotated[list[Annotated[int, Field(ge=1)]], Field(max_length=200)]
 
 
@@ -49,6 +50,11 @@ class SubscriptionAuto(BaseModel):
         return value
 
 
+class NodeAddresses(BaseModel):
+    mode: AddressMode | Literal[""] = ""
+    without: list[Annotated[str, Field(max_length=255)]] = Field(default=[], max_length=50)
+
+
 class SubscriptionPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     enabled: bool | None = None
@@ -58,6 +64,8 @@ class SubscriptionPatch(BaseModel):
     excluded_nodes: NodeIds | None = None
     node_order: NodeIds | None = None
     address_order: AddressOrder | Literal[""] | None = None
+    address_mode: AddressMode | None = None
+    node_addresses: dict[Annotated[int, Field(ge=1)], NodeAddresses] | None = Field(default=None, max_length=200)
 
     @field_validator("name")
     @classmethod
@@ -136,6 +144,12 @@ def list_candidates(_: User = Depends(require_admin), db: Session = Depends(get_
     return service.candidates(db)
 
 
+@router.get("/nodes")
+@tg_mini_token_allowed
+def list_node_entries(_: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return service.node_entries(db)
+
+
 @router.post("", status_code=201)
 @tg_mini_token_allowed
 def create_subscription(
@@ -205,11 +219,16 @@ def subscription_qr(subscription_id: int, _: User = Depends(require_admin), db: 
 def preview_subscription(subscription_id: int, _: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Что получит приложение прямо сейчас, без ключей."""
     manifest = service.build_manifest(db, service.get_subscription(db, subscription_id))
-    relays = relay_addresses(db)
+    relays, known = relay_addresses(db), node_relays(db, 0)
     return {
         "profiles": [
             {key: p[key] for key in ("id", "name", "country", "route")}
-            | {"addresses": service.profile_addresses(p, relays)}
+            | {
+                "addresses": [
+                    item | ({"relay": relay_key(item["address"], known)[1]} if item["kind"] == "relay" else {})
+                    for item in service.profile_addresses(p, relays)
+                ]
+            }
             for p in manifest["profiles"]
         ],
         "unavailable": len(manifest["unavailable"]),
