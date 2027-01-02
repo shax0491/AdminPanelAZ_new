@@ -14,6 +14,7 @@ HEALTH_METADATA_KEYS = (
     "hostname",
     "antizapret_path",
     "relay_port_base",
+    "relay_ports",
     "antizapret_version",
     "server_ip",
     "services_active",
@@ -29,7 +30,7 @@ HEALTH_METADATA_KEYS = (
 )
 
 # Keep in sync with node agent HTTP API; shared by local adapter and node_agent/main.py.
-NODE_AGENT_VERSION = "1.27.1"
+NODE_AGENT_VERSION = "1.27.2"
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 

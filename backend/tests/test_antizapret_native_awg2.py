@@ -186,6 +186,7 @@ def test_client_sh_option_numbers_match_unified_menu(tmp_path, monkeypatch):
         return ""
 
     monkeypatch.setattr(AntiZapretService, "_run_client_script", fake_run_client_script)
+    monkeypatch.setattr(service, "_wireguard_client_provisioned", lambda _name: bool(calls))
 
     service.add_wireguard_client("alice")
     service.delete_wireguard_client("alice")

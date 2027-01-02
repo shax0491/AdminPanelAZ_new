@@ -9,11 +9,14 @@ import asyncio
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -206,7 +209,25 @@ def dual_stack_probe(
     target: str,
     _: None = Depends(verify_api_key),
 ):
-    return _dual_stack_call(dual_stack_runtime.probe, family, target)
+    result = _dual_stack_call(dual_stack_runtime.probe, family, target)
+    if not result.get("reachable"):
+        latency = _tcp_latency_ms(target)
+        if latency is not None:
+            return {"reachable": True, "target": target, "latency_ms": latency, "error": None}
+    return result
+
+
+def _tcp_latency_ms(target: str) -> float | None:
+    """Узлы AntiZapret не отвечают на ping (защита от сканирования): время соединения с их OpenVPN TCP."""
+    samples = []
+    for port in (50080, 50443):
+        started = time.monotonic()
+        try:
+            socket.create_connection((target, port), timeout=2).close()
+        except OSError:
+            continue
+        samples.append((time.monotonic() - started) * 1000)
+    return round(min(samples), 2) if samples else None
 
 
 class DualStackTransportRequest(BaseModel):
@@ -447,6 +468,22 @@ def _current_status() -> dict:
     return _status_from_rules(_run_iptables_save_nat(), nft_dest.read_ruleset())
 
 
+def _relay_ports() -> str | None:
+    """UDP-порты, которые сервер на деле пересылает узлу: «80, 443, 51900–51999». Только для показа в панели."""
+    try:
+        rules = _run_iptables_save_nat()
+    except HTTPException:
+        return None
+    found = re.findall(r"^-A PREROUTING (?=.*-p udp).*--dport (\d+)(?::(\d+))? .*-j (?:DNAT|REDIRECT)", rules, re.M)
+    spans: list[list[int]] = []
+    for first, last in sorted({(int(a), int(b or a)) for a, b in found}):
+        if spans and first <= spans[-1][1] + 1:
+            spans[-1][1] = max(spans[-1][1], last)
+        else:
+            spans.append([first, last])
+    return ", ".join(str(a) if a == b else f"{a}–{b}" for a, b in spans) or None
+
+
 def _relay_port_base() -> int | None:
     """Начало сотни портов реле этого узла (6100, 6200, …): панель сама дописывает порт к адресу реле в профилях."""
     value = os.environ.get("PROXY_AGENT_RELAY_PORT_BASE", "").strip()
@@ -473,6 +510,7 @@ def health(_: None = Depends(verify_api_key)):
         "listen_tls": listen_tls,
         "mtproxyl": _mtproxyl_present(),
         "relay_port_base": _relay_port_base(),
+        "relay_ports": _relay_ports(),
     }
 
 

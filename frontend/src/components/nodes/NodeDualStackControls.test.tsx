@@ -174,6 +174,13 @@ describe('NodeDualStackControls', () => {
     await waitFor(() => expect(setNodeTransportMode).toHaveBeenCalledWith(5, 'force_ipv4'))
   })
 
+  it('shows relay ports: the 6x00 hundred or the list reported by the proxy', () => {
+    const view = render(<NodeDualStackControls node={node({ node_kind: 'proxy', metadata: { relay_port_base: 6100 } })} onUpdated={vi.fn()} />)
+    expect(screen.getByText('Порты реле: 6100–6106')).not.toBeNull()
+    view.rerender(<NodeDualStackControls node={node({ node_kind: 'proxy', metadata: { relay_port_base: null, relay_ports: '443, 51900–51999' } })} onUpdated={vi.fn()} />)
+    expect(screen.getByText('Порты реле: 443, 51900–51999')).not.toBeNull()
+  })
+
   it('switches Dual-Stack and IPv6 egress through separate API calls', async () => {
     vi.mocked(setNodeDualStackEnabled).mockResolvedValue({ enabled: false, changed: true })
     vi.mocked(setNodeEgressMode).mockResolvedValue(node({ egress_mode: 'proton' }))

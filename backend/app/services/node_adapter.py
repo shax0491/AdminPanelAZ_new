@@ -1984,6 +1984,12 @@ class RemoteNodeAdapter(NodeAdapter):
 
     def add_wireguard_client(self, client_name: str) -> str:
         data = self._request("POST", "/clients/wireguard", json={"client_name": client_name})
+        # агенты до 1.27.2 отвечали 200 «уже существует», хотя пира нет: такой профиль в базу попасть не должен
+        if client_name not in self.list_wireguard_clients():
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Узел не создал пир WireGuard/AmneziaWG для «{client_name}». Обновите агент узла и повторите.",
+            )
         return data.get("message", "ok")
 
     def delete_wireguard_client(self, client_name: str) -> str:

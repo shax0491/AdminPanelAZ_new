@@ -108,4 +108,6 @@ def test_proxy_card_has_everything_to_show(db):
         "latency_ms": 41.5,
         "loss": {"avg": 1.5, "max": 4, "last": 0},
     }
+    db.get(Node, 3).node_metadata = json.dumps({"relay_port_base": None, "relay_ports": "443, 51900–51999"})
+    assert _serialize_tg_node(db.get(Node, 3), active_id=1, db=db)["proxy"]["ports"] == "443, 51900–51999"
     assert _serialize_tg_node(db.get(Node, 1), active_id=1, db=db)["proxy"] is None

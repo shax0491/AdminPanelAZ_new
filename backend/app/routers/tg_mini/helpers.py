@@ -147,7 +147,7 @@ def _proxy_details(node, meta: dict, db) -> dict:
     return {
         "addresses": list(dict.fromkeys(item for item in (node.host, node.ipv4_address, node.ipv6_address) if item)),
         # сотня портов реле: +0 и +1 OpenVPN, дальше WG и AWG (RELAY_NATIVE_PORTS)
-        "ports": f"{base}–{base + len(RELAY_NATIVE_PORTS) - 1}" if isinstance(base, int) else None,
+        "ports": f"{base}–{base + len(RELAY_NATIVE_PORTS) - 1}" if isinstance(base, int) else meta.get("relay_ports"),
         "target_name": target.label if target else None,
         "latency_ms": node.ipv4_latency_ms,
         "loss": _relay_loss(db, node),

@@ -241,10 +241,23 @@ class AntiZapretService:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=f"Скрипт AntiZapret не найден: {self.client_script}",
             )
-        cmd = [str(self.client_script), *args]
+        return self._run_script_command([str(self.client_script), *args], timeout)
+
+    def _add_single_protocol(self, functions: str, client_name: str, cert_expire_days: int = 3650) -> str:
+        """Добавить клиенту, который уже есть под другим протоколом, только один недостающий.
+
+        Пункт 1 client.sh трогает все протоколы сразу, а отдельного пункта для OpenVPN и WireGuard нет.
+        Берём функции самого client.sh: всё до разбора OPTION - их объявления и чтение setup.
+        """
+        loader = r"""source <(sed '/^if ! \[\[ "\$OPTION"/,$d' "$0") '' "$1" "$2"; """
+        cmd = ["bash", "-c", loader + functions, str(self.client_script), client_name, str(cert_expire_days)]
+        return self._run_script_command(cmd, 120)
+
+    def _run_script_command(self, cmd: list[str], timeout: int) -> str:
         try:
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -293,21 +306,32 @@ class AntiZapretService:
         So every add-client call after the first for a given name must skip client.sh
         entirely once any protocol already exists for it.
         """
-        if (EASYRSA3_ROOT / "pki" / "issued" / f"{client_name}.crt").is_file():
-            return True
-        marker = f"# Client = {client_name}"
-        for interface in WIREGUARD_SERVER_INTERFACES:
-            path = WIREGUARD_SERVER_CONFIG_DIR / f"{interface}.conf"
-            if path.is_file() and marker in path.read_text(encoding="utf-8", errors="replace"):
-                return True
-        return self._awg2_client_provisioned(client_name)
+        return (
+            self._openvpn_client_provisioned(client_name)
+            or any(self._has_peer(path, client_name) for path in self._wireguard_server_configs())
+            or self._awg2_client_provisioned(client_name)
+        )
+
+    @staticmethod
+    def _has_peer(server_conf: Path, client_name: str) -> bool:
+        """Имя сверяется целиком: «alice» не должен находиться в «# Client = alice_phone»."""
+        if not server_conf.is_file():
+            return False
+        lines = server_conf.read_text(encoding="utf-8", errors="replace").splitlines()
+        return f"# Client = {client_name}" in (line.strip() for line in lines)
+
+    @staticmethod
+    def _wireguard_server_configs() -> list[Path]:
+        return [WIREGUARD_SERVER_CONFIG_DIR / f"{interface}.conf" for interface in sorted(WIREGUARD_SERVER_INTERFACES)]
+
+    def _openvpn_client_provisioned(self, client_name: str) -> bool:
+        return (EASYRSA3_ROOT / "pki" / "issued" / f"{client_name}.crt").is_file()
+
+    def _wireguard_client_provisioned(self, client_name: str) -> bool:
+        return all(self._has_peer(path, client_name) for path in self._wireguard_server_configs())
 
     def _awg2_client_provisioned(self, client_name: str) -> bool:
-        marker = f"# Client = {client_name}"
-        for _tunnel, (server_conf, _subdir) in NATIVE_AWG2_TUNNELS.items():
-            if server_conf.is_file() and marker in server_conf.read_text(encoding="utf-8", errors="replace"):
-                return True
-        return False
+        return any(self._has_peer(server_conf, client_name) for server_conf, _subdir in NATIVE_AWG2_TUNNELS.values())
 
     def add_openvpn_client(
         self, client_name: str, cert_expire_days: int = 3650, *, force: bool = False
@@ -317,8 +341,11 @@ class AntiZapretService:
         # valid CLIENT_CERT_EXPIRE is passed) — the only case where re-hitting client.sh for
         # an already-provisioned name is both intentional and safe.
         self.validate_client_name(client_name)
-        if not force and self._client_already_provisioned(client_name):
-            return f"Клиент '{client_name}' уже существует на сервере — профиль OpenVPN уже создан"
+        if not force:
+            if self._openvpn_client_provisioned(client_name):
+                return f"Клиент '{client_name}' уже существует на сервере — профиль OpenVPN уже создан"
+            if self._client_already_provisioned(client_name):
+                return self._add_single_protocol("initOpenVPN; addOpenVPN", client_name, cert_expire_days)
         return self._run_client_script("1", client_name, str(cert_expire_days))
 
     def revoke_superseded_openvpn_certs(self, client_name: str) -> int:
@@ -507,9 +534,18 @@ class AntiZapretService:
         # an interactive `read` that dies on closed stdin under `set -e` — must always pass a
         # valid days value here even though this call is "just" adding WireGuard.
         self.validate_client_name(client_name)
-        if self._client_already_provisioned(client_name):
+        if self._wireguard_client_provisioned(client_name):
             return f"Клиент '{client_name}' уже существует на сервере — профиль WireGuard/AmneziaWG уже создан"
-        return self._run_client_script("1", client_name, "3650")
+        if self._client_already_provisioned(client_name):
+            output = self._add_single_protocol("initWireGuard; addWireGuard", client_name)
+        else:
+            output = self._run_client_script("1", client_name, "3650")
+        if not self._wireguard_client_provisioned(client_name):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Узел не создал пир WireGuard/AmneziaWG для «{client_name}»",
+            )
+        return output
 
     def delete_wireguard_client(self, client_name: str) -> str:
         # Option 8 = WireGuard/AmneziaWG 1.5-only delete — see delete_openvpn_client.

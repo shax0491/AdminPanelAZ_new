@@ -53,6 +53,10 @@ export default function NodeDualStackControls({
   const liveEgress = live?.active_egress || live?.egress || node.egress_mode
   const ipv6Only = node.ipv4_probe_status === 'offline' && node.ipv6_probe_status === 'online'
 
+  const { relay_port_base: portBase, relay_ports: ownPorts } = node.metadata ?? {}
+  // сотня портов реле: +0 и +1 OpenVPN, дальше WG и AWG; у прокси со своими правилами агент сообщает список
+  const relayPorts = typeof portBase === 'number' ? `${portBase}–${portBase + 6}` : typeof ownPorts === 'string' ? ownPorts : null
+
   const run = async (action: string, operation: () => Promise<unknown>) => {
     setBusy(action)
     setError(null)
@@ -94,6 +98,7 @@ export default function NodeDualStackControls({
             {node.ipv6_subnet_prefix ? ` /${node.ipv6_subnet_prefix}` : ''}
           </span>
         )}
+        {relayPorts && <span className="sm:col-span-2">Порты реле: {relayPorts}</span>}
       </div>
       <div className={`grid gap-3 ${isVpn ? 'sm:grid-cols-2 lg:grid-cols-4' : ''}`}>
         <div className="space-y-1">

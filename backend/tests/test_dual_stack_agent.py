@@ -213,3 +213,36 @@ def test_proxy_agent_applies_dual_stack_transport(proxy_main, monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"active_family": "ipv6", "enabled": True, "mode": "auto"}
+
+
+def test_proxy_probe_falls_back_to_tcp_when_the_node_drops_ping(proxy_main, monkeypatch):
+    module, runtime = proxy_main
+    monkeypatch.setattr(runtime, "probe", lambda family, target: {"reachable": False, "target": target, "error": "100% loss"})
+    opened = []
+
+    def connect(address, timeout):
+        opened.append(address)
+        if address[1] == 50080:
+            raise OSError("closed")
+        return type("Socket", (), {"close": lambda self: None})()
+
+    monkeypatch.setattr(module.socket, "create_connection", connect)
+    assert module.dual_stack_probe(4, "203.0.113.10", None)["reachable"] is True
+    assert opened == [("203.0.113.10", 50080), ("203.0.113.10", 50443)]
+
+    monkeypatch.setattr(module, "_tcp_latency_ms", lambda _target: None)
+    assert module.dual_stack_probe(4, "203.0.113.10", None)["error"] == "100% loss"
+
+
+def test_proxy_reports_the_udp_ports_it_forwards(proxy_main, monkeypatch):
+    module, _ = proxy_main
+    rules = """-A PREROUTING -p udp -m udp --dport 443 -j DNAT --to-destination 203.0.113.10:50443
+-A PREROUTING -p udp -m udp --dport 80 -j DNAT --to-destination 203.0.113.10:50080
+-A PREROUTING -i eth0 -p udp -m udp --dport 51900:51999 -j DNAT --to-destination 203.0.113.10
+-A PREROUTING -p udp -m udp --dport 6300 -j DNAT --to-destination 203.0.113.10:50080
+-A PREROUTING -p udp -m udp --dport 6301 -j DNAT --to-destination 203.0.113.10:50443
+-A PREROUTING -p tcp -m tcp --dport 20 -j DNAT --to-destination 203.0.113.10:22
+-A POSTROUTING -d 203.0.113.10/32 -p udp -m udp --dport 50443 -j MASQUERADE
+"""
+    monkeypatch.setattr(module, "_run_iptables_save_nat", lambda: rules)
+    assert module._relay_ports() == "80, 443, 6300–6301, 51900–51999"
