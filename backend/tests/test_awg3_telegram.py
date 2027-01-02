@@ -18,7 +18,7 @@ def _adapter(health, monitoring):
 
 
 def _payload(adapter, node=None):
-    node = node or SimpleNamespace(id=3, name="nl1", label="nl1", host="185.193.51.13")
+    node = node or SimpleNamespace(id=3, name="nl1", label="nl1", host="203.0.113.13")
     with (
         patch.object(tg_mini_status, "get_active_node", return_value=node),
         patch.object(tg_mini_status, "get_active_adapter", return_value=adapter),
@@ -74,7 +74,7 @@ def test_text_shows_online_ratio_interfaces_and_readable_traffic():
     text = awg3_handler._format_awg3_text(
         {
             "node_name": "nl1",
-            "node_host": "185.193.51.13",
+            "node_host": "203.0.113.13",
             "installed": True,
             "online_count": 2,
             "peer_count": 4,

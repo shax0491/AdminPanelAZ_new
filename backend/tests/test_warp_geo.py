@@ -127,7 +127,7 @@ def test_check_warp_geo_reports_gemini_unknown_on_curl_failure(monkeypatch, tmp_
 
 
 def test_check_warp_geo_parses_trace_and_youtube_gl(monkeypatch, tmp_path):
-    trace_out = "ip=185.193.51.13\nts=169000.0\nloc=LV\ncolo=ARN\n"
+    trace_out = "ip=203.0.113.13\nts=169000.0\nloc=LV\ncolo=ARN\n"
     youtube_out = '<html>...{"GL":"LV","other":1}...</html>'
     _patch_subprocess(
         monkeypatch,

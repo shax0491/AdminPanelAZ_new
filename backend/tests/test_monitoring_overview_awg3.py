@@ -84,7 +84,7 @@ def test_single_node_overview_returns_awg3_peers_and_totals(monkeypatch):
     adapter.get_openvpn_status_snapshot.return_value = ([], "status_log")
     adapter.parse_wireguard_status.return_value = []
     adapter.get_service_status.return_value = []
-    adapter.get_server_ip.return_value = "185.193.51.13"
+    adapter.get_server_ip.return_value = "203.0.113.13"
     node = SimpleNamespace(id=7, name="nl1", status="online", node_kind="vpn", host="h")
 
     monkeypatch.setattr(mo, "is_vpn_node", lambda _n: True)

@@ -102,9 +102,9 @@ def test_resolve_destination_ip_local_node_uses_name_not_loopback(monkeypatch):
 def test_resolve_destination_ip_domain_host_gets_resolved(monkeypatch):
     node = Node(name="nl1.example.com", host="nl1.example.com", is_local=False)
     monkeypatch.setattr(
-        failover_front.socket, "gethostbyname", lambda h: {"nl1.example.com": "185.193.51.13"}[h]
+        failover_front.socket, "gethostbyname", lambda h: {"nl1.example.com": "203.0.113.13"}[h]
     )
-    assert failover_front._resolve_destination_ip(node) == "185.193.51.13"
+    assert failover_front._resolve_destination_ip(node) == "203.0.113.13"
 
 
 def test_resolve_destination_ip_raises_when_unresolvable(monkeypatch):
